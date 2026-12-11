@@ -1230,17 +1230,20 @@ async fn the_sidebar_navigates_by_click_and_keyboard_and_shows_counts(cx: &mut T
         },
     );
     settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
-    // Wide window: labels and counts, Settings and the storage line at the bottom.
+    // Wide window: labels and counts and Settings; where data lives is in the
+    // status bar.
     assert!(!workspace.read_with(cx, |w, _| w.sidebar_compact()));
     for id in [
         "nav-hosts-count",
         "nav-favorites-count",
-        "sidebar-storage",
         "nav-settings",
+        "storage-status",
     ] {
         assert!(exists(cx, handle, id.into()), "{id} missing");
     }
     assert!(!exists(cx, handle, "nav-settings-count".into()));
+    // No snippets: no "0".
+    assert!(!exists(cx, handle, "nav-snippets-count".into()));
 
     cx.update_window(handle, |_, window, cx| window.click("nav-favorites", cx))
         .unwrap();
@@ -1281,6 +1284,16 @@ async fn the_sidebar_navigates_by_click_and_keyboard_and_shows_counts(cx: &mut T
 #[gpui_kit::test]
 async fn the_sidebar_toggle_saves_compact_mode_and_hides_counts(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx).await;
+    // Counts show for non-empty sections only.
+    create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "web.example.com".into(),
+            ..Default::default()
+        },
+    );
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    render(cx, handle);
     assert!(exists(cx, handle, "nav-hosts-count".into()));
 
     cx.update_window(handle, |_, window, cx| window.click("collapse", cx))
@@ -1305,6 +1318,15 @@ async fn a_narrow_window_is_compact_and_the_toggle_expands_it_without_saving(
     cx: &mut TestAppContext,
 ) {
     let (handle, workspace) = open_workspace_sized(cx, 900.).await;
+    // Counts show for non-empty sections only.
+    create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "web.example.com".into(),
+            ..Default::default()
+        },
+    );
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
     render(cx, handle);
     assert!(workspace.read_with(cx, |w, _| w.sidebar_compact()));
     assert!(!exists(cx, handle, "nav-hosts-count".into()));
@@ -3313,4 +3335,109 @@ async fn sync_turns_on_in_settings_and_brings_in_another_devices_hosts(cx: &mut 
         assert!(model.devices().iter().any(|d| d.this_device));
     });
     assert!(shown(cx, handle, "sync-devices"));
+}
+
+#[gpui_kit::test]
+async fn hosts_open_from_the_search_and_the_host_key_question_is_answered_by_keyboard(
+    cx: &mut TestAppContext,
+) {
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let trusted = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let refused = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    for (name, port) in [("Test box", trusted.port), ("Other box", refused.port)] {
+        let draft = termon_hosts::HostDraft {
+            name: name.into(),
+            hostname: "127.0.0.1".into(),
+            port: port.to_string(),
+            username: USER.into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            HostStore::global(cx).update(cx, |store, cx| {
+                store.create(
+                    draft,
+                    termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                    cx,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    }
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 2);
+
+    let search_and_enter = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("host-search", cx);
+            window.input(text, cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+    };
+    let wait_for_question = |cx: &mut TestAppContext| {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            render(cx, handle);
+            if exists(cx, handle, "session-trust".into()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the host key question never appeared");
+    };
+
+    // Enter opens the match. The question takes focus on Cancel, so Tab
+    // then Enter trusts.
+    search_and_enter(cx, "test");
+    wait_for_question(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("tab", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "greeting", |cx| {
+        active_session_text(&workspace, cx).contains("welcome")
+    });
+
+    // Escape refuses: nothing is trusted.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(crate::actions::ShowHosts), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        exists(cx, handle, "host-search".into()),
+        "back in the library"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-search", cx);
+        for _ in "test".chars() {
+            window.press("backspace", cx);
+        }
+    })
+    .unwrap();
+    search_and_enter(cx, "other");
+    wait_for_question(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    for _ in 0..50 {
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+    assert!(!exists(cx, handle, "session-trust".into()));
+    let saved = cx
+        .update(|cx| crate::core(cx).known_hosts().get("127.0.0.1", refused.port))
+        .await
+        .unwrap();
+    assert!(saved.is_none(), "a refused key was saved");
 }

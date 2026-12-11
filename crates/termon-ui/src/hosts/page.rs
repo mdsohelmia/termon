@@ -125,12 +125,18 @@ impl HostsPage {
                 }
                 cx.notify();
             }),
-            cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    this.query = search.read(cx).value().to_string();
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(
+                &search,
+                window,
+                |this, search, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.query = search.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.submit_search(window, cx),
+                    _ => {}
+                },
+            ),
         ];
 
         Self {
@@ -398,6 +404,28 @@ impl HostsPage {
     /// The typed `user@host` destination, when the search holds one.
     fn typed_target(&self) -> Option<SshTarget> {
         SshTarget::parse(&self.query)
+    }
+
+    /// Enter in the search: connects to the selected host or the first
+    /// match; with no match, a typed `user@host` opens the new host sheet.
+    fn submit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query.trim().is_empty() {
+            return;
+        }
+        let shown: Vec<HostId> = self
+            .view(self.store.read(cx))
+            .hosts
+            .iter()
+            .map(|h| h.id)
+            .collect();
+        let chosen = self
+            .selected
+            .filter(|id| shown.contains(id))
+            .or(shown.first().copied());
+        match chosen {
+            Some(id) => crate::sessions::connect(id, window, cx),
+            None => self.add_typed_target(window, cx),
+        }
     }
 
     fn add_typed_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {

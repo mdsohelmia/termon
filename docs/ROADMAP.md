@@ -117,7 +117,7 @@ Known gaps carried forward:
 ## Phase 3.2: design system (done, 2026-12-11)
 
 - [x] Colour roles, tokens and components (`theme/`): Warm Dark exact, other themes derived
-- [x] New sidebar: 240px, counts, Settings and "Local only" at the bottom, ↑/↓ rows, compact 64px mode (automatic under 1100pt, saved toggle)
+- [x] New sidebar: counts, Settings at the bottom, ↑/↓ rows, compact 64px mode (automatic under 1100pt, saved toggle); since 2026-12-12 220px with 32px rows, and the storage state only in the status bar
 - [x] Title-bar tabs, styled search field, cards, 8px OS tiles, the completion menu on `menu_surface`, 11px status bar
 - [x] Tests: 124 total
 
@@ -199,7 +199,7 @@ Decided: sync through a folder the user picks (iCloud Drive, Dropbox, Syncthing,
 - [x] `termon-sync`: snapshots, per-record merge (newest wins, deletions as tombstones, deterministic ties), folder vault with Argon2id + XChaCha20-Poly1305, device files, removal with a new key
 - [x] Migration 8: tombstones written by triggers; `sync_state`; vault key in the OS credential store
 - [x] `SyncService`: turn on (start or join), sync, devices, remove a device (new passphrase), turn off; everything from other devices validated like form input; same-named groups converge
-- [x] UI: Settings → Sync, dialogs, background sync (launch, every minute, **Sync now**), sidebar and status bar show the state
+- [x] UI: Settings → Sync, dialogs, background sync (launch, every minute, **Sync now**), the status bar shows the state
 - [x] Tests: sync +10 (crypto, merge, folder), storage +3, core +3 (two and three devices), UI +2 (226 total)
 - [ ] Tried by hand with a real iCloud Drive / Dropbox folder on two computers
 - [ ] Settings sync; a Termon sync server
@@ -214,7 +214,7 @@ Decided: ad-hoc signed DMG for now (no Developer ID yet); Linux as .deb, AppImag
 - [x] Linux: desktop entry, AppStream metainfo, hicolor icons; window app id `dev.termon.Termon`; `scripts/package-linux.sh` for .deb (cargo-deb), AppImage (appimagetool 1.9.0, checksum-pinned) and .tar.gz
 - [x] GitHub Actions: `ci.yml` (fmt, clippy, tests on macOS and Ubuntu), `release.yml` (tag → universal DMG + Linux packages → draft release)
 - [ ] Linux packages built and installed for real (no Linux machine or container was used; the first CI run will be the first build)
-- [ ] CI run on GitHub (nothing pushed yet)
+- [ ] CI green on GitHub. First run (2026-12-11): macOS passed; on Ubuntu fmt and clippy passed but 7 terminal UI tests failed (splits, find/zoom, snippets, stats, key copy, file editor, restored tabs). Not yet investigated
 - [ ] Developer ID signing and notarization (needs an Apple Developer account)
 - [ ] A `LICENSE` file (the manifests say Apache-2.0; packages should carry its text)
 - [ ] Updates: a "check for updates" link, later self-updating with signed feeds

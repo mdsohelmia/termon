@@ -62,7 +62,7 @@ ahead wins ties it shouldn't.
 - `termon-core/src/sync.rs` (`SyncService`): blocking file and Argon2 work runs off the async threads, and there is one sync at a time per app.
 - `termon-ui/src/sync` (`SyncModel`): syncs at launch, every minute and on **Sync now**, and reloads hosts and snippets when a sync changed something.
 - **Settings → Sync:** turn on, devices, remove, turn off.
-- **Sidebar and status bar:** show Local only, Synced, Syncing… or Sync paused/failed.
+- **Status bar:** shows Local only, Synced, Syncing… or Sync paused/failed.
 
 ## Tests
 

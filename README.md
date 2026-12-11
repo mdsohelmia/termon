@@ -13,7 +13,7 @@ Phases 1–4, 6 and 7 are complete, and Phase 5 has begun: you can connect to yo
 
 | Works today | Not yet |
 | --- | --- |
-| SSH sessions in title-bar tabs: double-click a host, use its menu, or pick it in ⌘K | |
+| SSH sessions in title-bar tabs: double-click a host, use its menu, or pick it in ⌘K. A new server's key question is keyboard-ready: Enter or Esc cancels, Tab then Enter trusts | |
 | Splits: `⌘D` / `⌘⇧D` open another shell on the same connection beside or below; drag dividers to resize; `⌘⌥` arrows move between panes; `⌘⇧↩` zooms one; drag a tab onto a pane's edge to make it a split, or along the title bar to reorder | Moving one pane out to its own tab |
 | Tabs and splits come back at launch, not connected: Enter or **Connect** connects the tab | Restoring editor tabs |
 | Host-key verification: fingerprint prompt for new servers, changed keys blocked | |
@@ -28,7 +28,7 @@ Phases 1–4, 6 and 7 are complete, and Phase 5 has begun: you can connect to yo
 | Host OS detected on first connect and shown as its logo | |
 | Snippets (`⌘5`): saved commands with `{{placeholders}}` (`{{name:default}}`), tags, and per-host or per-group scope listed first; `⌘⇧S` types one at the prompt (or runs it, if set to), `⌘⌥⇧S` sends it to every pane of the tab after asking | Snippet sync |
 | Status bar under the terminal: CPU, memory, load, disk use on `/`, network in/out per second; click it for uptime, five-minute graphs, every local disk and interface, and the busiest processes. Host cards show a health dot while connected (Linux servers; Settings → Terminal turns it off) | macOS/BSD servers; alerts |
-| Hosts: add, edit, duplicate, favorite, delete; groups, tags, search (`tag:prod`) | |
+| Hosts: add, edit, duplicate, favorite, delete; groups, tags, search (`tag:prod`); Enter in the search connects to the first match, or adds a typed `user@host` | |
 | Sync (Settings → Sync): hosts, groups, tags, snippets and trusted host keys through a folder you pick (iCloud Drive, Dropbox, Syncthing…), encrypted with your passphrase before they leave the computer; devices listed and removable | Settings sync; a Termon sync server |
 | Keys: import or generate Ed25519, all secrets in the OS keychain; **Copy Public Key to Server…** appends one to the server's `authorized_keys` after asking | Linux in-window menu bar |
 | Agent forwarding per host (host sheet → Advanced; off by default, with a warning) | |

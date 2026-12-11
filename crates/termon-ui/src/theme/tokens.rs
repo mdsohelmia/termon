@@ -35,7 +35,9 @@ pub(crate) const RADIUS_FULL: Pixels = px(9999.);
 pub(crate) const TEXT_MICRO: Pixels = px(11.);
 pub(crate) const TEXT_LABEL: Pixels = px(12.);
 pub(crate) const TEXT_CAPTION: Pixels = px(14.);
-pub(crate) const TEXT_NAV: Pixels = px(16.);
+/// Sidebar rows: the size of body text in lists, so navigation doesn't
+/// outweigh the content beside it.
+pub(crate) const TEXT_NAV: Pixels = px(14.);
 pub(crate) const TEXT_BUTTON: Pixels = px(16.);
 pub(crate) const TEXT_BODY: Pixels = px(18.);
 pub(crate) const TEXT_BODY_LG: Pixels = px(20.);
@@ -49,7 +51,7 @@ pub(crate) const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
 pub(crate) const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 
 /// Sidebar widths.
-pub(crate) const SIDEBAR_WIDTH: Pixels = px(240.);
+pub(crate) const SIDEBAR_WIDTH: Pixels = px(220.);
 pub(crate) const SIDEBAR_COMPACT_WIDTH: Pixels = px(64.);
 /// Below this window width the sidebar is compact automatically.
 pub(crate) const COMPACT_BELOW: Pixels = px(1100.);

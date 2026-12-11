@@ -48,15 +48,17 @@ mixing its background toward its foreground. No amber anywhere.
 
 ## Sidebar (`shell/sidebar.rs`)
 
-- 240px wide on the surface colour, with a 1px right border.
-- Hosts, Favorites and Keys sit at the top with counts. Settings and a "Local
-  only" status line sit at the bottom, below a divider.
-- Rows are 36px with an 18px icon. Hover shows the veil; the active row adds
-  the ring; keyboard focus shows the focus shadow.
+- 220px wide on the surface colour, with a 1px right border.
+- Hosts, Favorites, Keys, SFTP and Snippets sit at the top. Hosts, Favorites,
+  Keys and Snippets show a count, but only when it isn't zero. Settings sits
+  at the bottom, below a divider.
+- Where data lives (Local only, Synced…) is shown once, in the status bar.
+- Rows are 32px with a 16px icon and 14px labels (`TEXT_NAV`), the size of
+  list text, so navigation doesn't outweigh the content. Hover shows the veil;
+  the active row adds the ring; keyboard focus shows the focus shadow.
 - Rows are tab stops. ↑/↓ move between them; Enter or Space opens one and
   keeps focus in the sidebar.
-- Compact mode is 64px wide with 40px icon-only rows, tooltips, and the dot
-  without its text.
+- Compact mode is 64px wide with 40px icon-only rows and tooltips.
   - Windows under 1100pt are always compact; the title-bar toggle expands one
     for now, and that choice isn't saved.
   - In wider windows the toggle switches compact mode and saves it as

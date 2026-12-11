@@ -143,6 +143,9 @@ pub(crate) struct SessionView {
     /// the bottom bar instead of covering the terminal.
     connected_once: bool,
     focus: FocusHandle,
+    /// The connection prompt's safe choice (Cancel), focused when the
+    /// host-key question appears so the keyboard can answer it.
+    prompt_focus: FocusHandle,
     pub(super) layout: Option<GridLayout>,
     selecting: bool,
     scroll_remainder: f32,
@@ -236,6 +239,7 @@ impl SessionView {
             shell: None,
             connected_once: false,
             focus: cx.focus_handle(),
+            prompt_focus: cx.focus_handle(),
             layout: None,
             selecting: false,
             scroll_remainder: 0.,
@@ -632,6 +636,8 @@ impl SessionView {
                     key,
                     reply: Some(reply),
                 };
+                // Enter cancels; trusting takes a deliberate Tab first.
+                window.focus(&self.prompt_focus, cx);
             }
             SessionEvent::Secret { request, reply } => {
                 let input = self.secret_input(true, window, cx);
@@ -1913,73 +1919,80 @@ impl SessionView {
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     ),
                 ),
-            Phase::TrustKey { key, .. } => self
-                .card(cx)
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().font_medium().child("Is this the right server?"))
-                        .child(div().text_sm().text_color(muted).child(
-                            "This is the first connection to this address, so its identity \
+            Phase::TrustKey { key, .. } => {
+                // `SHA256:abc…` shows its algorithm on the label line, so the
+                // digest itself fits on one line.
+                let hash = key.fingerprint.split_once(':');
+                self.card(cx)
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().font_medium().child("Is this the right server?"))
+                            .child(div().text_sm().text_color(muted).child(
+                                "This is the first connection to this address, so its identity \
                              can’t be checked automatically. Compare the fingerprint with the \
                              one your server administrator gave you.",
-                        )),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .p_3()
-                        .rounded(theme.radius)
-                        .bg(theme.muted)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(key.algorithm.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("session-fingerprint")
-                                .test_support()
-                                .text_sm()
-                                .font_family(mono)
-                                .child(key.fingerprint.clone()),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("session-reject")
-                                .outline()
-                                .small()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_host_key(false, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("session-trust")
-                                .primary()
-                                .small()
-                                .label("Trust and connect")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_host_key(true, window, cx)
-                                })),
-                        ),
-                ),
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .p_3()
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .child(div().text_xs().text_color(muted).child(match &hash {
+                                Some((alg, _)) => format!("{} · {alg}", key.algorithm),
+                                None => key.algorithm.clone(),
+                            }))
+                            .child(
+                                div()
+                                    .id("session-fingerprint")
+                                    .test_support()
+                                    .text_sm()
+                                    .font_family(mono)
+                                    .child(match &hash {
+                                        Some((_, digest)) => digest.to_string(),
+                                        None => key.fingerprint.clone(),
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("session-reject")
+                                    .outline()
+                                    .small()
+                                    .label("Cancel")
+                                    .track_focus(&self.prompt_focus)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.answer_host_key(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("session-trust")
+                                    .primary()
+                                    .small()
+                                    .label("Trust and connect")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.answer_host_key(true, window, cx)
+                                    })),
+                            ),
+                    )
+            }
             Phase::Secret { request, input, .. } => {
                 let (title, label) = match request {
-                    SecretRequest::Password { user, retry, .. } => (
+                    SecretRequest::Password { user, retry, .. } => {
                         if *retry {
-                            "Wrong password. Try again."
+                            (
+                                "Wrong password. Try again.".to_owned(),
+                                format!("Password for {user}"),
+                            )
                         } else {
-                            "Password"
+                            (format!("Sign in as {user}"), "Password".to_owned())
                         }
-                        .to_owned(),
-                        format!("Password for {user}"),
-                    ),
+                    }
                     SecretRequest::Passphrase { key_name, retry } => (
                         if *retry {
                             "Wrong passphrase. Try again."
@@ -2046,6 +2059,16 @@ impl SessionView {
                 .items_center()
                 .justify_center()
                 .bg(theme.background.opacity(0.72))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        if matches!(this.phase, Phase::TrustKey { .. }) {
+                            this.answer_host_key(false, window, cx);
+                        } else {
+                            this.cancel_prompt(cx);
+                        }
+                    }
+                }))
                 .child(card)
                 .into_any_element(),
         )

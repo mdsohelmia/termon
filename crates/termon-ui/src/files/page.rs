@@ -260,7 +260,7 @@ impl Render for FilesPage {
             .child(
                 v_flex()
                     .flex_none()
-                    .px_8()
+                    .px_6()
                     .pt_6()
                     .gap_1()
                     .child(div().text_lg().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("SFTP"))
@@ -287,7 +287,7 @@ impl Render for FilesPage {
                         v_flex()
                             .id("sftp-scroll")
                             .size_full()
-                            .px_8()
+                            .px_6()
                             .pb_6()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)

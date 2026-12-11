@@ -955,10 +955,18 @@ impl Workspace {
                 .text_color(cx.theme().danger)
                 .child("Couldn’t load hosts")
                 .into_any_element(),
-            LoadState::Ready => {
+            // The count belongs to the host list; elsewhere it's noise.
+            LoadState::Ready
+                if self.active_tab == 0
+                    && matches!(
+                        self.destination(),
+                        Destination::Hosts | Destination::Favorites
+                    ) =>
+            {
                 let count = store.hosts().len();
                 format!("{count} {}", if count == 1 { "host" } else { "hosts" }).into_any_element()
             }
+            LoadState::Ready => div().into_any_element(),
         };
         let c = colors(cx);
         StatusBar::new()
@@ -975,6 +983,7 @@ impl Workspace {
                 };
                 h_flex()
                     .id("storage-status")
+                    .test_support()
                     .gap_1()
                     .when(badge == crate::sync::Badge::Attention, |this| {
                         this.text_color(c.warn)
