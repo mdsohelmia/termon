@@ -1,0 +1,103 @@
+# Termon
+
+A native SSH and infrastructure workstation for macOS and Linux, written in Rust
+with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com).
+
+Termon works fully offline. No account is needed; everything is stored on
+your computer, and optionally synced, end-to-end encrypted, through a folder
+you choose.
+
+## Status
+
+Phases 1–4, 6 and 7 are complete, and Phase 5 has begun: you can connect to your servers, work in split terminals, move files over SFTP, run saved snippets, watch server health, bring in your OpenSSH hosts and keys, and sync your library between computers. See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+| Works today | Not yet |
+| --- | --- |
+| SSH sessions in title-bar tabs: double-click a host, use its menu, or pick it in ⌘K | |
+| Splits: `⌘D` / `⌘⇧D` open another shell on the same connection beside or below; drag dividers to resize; `⌘⌥` arrows move between panes; `⌘⇧↩` zooms one; drag a tab onto a pane's edge to make it a split, or along the title bar to reorder | Moving one pane out to its own tab |
+| Tabs and splits come back at launch, not connected: Enter or **Connect** connects the tab | Restoring editor tabs |
+| Host-key verification: fingerprint prompt for new servers, changed keys blocked | |
+| Import from OpenSSH (**New host** menu or ⌘K): pick hosts from `~/.ssh/config`, and trust their keys from `known_hosts`; read-only, and a key already saved is never replaced | `Match` blocks, `ProxyJump`, hashed `known_hosts` entries |
+| Sign in with a saved password or key, the SSH agent, or keyboard-interactive prompts | Folder transfers (Phase 5); tunnels (future scope) |
+| Terminal: 256/true colour, Unicode, input methods, mouse reporting, ⌘-click links, find, selection and copy/paste, scrollback, resize | Kitty keyboard protocol |
+| Files panel (SFTP) beside the terminal, on the tab's own connection: browse, upload (button or drop from the Finder), download, new folder, rename, delete | |
+| SFTP page (`⌘4`): pick an open session or a host to see only its files, this Mac beside the server; sortable Name/Size/Modified columns, dot-file toggle (`⌘⇧.`), multi-select, keyboard in both panes (Tab switches), type a path (`⌘L`); copy by dragging, Enter or the `→`/`←` buttons | Folder transfers; dragging rows out to the Finder |
+| Edit a server text file in its own tab (`⌘E` or **Edit**): highlighting for Bash, YAML, JSON, TOML, Markdown, Python, JavaScript; `⌘S` saves by swapping in a new copy that keeps permissions and owner; a change made on the server meanwhile is never overwritten without asking | Find and replace across files; files over 2 MB |
+| Dropped connections reconnect in the background; the tab and scrollback stay, nothing typed is replayed | |
+| Completion menu at shell prompts (history, commands, words on screen); Tab completes | Shell-integration (OSC 133) prompts |
+| Host OS detected on first connect and shown as its logo | |
+| Snippets (`⌘5`): saved commands with `{{placeholders}}` (`{{name:default}}`), tags, and per-host or per-group scope listed first; `⌘⇧S` types one at the prompt (or runs it, if set to), `⌘⌥⇧S` sends it to every pane of the tab after asking | Snippet sync |
+| Status bar under the terminal: CPU, memory, load, disk use on `/`, network in/out per second; click it for uptime, five-minute graphs, every local disk and interface, and the busiest processes. Host cards show a health dot while connected (Linux servers; Settings → Terminal turns it off) | macOS/BSD servers; alerts |
+| Hosts: add, edit, duplicate, favorite, delete; groups, tags, search (`tag:prod`) | |
+| Sync (Settings → Sync): hosts, groups, tags, snippets and trusted host keys through a folder you pick (iCloud Drive, Dropbox, Syncthing…), encrypted with your passphrase before they leave the computer; devices listed and removable | Settings sync; a Termon sync server |
+| Keys: import or generate Ed25519, all secrets in the OS keychain; **Copy Public Key to Server…** appends one to the server's `authorized_keys` after asking | Linux in-window menu bar |
+| Agent forwarding per host (host sheet → Advanced; off by default, with a warning) | |
+| Light/dark/system theme; 4 families, 19 bundled Warp themes, Warp theme import | |
+| SQLite persistence (WAL, private file permissions); native macOS menus | |
+
+## Install
+
+Packages are attached to each [GitHub release](https://github.com/mdsohelmia/termon/releases):
+
+| Platform | File | Notes |
+| --- | --- | --- |
+| macOS 12+ (Apple silicon and Intel) | `Termon-<version>-macos-universal.dmg` | Not notarized yet: the first time, right-click Termon in Applications and choose **Open**. |
+| Debian, Ubuntu (x86_64) | `termon_<version>-1_amd64.deb` | `sudo apt install ./termon_*.deb` |
+| Other Linux (x86_64) | `Termon-<version>-linux-x86_64.AppImage` | `chmod +x` it and run |
+| Other Linux (x86_64) | `termon-<version>-linux-x86_64.tar.gz` | See `INSTALL.txt` inside |
+
+Linux needs a Wayland or X11 desktop with a working Vulkan driver, and a
+Secret Service keyring (GNOME Keyring, KWallet) for saved passwords and keys.
+Each file has a `.sha256` beside it.
+
+## Run
+
+```sh
+cargo run
+```
+
+Use a throwaway data folder while developing:
+
+```sh
+TERMON_DATA_DIR=/tmp/termon-dev cargo run
+```
+
+## Keyboard
+
+| Shortcut (macOS / Linux) | Command |
+| --- | --- |
+| `⌘N` / `Ctrl+N` | New host… |
+| `⌘⇧N` / `Ctrl+Shift+N` | New group… |
+| `⌘K` / `Ctrl+K` | Command palette (every command and host) |
+| `⌘F` / `Ctrl+F` | Search hosts |
+| `⌘⇧L` / `Ctrl+Shift+L` | Toggle light/dark theme |
+| `⌘1` `⌘2` `⌘3` `⌘4` `⌘5` | Hosts, Favorites, Keys, SFTP, Snippets |
+| `⌘⇧S` / `Ctrl+Shift+S` | Run a snippet in the focused pane |
+| `⌘⌥⇧S` / `Ctrl+Alt+Shift+S` | Run a snippet in every pane of the tab |
+| `⌘,` / `Ctrl+,` | Settings |
+| `⌘W` / `Ctrl+Shift+W` | Close the focused pane (the tab with its last pane) or editor tab |
+| `⌘D` / `Ctrl+Shift+D` | Split right: a new shell on the same server |
+| `⌘⇧D` / `Ctrl+Alt+Shift+D` | Split down |
+| `⌘⌥←→↑↓` / `Ctrl+Alt+Shift+arrows` | Move to the pane on that side |
+| `⌘⇧↩` / `Ctrl+Shift+Enter` | Zoom the focused pane, or bring the others back |
+| `⌘⌃=` / `Ctrl+Alt+Shift+=` | Equalize panes |
+| `⌘⇧]` `⌘⇧[` / `Ctrl+PgDn` `Ctrl+PgUp` | Next / previous tab |
+| `⌘C` `⌘V` / `Ctrl+Shift+C` `Ctrl+Shift+V` | Copy / paste in the terminal |
+| `⌘⇧E` / `Ctrl+Shift+E` | Show or hide the Files panel |
+| `⌘E` / `Ctrl+E` (Files) | Edit the selected server file in a tab |
+| `⌘S` / `Ctrl+S` (editor) | Save the file to the server |
+| `⌘Q` / `Ctrl+Q` | Quit |
+
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md): crates, boundaries, data flow
+- [DEVELOPMENT.md](DEVELOPMENT.md): toolchain, commands, testing
+- [SECURITY.md](SECURITY.md): threat model and current guarantees
+- [docs/UI_DESIGN_SYSTEM.md](docs/UI_DESIGN_SYSTEM.md): GPUI Kit usage rules
+- [docs/SSH_ENGINE.md](docs/SSH_ENGINE.md), [docs/TERMINAL_ENGINE.md](docs/TERMINAL_ENGINE.md), [docs/SFTP.md](docs/SFTP.md), [docs/SYNC.md](docs/SYNC.md): SSH, terminal, file-transfer and sync engines as built
+- [docs/ROADMAP.md](docs/ROADMAP.md): phases, checklist, risks
+
+## License
+
+Apache-2.0. Bundled themes in `assets/themes` come from the GPUI Kit repository
+(Apache-2.0, see `assets/themes/LICENSE-gpui-kit-themes`); icons are Lucide (ISC).

@@ -1,0 +1,95 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/desktop",
+    "crates/termon-core",
+    "crates/termon-hosts",
+    "crates/termon-keys",
+    "crates/termon-platform",
+    "crates/termon-secrets",
+    "crates/termon-settings",
+    "crates/termon-sftp",
+    "crates/termon-snippets",
+    "crates/termon-ssh",
+    "crates/termon-terminal",
+    "crates/termon-storage",
+    "crates/termon-suggest",
+    "crates/termon-sync",
+    "crates/termon-ui",
+]
+default-members = ["apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# UI. GPUI Kit pins its own matching GPUI (`gpui-pre =0.3.16`); never depend on gpui directly.
+gpui-kit = { version = "=0.13.0" }
+
+# Async and storage
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "macros", "time"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "derive"] }
+
+# Common
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.29", features = ["v4", "v7", "serde"] }
+jiff = "0.2"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "6.0"
+
+# Credentials. Secrets live only in the OS credential store, never in SQLite.
+keyring = "4.2"
+ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["std", "ed25519", "encryption", "sha2", "getrandom"] }
+zeroize = "1.8"
+
+# Sync: end-to-end encryption (RustCrypto).
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = "0.11"
+base64 = "0.22"
+
+# SSH and terminal
+russh = "0.66"
+russh-sftp = "4.0"
+alacritty_terminal = "0.26"
+
+# Internal
+termon-core = { path = "crates/termon-core" }
+termon-hosts = { path = "crates/termon-hosts" }
+termon-keys = { path = "crates/termon-keys" }
+termon-platform = { path = "crates/termon-platform" }
+termon-secrets = { path = "crates/termon-secrets" }
+termon-settings = { path = "crates/termon-settings" }
+termon-snippets = { path = "crates/termon-snippets" }
+termon-sftp = { path = "crates/termon-sftp" }
+termon-ssh = { path = "crates/termon-ssh" }
+termon-terminal = { path = "crates/termon-terminal" }
+termon-suggest = { path = "crates/termon-suggest" }
+termon-sync = { path = "crates/termon-sync" }
+termon-storage = { path = "crates/termon-storage" }
+termon-ui = { path = "crates/termon-ui" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# Key derivation is deliberately slow; unoptimized it makes tests crawl.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

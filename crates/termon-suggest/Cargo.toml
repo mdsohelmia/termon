@@ -1,0 +1,13 @@
+[package]
+name = "termon-suggest"
+description = "Command-line suggestions for the Termon terminal's completion menu: history, common commands, words on screen. GPUI-free, no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

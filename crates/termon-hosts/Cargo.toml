@@ -1,0 +1,18 @@
+[package]
+name = "termon-hosts"
+description = "Server (host) domain model, validation and search for Termon."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+termon-keys.workspace = true
+
+[lints]
+workspace = true

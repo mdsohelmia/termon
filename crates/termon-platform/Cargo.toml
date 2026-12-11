@@ -1,0 +1,15 @@
+[package]
+name = "termon-platform"
+description = "Operating system integration for Termon: data locations and file permissions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+directories.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

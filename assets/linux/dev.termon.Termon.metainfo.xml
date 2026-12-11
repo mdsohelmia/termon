@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.termon.Termon</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Termon</name>
+  <summary>SSH terminal, SFTP and server workstation</summary>
+  <description>
+    <p>
+      Termon is a native SSH client: split terminals, an SFTP file manager and
+      editor, saved snippets, live server stats, and optional end-to-end
+      encrypted sync. It works offline; secrets stay in the system keyring.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.termon.Termon.desktop</launchable>
+  <url type="homepage">https://github.com/mdsohelmia/termon</url>
+  <categories>
+    <category>Development</category>
+    <category>Network</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-11"/>
+  </releases>
+</component>

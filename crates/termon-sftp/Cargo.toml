@@ -1,0 +1,21 @@
+[package]
+name = "termon-sftp"
+description = "SFTP for Termon: browsing and safe file transfer over an SSH connection (russh-sftp)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+russh-sftp.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tracing.workspace = true
+
+[dev-dependencies]
+termon-secrets.workspace = true
+termon-ssh = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

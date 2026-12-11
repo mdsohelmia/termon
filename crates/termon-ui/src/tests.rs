@@ -1,0 +1,3316 @@
+//! UI integration tests: the production `Workspace` in a headless window,
+//! driven by real pointer and keyboard events, backed by an in-memory core.
+
+use std::time::Duration;
+
+use gpui_kit::component::{ActiveTheme as _, ThemeMode, WindowExt as _};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
+    WindowOptions, px, size,
+};
+use termon_core::AppCore;
+use termon_settings::ThemePreference;
+
+use crate::hosts::HostStore;
+use crate::settings::SettingsModel;
+use crate::shell::Workspace;
+
+async fn open_workspace(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workspace>) {
+    open_workspace_sized(cx, 1100.).await
+}
+
+async fn open_workspace_sized(
+    cx: &mut TestAppContext,
+    width: f32,
+) -> (AnyWindowHandle, Entity<Workspace>) {
+    // Service calls complete on the core's Tokio threads.
+    cx.executor().allow_parking();
+    let core = AppCore::start_in_memory().expect("in-memory core");
+    cx.update(|cx| crate::init(core, cx).expect("init"));
+    let (handle, workspace) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(width), px(760.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Workspace::new(window, cx)),
+            )
+        })
+        .await
+        .expect("open window");
+    settle(cx, |cx| {
+        HostStore::global(cx).read(cx).state() == &crate::hosts::LoadState::Ready
+    });
+    (handle, workspace)
+}
+
+/// Runs GPUI work until `done` holds, giving the I/O runtime real time to answer.
+fn settle(cx: &mut TestAppContext, done: impl Fn(&App) -> bool) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if cx.update(|cx| done(cx)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("condition not reached");
+}
+
+/// Clicks at a window-local point, for targets found by accessibility label.
+fn click_point(
+    window: &mut gpui_kit::Window,
+    point: gpui_kit::Point<gpui_kit::Pixels>,
+    cx: &mut App,
+) {
+    use gpui_kit::test::TestEventExt as _;
+    window.pointer_down(point, gpui_kit::MouseButton::Left, cx);
+    window.pointer_up(point, gpui_kit::MouseButton::Left, cx);
+}
+
+/// Lets the side sheet finish sliding in so its controls are at their final position.
+fn finish_animations(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        render(cx, handle);
+        cx.run_until_parked();
+    }
+}
+
+fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+async fn adds_a_host_through_the_new_host_sheet(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("host-hostname").is_none());
+        window.click("new-host", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // The sheet opens with the required field focused.
+        assert_eq!(window.find("host-hostname").focused(), Some(true));
+        window.input("db.example.com", cx);
+        window.click("host-username", cx);
+        window.input("deploy", cx);
+        window.click("host-port", cx);
+        window.input("2222", cx);
+        window.click("host-save", cx);
+    })
+    .unwrap();
+
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    cx.update(|cx| {
+        let store = HostStore::global(cx);
+        let host = &store.read(cx).hosts()[0];
+        assert_eq!(host.name, "db.example.com");
+        assert_eq!(host.username, "deploy");
+        assert_eq!(host.port, 2222);
+    });
+    render(cx, handle);
+    cx.update_window(handle, |_, window, _| {
+        assert!(
+            window.try_find("host-hostname").is_none(),
+            "sheet closes after saving"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn invalid_input_keeps_the_sheet_open_and_saves_nothing(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-host", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-port", cx);
+        window.input("70000", cx);
+        window.click("host-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    render(cx, handle);
+    cx.update_window(handle, |_, window, _| {
+        let hostname = window.find("host-hostname");
+        assert!(hostname.visible(), "sheet stays open");
+        // Focus moves to the first field that needs attention.
+        assert_eq!(hostname.focused(), Some(true));
+    })
+    .unwrap();
+    cx.update(|cx| assert!(HostStore::global(cx).read(cx).hosts().is_empty()));
+}
+
+#[gpui_kit::test]
+async fn theme_toggle_switches_mode_and_persists_the_preference(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    let was_dark = cx.update(|cx| cx.theme().mode.is_dark());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-theme", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let expected = if was_dark {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        assert_eq!(cx.theme().mode, expected);
+        let preference = SettingsModel::global(cx)
+            .read(cx)
+            .settings()
+            .appearance
+            .theme;
+        let expected = if was_dark {
+            ThemePreference::Light
+        } else {
+            ThemePreference::Dark
+        };
+        assert_eq!(preference, expected);
+    });
+
+    // The preference reached storage, not just memory.
+    let expected = if was_dark {
+        ThemePreference::Light
+    } else {
+        ThemePreference::Dark
+    };
+    settle(cx, |cx| {
+        crate::core(cx)
+            .settings()
+            .load_blocking()
+            .unwrap()
+            .appearance
+            .theme
+            == expected
+    });
+}
+
+#[gpui_kit::test]
+async fn deleting_a_host_requires_confirmation(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (handle, _) = open_workspace(cx).await;
+
+    let draft = termon_hosts::HostDraft {
+        hostname: "old.example.com".into(),
+        ..Default::default()
+    };
+    let task = cx.update(|cx| {
+        HostStore::global(cx).update(cx, |store, cx| {
+            store.create(draft, termon_core::PasswordChange::Keep, cx)
+        })
+    });
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    let host = task.await.expect("created");
+    let card = format!("host-card-{}", host.id);
+
+    // The card's context menu offers Delete….
+    let open_delete_alert = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(gpui_kit::SharedString::from(card.clone()), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("Delete…");
+            click_point(window, item.bounds().center(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    open_delete_alert(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cancel = window.find_by_label("Cancel");
+        click_point(window, cancel.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            HostStore::global(cx).read(cx).hosts().len(),
+            1,
+            "cancel keeps the host"
+        )
+    });
+
+    open_delete_alert(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let delete = window.find_by_label("Delete");
+        click_point(window, delete.bounds().center(), cx);
+    })
+    .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().is_empty());
+}
+
+#[gpui_kit::test]
+async fn row_context_menu_acts_on_the_right_clicked_host(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (handle, _) = open_workspace(cx).await;
+
+    for hostname in ["a.example.com", "b.example.com"] {
+        let draft = termon_hosts::HostDraft {
+            hostname: hostname.into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            HostStore::global(cx).update(cx, |store, cx| {
+                store.create(draft, termon_core::PasswordChange::Keep, cx)
+            })
+        })
+        .detach();
+    }
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 2);
+    let target = cx.update(|cx| {
+        HostStore::global(cx)
+            .read(cx)
+            .hosts()
+            .iter()
+            .find(|h| h.hostname == "a.example.com")
+            .unwrap()
+            .id
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(
+            gpui_kit::SharedString::from(format!("host-card-{target}")),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let item = window.find_by_label("Duplicate");
+        click_point(window, item.bounds().center(), cx);
+    })
+    .unwrap();
+
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 3);
+    cx.update(|cx| {
+        let store = HostStore::global(cx);
+        let names: Vec<String> = store
+            .read(cx)
+            .hosts()
+            .iter()
+            .map(|h| h.name.clone())
+            .collect();
+        assert!(
+            names.contains(&"a.example.com copy".to_string()),
+            "{names:?}"
+        );
+    });
+}
+
+fn create_host(cx: &mut TestAppContext, draft: termon_hosts::HostDraft) -> termon_hosts::Host {
+    let before = cx.update(|cx| HostStore::global(cx).read(cx).hosts().len());
+    let task = cx.update(|cx| {
+        HostStore::global(cx).update(cx, |store, cx| {
+            store.create(draft, termon_core::PasswordChange::Keep, cx)
+        })
+    });
+    settle(cx, |cx| {
+        HostStore::global(cx).read(cx).hosts().len() == before + 1
+    });
+    cx.foreground_executor().block_on(task).expect("created")
+}
+
+fn create_group(cx: &mut TestAppContext, name: &str) -> termon_hosts::HostGroup {
+    let task = cx.update(|cx| {
+        HostStore::global(cx).update(cx, |store, cx| store.create_group(name.into(), cx))
+    });
+    let name = name.to_string();
+    settle(cx, move |cx| {
+        HostStore::global(cx)
+            .read(cx)
+            .groups()
+            .iter()
+            .any(|g| g.name == name)
+    });
+    cx.foreground_executor()
+        .block_on(task)
+        .expect("group created")
+}
+
+fn exists(cx: &mut TestAppContext, handle: AnyWindowHandle, id: String) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(gpui_kit::SharedString::from(id)).is_some()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn layout_toggle_switches_cards_to_rows_and_persists(cx: &mut TestAppContext) {
+    use termon_settings::HostLayout;
+    let (handle, _) = open_workspace(cx).await;
+    let host = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "web.example.com".into(),
+            ..Default::default()
+        },
+    );
+    assert!(exists(cx, handle, format!("host-card-{}", host.id)));
+    assert!(!exists(cx, handle, format!("host-row-{}", host.id)));
+
+    cx.update_window(handle, |_, window, cx| window.click("layout-list", cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(exists(cx, handle, format!("host-row-{}", host.id)));
+    assert!(!exists(cx, handle, format!("host-card-{}", host.id)));
+    settle(cx, |cx| {
+        crate::core(cx)
+            .settings()
+            .load_blocking()
+            .unwrap()
+            .hosts
+            .layout
+            == HostLayout::List
+    });
+}
+
+#[gpui_kit::test]
+async fn opening_a_group_shows_its_hosts_and_new_hosts_start_in_it(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    let group = create_group(cx, "prod");
+    let inside = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "db.prod.internal".into(),
+            group_id: Some(group.id),
+            ..Default::default()
+        },
+    );
+
+    // At the top level the group is a card and its host is not listed.
+    assert!(exists(cx, handle, format!("group-card-{}", group.id)));
+    assert!(!exists(cx, handle, format!("host-card-{}", inside.id)));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(
+            gpui_kit::SharedString::from(format!("group-card-{}", group.id)),
+            cx,
+        )
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(exists(cx, handle, format!("host-card-{}", inside.id)));
+
+    cx.update_window(handle, |_, window, cx| window.click("new-host", cx))
+        .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("cache.prod.internal", cx);
+        window.click("host-save", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 2);
+    cx.update(|cx| {
+        let store = HostStore::global(cx);
+        let created = store
+            .read(cx)
+            .hosts()
+            .iter()
+            .find(|h| h.hostname == "cache.prod.internal")
+            .cloned()
+            .unwrap();
+        assert_eq!(created.group_id, Some(group.id));
+    });
+}
+
+#[gpui_kit::test]
+async fn the_edit_button_opens_the_host_in_the_side_sheet(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    let host = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "old.example.com".into(),
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::SharedString::from(format!("edit-{}", host.id)),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find("host-delete").visible(),
+            "edit sheet offers delete"
+        );
+        window.click("host-name", cx);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            cx,
+        );
+        window.input("Primary web", cx);
+        window.click("host-save", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        HostStore::global(cx).read(cx).hosts()[0].name == "Primary web"
+    });
+    render(cx, handle);
+    assert!(
+        !exists(cx, handle, "host-save".into()),
+        "sheet closes after saving"
+    );
+}
+
+#[gpui_kit::test]
+async fn search_filters_hosts_across_groups(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    let group = create_group(cx, "staging");
+    let grouped = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "api.staging.internal".into(),
+            group_id: Some(group.id),
+            ..Default::default()
+        },
+    );
+    let other = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "mail.example.com".into(),
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-search", cx);
+        window.input("api", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Results are flat: the grouped match shows, the group card and non-match don't.
+    assert!(exists(cx, handle, format!("host-card-{}", grouped.id)));
+    assert!(!exists(cx, handle, format!("host-card-{}", other.id)));
+    assert!(!exists(cx, handle, format!("group-card-{}", group.id)));
+}
+
+#[gpui_kit::test]
+async fn deleting_a_group_keeps_its_hosts(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (handle, _) = open_workspace(cx).await;
+    let group = create_group(cx, "old");
+    let host = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "keep.example.com".into(),
+            group_id: Some(group.id),
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(
+            gpui_kit::SharedString::from(format!("group-card-{}", group.id)),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let item = window.find_by_label("Delete group…");
+        click_point(window, item.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let delete = window.find_by_label("Delete group");
+        click_point(window, delete.bounds().center(), cx);
+    })
+    .unwrap();
+
+    settle(cx, |cx| HostStore::global(cx).read(cx).groups().is_empty());
+    cx.update(|cx| {
+        let store = HostStore::global(cx);
+        let kept = store.read(cx).host(host.id).expect("host kept");
+        assert_eq!(kept.group_id, None);
+    });
+    assert!(exists(cx, handle, format!("host-card-{}", host.id)));
+}
+
+#[gpui_kit::test]
+async fn typing_user_at_host_offers_to_add_it_prefilled(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("add-typed-host").is_none());
+        window.click("host-search", cx);
+        window.input("deploy@web-9.example.com:2222", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("add-typed-host", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-save", cx);
+    })
+    .unwrap();
+
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    cx.update(|cx| {
+        let store = HostStore::global(cx);
+        let host = &store.read(cx).hosts()[0];
+        assert_eq!(host.hostname, "web-9.example.com");
+        assert_eq!(host.username, "deploy");
+        assert_eq!(host.port, 2222);
+    });
+}
+
+fn secondary(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
+    }
+}
+
+/// Opens the ⌘K palette, types `query` and confirms the first match.
+fn run_in_palette(cx: &mut TestAppContext, handle: AnyWindowHandle, query: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-search", cx);
+        window.press(&secondary("k"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input(query, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    render(cx, handle);
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+}
+
+#[gpui_kit::test]
+async fn command_palette_runs_commands_and_connects_to_hosts(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    // A closed local port: connecting fails fast without touching the network.
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    create_host(
+        cx,
+        termon_hosts::HostDraft {
+            name: "Billing database".into(),
+            hostname: "127.0.0.1".into(),
+            port: closed_port.to_string(),
+            username: "deploy".into(),
+            ..Default::default()
+        },
+    );
+
+    run_in_palette(cx, handle, "new host");
+    assert!(
+        exists(cx, handle, "host-hostname".into()),
+        "“New host…” opens the sheet"
+    );
+    assert!(!exists(cx, handle, "host-delete".into()), "in create mode");
+
+    cx.update_window(handle, |_, window, cx| window.close_sheet(cx))
+        .unwrap();
+    finish_animations(cx, handle);
+
+    run_in_palette(cx, handle, "billing");
+    cx.update(|cx| {
+        let session = workspace.read(cx).active_session(cx);
+        let session = session.expect("choosing a host opens a session tab");
+        assert_eq!(session.read(cx).name(), "Billing database");
+    });
+    // The refused connection is reported in the tab, with a way to retry.
+    let mut reported = false;
+    for _ in 0..500 {
+        cx.run_until_parked();
+        render(cx, handle);
+        if exists(cx, handle, "session-error".into()) {
+            reported = exists(cx, handle, "session-retry".into());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(reported, "the failure and Try again are shown");
+}
+
+#[gpui_kit::test]
+async fn a_typed_password_is_saved_to_the_keychain_not_the_host(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-host", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("db.example.com", cx);
+        window.click("host-password", cx);
+        window.input("hunter2", cx);
+        window.click("host-save", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+
+    let (id, saved) = cx.update(|cx| {
+        let store = HostStore::global(cx);
+        let host = &store.read(cx).hosts()[0];
+        (host.id, host.password_saved)
+    });
+    assert!(saved, "the host records that a password is saved");
+    let password = cx.update(|cx| crate::core(cx).hosts().password(id));
+    let password = futures_lite_block_on(password).unwrap().unwrap();
+    assert_eq!(password.expose(), "hunter2");
+
+    // Editing offers to forget it instead of showing it.
+    cx.update(|cx| {
+        cx.update_window(handle, |_, window, cx| {
+            crate::hosts::edit_host(id, window, cx)
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+    assert!(exists(cx, handle, "host-forget-password".into()));
+}
+
+#[gpui_kit::test]
+async fn generating_a_key_from_the_palette_saves_it_to_the_library(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    settle(cx, |cx| {
+        crate::keys::KeyStore::global(cx).read(cx).state() == &crate::hosts::LoadState::Ready
+    });
+
+    run_in_palette(cx, handle, "generate ssh");
+    assert!(exists(cx, handle, "generate-key-name".into()));
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    settle(cx, |cx| {
+        crate::keys::KeyStore::global(cx).read(cx).keys().len() == 1
+    });
+
+    let key = cx.update(|cx| crate::keys::KeyStore::global(cx).read(cx).keys()[0].clone());
+    assert_eq!(key.name, "Termon key");
+    assert_eq!(key.algorithm, "ssh-ed25519");
+    let clipboard = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(clipboard.as_deref(), Some(key.public_key.as_str()));
+
+    // Let the dialog finish closing before reopening the palette.
+    finish_animations(cx, handle);
+    run_in_palette(cx, handle, "go to keys");
+    render(cx, handle);
+
+    assert!(exists(cx, handle, format!("key-row-{}", key.id)));
+}
+
+/// Waits for a core future from a test thread; service futures complete on
+/// the core's own runtime.
+fn futures_lite_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    futures_lite::future::block_on(future)
+}
+
+#[gpui_kit::test]
+async fn typing_a_destination_in_the_palette_offers_to_add_it(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    run_in_palette(cx, handle, "deploy@web.example.com:2222");
+    assert!(
+        exists(cx, handle, "host-hostname".into()),
+        "the new host sheet opened"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.click("host-save", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    cx.update(|cx| {
+        let store = HostStore::global(cx);
+        let host = &store.read(cx).hosts()[0];
+        assert_eq!(host.hostname, "web.example.com");
+        assert_eq!(host.username, "deploy");
+        assert_eq!(host.port, 2222);
+    });
+}
+
+/// Runs GPUI work until `done` holds, allowing several seconds for network I/O.
+fn settle_slowly(cx: &mut TestAppContext, what: &str, done: impl Fn(&App) -> bool) {
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if cx.update(|cx| done(cx)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("never reached: {what}");
+}
+
+fn active_session_text(workspace: &Entity<Workspace>, cx: &App) -> String {
+    workspace
+        .read(cx)
+        .active_session(cx)
+        .map(|session| session.read(cx).visible_text())
+        .unwrap_or_default()
+}
+
+#[gpui_kit::test]
+async fn double_clicking_a_host_opens_a_live_terminal(cx: &mut TestAppContext) {
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    let draft = termon_hosts::HostDraft {
+        name: "Test box".into(),
+        hostname: "127.0.0.1".into(),
+        port: server.port.to_string(),
+        username: USER.into(),
+        ..Default::default()
+    };
+    let host = cx
+        .update(|cx| {
+            HostStore::global(cx).update(cx, |store, cx| {
+                store.create(
+                    draft,
+                    termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                    cx,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+
+    // Double-click: a session tab opens and asks about the unknown host key.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click(
+            gpui_kit::SharedString::from(format!("host-card-{}", host.id)),
+            cx,
+        );
+    })
+    .unwrap();
+    let mut trusted = false;
+    for _ in 0..500 {
+        cx.run_until_parked();
+        render(cx, handle);
+        if exists(cx, handle, "session-trust".into()) {
+            cx.update_window(handle, |_, window, cx| {
+                assert!(window.find("session-fingerprint").visible());
+                window.click("session-trust", cx);
+            })
+            .unwrap();
+            trusted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(trusted, "the host key question never appeared");
+
+    // The shell's greeting arrives, and typing is echoed back.
+    settle_slowly(cx, "greeting", |cx| {
+        active_session_text(&workspace, cx).contains("welcome")
+    });
+    let saved = cx
+        .update(|cx| crate::core(cx).known_hosts().get("127.0.0.1", server.port))
+        .await
+        .unwrap()
+        .expect("the trusted key is saved");
+    assert_eq!(saved.fingerprint, server.fingerprint());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for key in ["h", "i", "!"] {
+            window.press(key, cx);
+        }
+    })
+    .unwrap();
+    settle_slowly(cx, "echo", |cx| {
+        active_session_text(&workspace, cx).contains("$ hi!")
+    });
+
+    // The server's OS was detected and saved.
+    settle_slowly(cx, "os detection", |cx| {
+        HostStore::global(cx).read(cx).hosts()[0].os == termon_hosts::HostOs::Ubuntu
+    });
+
+    // The network drops. The tab stays with its scrollback, reconnects in
+    // the background (the saved key and password need no questions), marks
+    // the new shell, and typing works again.
+    server.drop_connections();
+    settle_slowly(cx, "reconnection", |cx| {
+        let text = active_session_text(&workspace, cx);
+        text.contains("Reconnected") && text.trim_end().ends_with("$")
+    });
+    let text = cx.update(|cx| active_session_text(&workspace, cx));
+    assert!(text.contains("$ hi!"), "scrollback was lost:\n{text}");
+    cx.update(|cx| assert_eq!(workspace.read(cx).sessions(cx).len(), 1));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("session-reconnecting").is_none());
+        for key in ["o", "k"] {
+            window.press(key, cx);
+        }
+    })
+    .unwrap();
+    settle_slowly(cx, "echo after reconnecting", |cx| {
+        active_session_text(&workspace, cx).contains("$ ok")
+    });
+
+    // Closing the tab returns to the library.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-w"
+            } else {
+                "ctrl-shift-w"
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(workspace.read(cx).active_session(cx).is_none());
+        assert!(workspace.read(cx).sessions(cx).is_empty());
+    });
+    drop(server);
+    runtime.shutdown_background();
+}
+
+#[gpui_kit::test]
+async fn terminal_colors_stay_legible_in_light_and_dark_themes(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    for _ in 0..2 {
+        cx.update(|cx| {
+            let palette = crate::theme::terminal_palette(cx);
+            let mode = cx.theme().mode;
+            let bg = palette.background;
+            assert!(palette.foreground.contrast(bg) >= 4.5, "{mode:?} text");
+            // Red, green, yellow, blue, magenta, cyan and their bright variants
+            // (bright is also how bold text is drawn).
+            for i in (1..=6).chain(9..=14) {
+                let ratio = palette.ansi[i].contrast(bg);
+                assert!(
+                    ratio >= crate::theme::MIN_TERMINAL_CONTRAST,
+                    "{mode:?} ANSI color {i} has contrast {ratio:.2}"
+                );
+            }
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("toggle-theme", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+async fn a_server_outage_keeps_the_tab_and_offers_reconnect_now(cx: &mut TestAppContext) {
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    let draft = termon_hosts::HostDraft {
+        name: "Flaky box".into(),
+        hostname: "127.0.0.1".into(),
+        port: server.port.to_string(),
+        username: USER.into(),
+        ..Default::default()
+    };
+    let host = cx
+        .update(|cx| {
+            HostStore::global(cx).update(cx, |store, cx| {
+                store.create(
+                    draft,
+                    termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                    cx,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click(
+            gpui_kit::SharedString::from(format!("host-card-{}", host.id)),
+            cx,
+        );
+    })
+    .unwrap();
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if exists(cx, handle, "session-trust".into()) {
+            cx.update_window(handle, |_, window, cx| window.click("session-trust", cx))
+                .unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    settle_slowly(cx, "greeting", |cx| {
+        active_session_text(&workspace, cx).contains("welcome")
+    });
+
+    // The server goes away. After the immediate retry fails, the bar counts
+    // down to the next attempt; the terminal and its text stay.
+    server.stop();
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if exists(cx, handle, "session-reconnect-now".into()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(exists(cx, handle, "session-reconnect-now".into()));
+    cx.update(|cx| {
+        assert!(active_session_text(&workspace, cx).contains("welcome"));
+        assert_eq!(workspace.read(cx).sessions(cx).len(), 1);
+    });
+
+    // Typing while it's down goes nowhere, now or later.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("z", cx);
+        window.press("z", cx);
+    })
+    .unwrap();
+
+    // The server is back; "Reconnect now" skips the wait.
+    runtime.block_on(server.resume());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("session-reconnect-now", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "reconnection", |cx| {
+        let text = active_session_text(&workspace, cx);
+        text.contains("Reconnected") && text.trim_end().ends_with("$")
+    });
+    let text = cx.update(|cx| active_session_text(&workspace, cx));
+    assert!(!text.contains("zz"), "offline typing was sent:\n{text}");
+    assert!(!exists(cx, handle, "session-reconnecting".into()));
+    drop(server);
+    runtime.shutdown_background();
+}
+
+#[gpui_kit::test]
+async fn the_completion_menu_completes_with_tab_and_learns_commands(cx: &mut TestAppContext) {
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    let draft = termon_hosts::HostDraft {
+        name: "Box".into(),
+        hostname: "127.0.0.1".into(),
+        port: server.port.to_string(),
+        username: USER.into(),
+        ..Default::default()
+    };
+    let host = cx
+        .update(|cx| {
+            HostStore::global(cx).update(cx, |store, cx| {
+                store.create(
+                    draft,
+                    termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                    cx,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click(
+            gpui_kit::SharedString::from(format!("host-card-{}", host.id)),
+            cx,
+        );
+    })
+    .unwrap();
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if exists(cx, handle, "session-trust".into()) {
+            cx.update_window(handle, |_, window, cx| window.click("session-trust", cx))
+                .unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    settle_slowly(cx, "prompt", |cx| {
+        active_session_text(&workspace, cx).contains("welcome")
+    });
+    let press = |cx: &mut TestAppContext, keys: &[&str]| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for key in keys {
+                window.press(key, cx);
+            }
+        })
+        .unwrap();
+    };
+    let wait_for_menu = |cx: &mut TestAppContext, open: bool| {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if exists(cx, handle, "completion-menu".into()) == open {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = cx.update(|cx| active_session_text(&workspace, cx));
+        panic!(
+            "the menu never {}:\n{}",
+            if open { "opened" } else { "closed" },
+            text.trim_end()
+        );
+    };
+
+    // A command name completes with Tab.
+    press(cx, &["s", "y", "s", "t"]);
+    wait_for_menu(cx, true);
+    press(cx, &["tab"]);
+    settle_slowly(cx, "command completed", |cx| {
+        active_session_text(&workspace, cx).contains("$ systemctl")
+    });
+
+    // Then its subcommand.
+    press(cx, &["space", "r", "e", "s"]);
+    wait_for_menu(cx, true);
+    press(cx, &["tab"]);
+    settle_slowly(cx, "subcommand completed", |cx| {
+        active_session_text(&workspace, cx).contains("$ systemctl restart")
+    });
+
+    // Enter runs it (the shell's own line), and it's remembered.
+    press(cx, &["space", "n", "g", "i", "n", "x", "enter"]);
+    settle_slowly(cx, "fresh prompt", |cx| {
+        active_session_text(&workspace, cx)
+            .trim_end()
+            .ends_with("$")
+    });
+    let mut saved = Vec::new();
+    for _ in 0..500 {
+        saved = cx
+            .update(|cx| crate::core(cx).history().load(host.id))
+            .await
+            .unwrap();
+        if !saved.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].command, "systemctl restart nginx");
+    assert!(saved[0].this_host);
+
+    // History comes first next time; Esc closes the menu, and Tab then goes
+    // to the shell instead.
+    press(cx, &["s", "y"]);
+    wait_for_menu(cx, true);
+    press(cx, &["escape"]);
+    wait_for_menu(cx, false);
+    press(cx, &["enter"]);
+
+    // ↓ then Enter picks the history line and runs it.
+    press(cx, &["s", "y"]);
+    wait_for_menu(cx, true);
+    press(cx, &["down", "up", "enter"]);
+    settle_slowly(cx, "history line run", |cx| {
+        active_session_text(&workspace, cx)
+            .matches("$ systemctl restart nginx\n")
+            .count()
+            == 2
+    });
+    let mut uses = 0;
+    for _ in 0..500 {
+        uses = cx
+            .update(|cx| crate::core(cx).history().load(host.id))
+            .await
+            .unwrap()
+            .iter()
+            .find(|e| e.command == "systemctl restart nginx")
+            .map_or(0, |e| e.uses);
+        if uses == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(uses, 2, "running it from the menu counts as a use");
+
+    // With no menu, Tab goes to the shell (here echoed as a tab stop).
+    press(cx, &["x", "q"]);
+    press(cx, &["tab", "z"]);
+    settle_slowly(cx, "tab reached the shell", |cx| {
+        active_session_text(&workspace, cx).contains("$ xq    z")
+    });
+    drop(server);
+    runtime.shutdown_background();
+}
+
+#[gpui_kit::test]
+async fn the_sidebar_navigates_by_click_and_keyboard_and_shows_counts(cx: &mut TestAppContext) {
+    use crate::shell::Destination;
+    let (handle, workspace) = open_workspace(cx).await;
+    create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "web.example.com".into(),
+            favorite: true,
+            ..Default::default()
+        },
+    );
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    // Wide window: labels and counts, Settings and the storage line at the bottom.
+    assert!(!workspace.read_with(cx, |w, _| w.sidebar_compact()));
+    for id in [
+        "nav-hosts-count",
+        "nav-favorites-count",
+        "sidebar-storage",
+        "nav-settings",
+    ] {
+        assert!(exists(cx, handle, id.into()), "{id} missing");
+    }
+    assert!(!exists(cx, handle, "nav-settings-count".into()));
+
+    cx.update_window(handle, |_, window, cx| window.click("nav-favorites", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        workspace.read_with(cx, |w, _| w.destination()),
+        Destination::Favorites
+    );
+
+    // ↓ moves focus to the next row, Enter opens it and keeps focus there.
+    let sidebar = workspace.read_with(cx, |w, _| w.sidebar().clone());
+    cx.update_window(handle, |_, window, cx| {
+        let row = sidebar.read(cx).row_focus(1);
+        window.focus(&row, cx);
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        workspace.read_with(cx, |w, _| w.destination()),
+        Destination::Keys
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.press("up", cx);
+        window.press("up", cx);
+        window.press("space", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        workspace.read_with(cx, |w, _| w.destination()),
+        Destination::Hosts
+    );
+}
+
+#[gpui_kit::test]
+async fn the_sidebar_toggle_saves_compact_mode_and_hides_counts(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    assert!(exists(cx, handle, "nav-hosts-count".into()));
+
+    cx.update_window(handle, |_, window, cx| window.click("collapse", cx))
+        .unwrap();
+    cx.run_until_parked();
+    render(cx, handle);
+    assert!(workspace.read_with(cx, |w, _| w.sidebar_compact()));
+    assert!(!exists(cx, handle, "nav-hosts-count".into()));
+    assert!(exists(cx, handle, "nav-hosts".into()));
+    settle(cx, |cx| {
+        crate::core(cx)
+            .settings()
+            .load_blocking()
+            .unwrap()
+            .layout
+            .sidebar_collapsed
+    });
+}
+
+#[gpui_kit::test]
+async fn a_narrow_window_is_compact_and_the_toggle_expands_it_without_saving(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace) = open_workspace_sized(cx, 900.).await;
+    render(cx, handle);
+    assert!(workspace.read_with(cx, |w, _| w.sidebar_compact()));
+    assert!(!exists(cx, handle, "nav-hosts-count".into()));
+
+    cx.update_window(handle, |_, window, cx| window.click("collapse", cx))
+        .unwrap();
+    cx.run_until_parked();
+    render(cx, handle);
+    assert!(!workspace.read_with(cx, |w, _| w.sidebar_compact()));
+    assert!(exists(cx, handle, "nav-hosts-count".into()));
+    cx.run_until_parked();
+    let saved = cx.update(|cx| {
+        crate::core(cx)
+            .settings()
+            .load_blocking()
+            .unwrap()
+            .layout
+            .sidebar_collapsed
+    });
+    assert!(!saved, "a narrow-window expand is not saved");
+}
+
+#[gpui_kit::test]
+async fn the_library_tab_is_a_design_tab(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    assert!(exists(cx, handle, "tab-library".into()));
+    assert!(exists(cx, handle, "session-tabs".into()));
+}
+
+/// Connects to a fresh test server and waits for its greeting.
+async fn live_session(
+    cx: &mut TestAppContext,
+) -> (
+    tokio::runtime::Runtime,
+    termon_ssh::testing::TestServer,
+    AnyWindowHandle,
+    Entity<Workspace>,
+) {
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    let draft = termon_hosts::HostDraft {
+        name: "Box".into(),
+        hostname: "127.0.0.1".into(),
+        port: server.port.to_string(),
+        username: USER.into(),
+        ..Default::default()
+    };
+    let host = cx
+        .update(|cx| {
+            HostStore::global(cx).update(cx, |store, cx| {
+                store.create(
+                    draft,
+                    termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                    cx,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click(
+            gpui_kit::SharedString::from(format!("host-card-{}", host.id)),
+            cx,
+        );
+    })
+    .unwrap();
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if exists(cx, handle, "session-trust".into()) {
+            cx.update_window(handle, |_, window, cx| window.click("session-trust", cx))
+                .unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    settle_slowly(cx, "prompt", |cx| {
+        active_session_text(&workspace, cx).contains("welcome")
+    });
+    (runtime, server, handle, workspace)
+}
+
+/// Commits text through the platform text-input path, as an IME does.
+fn commit_text(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    text: &str,
+) {
+    let session = workspace.read_with(cx, |w, cx| w.active_session(cx).unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        let bounds = Bounds::new(Default::default(), size(px(800.), px(600.)));
+        gpui_kit::test::TestInput::new(gpui_kit::ElementInputHandler::new(bounds, session), window)
+            .commit_text(text, cx);
+    })
+    .unwrap();
+}
+
+fn server_input(server: &termon_ssh::testing::TestServer) -> String {
+    String::from_utf8_lossy(&server.seen().input).into_owned()
+}
+
+#[gpui_kit::test]
+async fn input_methods_compose_text_and_commit_it_to_the_server(cx: &mut TestAppContext) {
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    let session = workspace.read_with(cx, |w, cx| w.active_session(cx).unwrap());
+
+    // A dead key: the accent is shown at the cursor, nothing is sent yet.
+    cx.update_window(handle, |_, window, cx| {
+        let bounds = Bounds::new(Default::default(), size(px(800.), px(600.)));
+        gpui_kit::test::TestInput::new(
+            gpui_kit::ElementInputHandler::new(bounds, session.clone()),
+            window,
+        )
+        .compose_text(None, "´", None, cx);
+    })
+    .unwrap();
+    assert_eq!(
+        session.read_with(cx, |v, _| v.marked_text().map(str::to_owned)),
+        Some("´".into())
+    );
+    assert!(!server_input(&server).contains('´'));
+
+    // Committing replaces the composition and goes to the shell.
+    commit_text(cx, handle, &workspace, "é");
+    assert_eq!(
+        session.read_with(cx, |v, _| v.marked_text().map(str::to_owned)),
+        None
+    );
+    settle_slowly(cx, "echo", |cx| {
+        active_session_text(&workspace, cx).contains("$ é")
+    });
+    commit_text(cx, handle, &workspace, "日本");
+    settle_slowly(cx, "cjk echo", |cx| {
+        active_session_text(&workspace, cx).contains("$ é日本")
+    });
+    assert!(server_input(&server).contains("é日本"));
+
+    // Plain keys still arrive (through the same path).
+    cx.update_window(handle, |_, window, cx| {
+        window.press("a", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "line", |_| server_input(&server).ends_with("é日本a\r"));
+}
+
+#[gpui_kit::test]
+async fn programs_with_mouse_reporting_get_clicks_and_shift_still_selects(cx: &mut TestAppContext) {
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    // The test shell echoes input, so typing the mode switch turns it on:
+    // click reports in SGR encoding, plus a title.
+    commit_text(
+        cx,
+        handle,
+        &workspace,
+        "\u{1b}[?1000h\u{1b}[?1006h\u{1b}]0;deploy logs\u{7}",
+    );
+    settle_slowly(cx, "title", |cx| {
+        workspace
+            .read(cx)
+            .active_session(cx)
+            .unwrap()
+            .read(cx)
+            .title()
+            .as_deref()
+            == Some("deploy logs")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("terminal", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "press and release", |_| {
+        let input = server_input(&server);
+        input.contains("\u{1b}[<0;") && input.contains("m")
+    });
+    let reports = server_input(&server).matches("\u{1b}[<0;").count();
+    assert_eq!(reports, 2, "one press and one release");
+
+    // Shift-click is the user's: a selection, no report.
+    cx.update_window(handle, |_, window, cx| {
+        window.click_with_modifiers("terminal", gpui_kit::Modifiers::shift(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(server_input(&server).matches("\u{1b}[<0;").count(), 2);
+}
+
+#[gpui_kit::test]
+async fn find_select_all_and_zoom_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, _workspace) = live_session(cx).await;
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // Select all + copy takes the whole screen.
+    press(cx, &secondary("a"));
+    press(cx, &secondary("c"));
+    let copied = cx
+        .update(|cx| cx.read_from_clipboard().and_then(|i| i.text()))
+        .unwrap();
+    assert!(copied.contains("welcome"), "{copied:?}");
+
+    // Find: a match selects it; a miss says so; Esc closes.
+    press(cx, &secondary("f"));
+    assert!(exists(cx, handle, "find-bar".into()));
+    cx.update_window(handle, |_, window, cx| window.input("WELCOME", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        exists(cx, handle, "find-missed".into()),
+        "capitals are case-sensitive"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0.."WELCOME".len() {
+            window.press("backspace", cx);
+        }
+        window.input("welc", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!exists(cx, handle, "find-missed".into()));
+    // Esc closes the bar; the match stays selected for ⌘C.
+    press(cx, "escape");
+    assert!(!exists(cx, handle, "find-bar".into()));
+    press(cx, &secondary("c"));
+    let copied = cx
+        .update(|cx| cx.read_from_clipboard().and_then(|i| i.text()))
+        .unwrap();
+    assert_eq!(copied, "welc");
+
+    // Zoom is saved; ⌘0 goes back to the theme's size.
+    let theme_size = cx.update(|cx| f32::from(cx.theme().mono_font_size).round() as u16);
+    press(cx, &secondary("="));
+    settle(cx, |cx| {
+        crate::settings::SettingsModel::global(cx)
+            .read(cx)
+            .settings()
+            .terminal
+            .font_size
+            == Some(theme_size + 1)
+    });
+    press(cx, &secondary("0"));
+    settle(cx, |cx| {
+        crate::settings::SettingsModel::global(cx)
+            .read(cx)
+            .settings()
+            .terminal
+            .font_size
+            .is_none()
+    });
+}
+
+#[gpui_kit::test]
+async fn the_settings_page_scrolls(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    cx.update_window(handle, |_, window, cx| window.click("nav-settings", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let top = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("clear-history").bounds().origin.y
+        })
+        .unwrap()
+    };
+    let before = top(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                position: gpui_kit::point(px(700.), px(400.)),
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-300.))),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let after = top(cx);
+    assert!(
+        after < before - px(100.),
+        "the page didn't scroll: {before:?} → {after:?}"
+    );
+}
+
+/// Scrolls the pointer's area by `dy` pixels (negative: content moves up).
+fn scroll_at(cx: &mut TestAppContext, handle: AnyWindowHandle, x: f32, y: f32, dy: f32) {
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                position: gpui_kit::point(px(x), px(y)),
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(dy))),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn the_hosts_page_scrolls_in_grid_and_list(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    let mut last = None;
+    for i in 0..40 {
+        last = Some(create_host(
+            cx,
+            termon_hosts::HostDraft {
+                name: format!("host-{i:02}"),
+                hostname: format!("h{i}.example.com"),
+                ..Default::default()
+            },
+        ));
+    }
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 40);
+    let last = last.unwrap();
+    for (layout, prefix) in [(None, "host-card"), (Some("layout-list"), "host-row")] {
+        if let Some(toggle) = layout {
+            cx.update_window(handle, |_, window, cx| window.click(toggle, cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        let id = format!("{prefix}-{}", last.id);
+        let y = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find(gpui_kit::SharedString::from(id.clone()))
+                    .bounds()
+                    .origin
+                    .y
+            })
+            .unwrap()
+        };
+        let before = y(cx);
+        scroll_at(cx, handle, 700., 400., -400.);
+        let after = y(cx);
+        assert!(
+            after < before - px(100.),
+            "{prefix}: didn't scroll: {before:?} → {after:?}"
+        );
+        scroll_at(cx, handle, 700., 400., 4000.);
+    }
+}
+
+#[gpui_kit::test]
+async fn the_hosts_page_is_driven_from_the_keyboard(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (handle, workspace) = open_workspace(cx).await;
+    let group = create_group(cx, "prod");
+    let host = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            name: "Box".into(),
+            hostname: "127.0.0.1".into(),
+            port: "1".into(),
+            username: "deploy".into(),
+            ..Default::default()
+        },
+    );
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(gpui_kit::SharedString::from("host-search"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // ↓ leaves the search for the first item (the group), → moves to the host.
+    press(cx, "down");
+    press(cx, "right");
+    // Delete asks first; Cancel keeps the host.
+    press(cx, "delete");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cancel = window.find_by_label("Cancel");
+        click_point(window, cancel.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert!(HostStore::global(cx).read(cx).host(host.id).is_some()));
+
+    // Enter connects the selected host in a new tab.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::SharedString::from(format!("host-card-{}", host.id)),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    press(cx, "enter");
+    cx.update(|cx| assert_eq!(workspace.read(cx).sessions(cx).len(), 1, "enter connects"));
+
+    // Back on the hosts page, ← then Enter opens the group.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(gpui_kit::SharedString::from("tab-library"), cx);
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::SharedString::from(format!("host-card-{}", host.id)),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    press(cx, "left");
+    press(cx, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(gpui_kit::SharedString::from("empty-new-host"))
+                .is_some(),
+            "the empty group is open"
+        );
+        assert!(
+            window
+                .try_find(gpui_kit::SharedString::from(format!(
+                    "group-card-{}",
+                    group.id
+                )))
+                .is_none(),
+            "inside the group, its chip is gone"
+        );
+    })
+    .unwrap();
+}
+
+/// Waits (letting the SSH runtime work) until `done` holds after a frame.
+fn settle_window(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    what: &str,
+    done: impl Fn(&mut gpui_kit::Window) -> bool,
+) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        let ok = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                done(window)
+            })
+            .unwrap();
+        if ok {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn row_shown(window: &mut gpui_kit::Window, name: &str) -> bool {
+    window
+        .try_find(gpui_kit::SharedString::from(format!("file-row-{name}")))
+        .is_some()
+}
+
+/// Drops local files onto the Files panel, as Finder would.
+fn drop_files(cx: &mut TestAppContext, handle: AnyWindowHandle, paths: Vec<std::path::PathBuf>) {
+    let at = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("files-scroll").bounds().center()
+        })
+        .unwrap();
+    for event in [
+        gpui_kit::FileDropEvent::Entered {
+            position: at,
+            paths: gpui_kit::ExternalPaths(paths.into()),
+        },
+        gpui_kit::FileDropEvent::Pending { position: at },
+        gpui_kit::FileDropEvent::Submit { position: at },
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_event(gpui_kit::PlatformInput::FileDrop(event), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    let started = cx
+        .update_window(handle, |_, window, _| {
+            window
+                .try_find(gpui_kit::ElementId::from(("transfer", 2usize)))
+                .is_some()
+        })
+        .unwrap();
+    assert!(started, "the drop started an upload");
+    // (The last input was the keyboard: drops must work regardless.)
+}
+
+#[gpui_kit::test]
+async fn the_files_panel_browses_and_transfers_over_the_session(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let scratch = std::env::temp_dir().join(format!("termon-ui-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let (remote, local, downloads) = (
+        scratch.join("remote"),
+        scratch.join("local"),
+        scratch.join("dl"),
+    );
+    for dir in [&remote, &local, &downloads] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::create_dir(remote.join("docs")).unwrap();
+    std::fs::write(remote.join("docs/a.txt"), b"in docs").unwrap();
+    std::fs::write(remote.join("notes.txt"), b"hello").unwrap();
+    cx.update(|cx| cx.set_global(crate::files::DownloadFolder(downloads.clone())));
+
+    let (_runtime, server, handle, _workspace) = live_session(cx).await;
+    server.serve_files(&remote);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // ⌘⇧E opens the panel on the session's connection, at the home folder.
+    press(cx, &secondary("shift-e"));
+    settle_window(cx, handle, "the listing", |w| row_shown(w, "notes.txt"));
+    assert!(
+        cx.update_window(handle, |_, w, _| row_shown(w, "docs"))
+            .unwrap()
+    );
+
+    // Double-clicking a file downloads it to the download folder.
+    cx.update_window(handle, |_, window, cx| {
+        window.double_click("file-row-notes.txt", cx)
+    })
+    .unwrap();
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if std::fs::read(downloads.join("notes.txt")).is_ok_and(|b| b == b"hello") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read(downloads.join("notes.txt")).unwrap(),
+        b"hello"
+    );
+
+    // Double-clicking a folder opens it; the parent is one key away.
+    cx.update_window(handle, |_, window, cx| {
+        window.double_click("file-row-docs", cx)
+    })
+    .unwrap();
+    settle_window(cx, handle, "the docs folder", |w| row_shown(w, "a.txt"));
+
+    // New folder, named by typing.
+    cx.update_window(handle, |_, window, cx| window.click("files-new-folder", cx))
+        .unwrap();
+    cx.run_until_parked();
+    press(cx, &secondary("a"));
+    cx.update_window(handle, |_, window, cx| window.input("drafts", cx))
+        .unwrap();
+    press(cx, "enter");
+    settle_window(cx, handle, "the new folder", |w| row_shown(w, "drafts"));
+    assert!(remote.join("docs/drafts").is_dir());
+
+    // Dropping files uploads them here; a name that exists waits for Replace.
+    std::fs::write(local.join("report.csv"), b"1,2,3").unwrap();
+    std::fs::write(local.join("a.txt"), b"replaced").unwrap();
+    drop_files(
+        cx,
+        handle,
+        vec![local.join("report.csv"), local.join("a.txt")],
+    );
+    settle_window(cx, handle, "the upload", |w| row_shown(w, "report.csv"));
+    assert_eq!(
+        std::fs::read(remote.join("docs/report.csv")).unwrap(),
+        b"1,2,3"
+    );
+    settle_window(cx, handle, "the replace question", |w| {
+        w.try_find_by_label("Replace").is_some()
+    });
+    assert_eq!(
+        std::fs::read(remote.join("docs/a.txt")).unwrap(),
+        b"in docs"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        let replace = window.find_by_label("Replace");
+        click_point(window, replace.bounds().center(), cx);
+    })
+    .unwrap();
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if std::fs::read(remote.join("docs/a.txt")).is_ok_and(|b| b == b"replaced") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read(remote.join("docs/a.txt")).unwrap(),
+        b"replaced"
+    );
+
+    // Rename from the row's menu, then delete with confirmation.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click("file-row-report.csv", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let item = window.find_by_label("Rename…");
+        click_point(window, item.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    press(cx, &secondary("a"));
+    cx.update_window(handle, |_, window, cx| window.input("q4.csv", cx))
+        .unwrap();
+    press(cx, "enter");
+    settle_window(cx, handle, "the renamed file", |w| row_shown(w, "q4.csv"));
+    assert!(remote.join("docs/q4.csv").exists());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click("file-row-q4.csv", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let item = window.find_by_label("Delete…");
+        click_point(window, item.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let delete = window.find_by_label("Delete");
+        click_point(window, delete.bounds().center(), cx);
+    })
+    .unwrap();
+    settle_window(cx, handle, "the deletion", |w| !row_shown(w, "q4.csv"));
+    assert!(!remote.join("docs/q4.csv").exists());
+
+    // ← goes back up; ⌘⇧E hides the panel again.
+    cx.update_window(handle, |_, window, cx| window.click("file-row-a.txt", cx))
+        .unwrap();
+    press(cx, "left");
+    settle_window(cx, handle, "the home folder", |w| row_shown(w, "notes.txt"));
+    press(cx, &secondary("shift-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("files-panel").is_none());
+    })
+    .unwrap();
+
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// Waits until `path` holds `bytes`.
+fn settle_file(cx: &mut TestAppContext, path: &std::path::Path, bytes: &[u8]) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if std::fs::read(path).is_ok_and(|b| b == bytes) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
+#[gpui_kit::test]
+async fn the_sftp_page_opens_a_two_pane_tab_that_copies_by_dragging(cx: &mut TestAppContext) {
+    let scratch = std::env::temp_dir().join(format!("termon-ui-sftp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let (remote, local) = (scratch.join("remote"), scratch.join("local"));
+    for dir in [&remote, &local] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(remote.join("notes.txt"), b"hello").unwrap();
+    std::fs::write(local.join("report.csv"), b"1,2,3").unwrap();
+    std::fs::create_dir(local.join("photos")).unwrap();
+    // More rows than fit, so the list must scroll inside its column.
+    for n in 0..80 {
+        std::fs::write(local.join(format!("z{n:02}.txt")), b"").unwrap();
+    }
+    cx.update(|cx| cx.set_global(crate::files::LocalFolder(local.clone())));
+
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    server.serve_files(&remote);
+    let host = cx.update(|cx| HostStore::global(cx).read(cx).hosts()[0].id);
+    let sftp_host = gpui_kit::SharedString::from(format!("sftp-host-{host}"));
+
+    // ⌘4 shows the SFTP page: the open session, then the saved hosts.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("4"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(exists(cx, handle, "sftp-session-0".into()));
+    assert!(exists(cx, handle, sftp_host.to_string()));
+
+    // The search has focus: typing finds the host and Enter opens a new tab
+    // with only its files, this computer | server.
+    cx.update_window(handle, |_, window, cx| {
+        window.input("box", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_window(cx, handle, "the server listing", |w| {
+        row_shown(w, "notes.txt")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal").is_none(),
+            "the terminal is hidden"
+        );
+        assert!(window.try_find("local-row-report.csv").is_some());
+        assert!(window.try_find("local-row-photos").is_some());
+        // A long local folder scrolls inside its column: the column, its
+        // path bar and its list stay below the header and within the panel.
+        let panel = window.find("files-panel").bounds();
+        let column = window.find("files-local").bounds();
+        let up = window.find("local-up").bounds();
+        let list = window.find("local-scroll").bounds();
+        let header = window.find("files-show-terminal").bounds();
+        assert!(
+            column.top() >= header.bottom(),
+            "{column:?} below {header:?}"
+        );
+        assert!(column.bottom() <= panel.bottom(), "{column:?} in {panel:?}");
+        assert!(up.top() >= column.top() && list.top() >= up.bottom());
+        assert!(list.bottom() <= column.bottom(), "{list:?} in {column:?}");
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| workspace.read(cx).sessions(cx).len()), 2);
+
+    // Dragging a local file onto the server uploads it there…
+    cx.update_window(handle, |_, window, cx| {
+        window.drag_to("local-row-report.csv", "files-scroll", cx)
+    })
+    .unwrap();
+    settle_file(cx, &remote.join("report.csv"), b"1,2,3");
+    settle_window(cx, handle, "the uploaded row", |w| {
+        row_shown(w, "report.csv")
+    });
+
+    // …and a server file onto this computer downloads it into the folder
+    // shown, which lists it.
+    cx.update_window(handle, |_, window, cx| {
+        window.drag_to("file-row-notes.txt", "local-scroll", cx)
+    })
+    .unwrap();
+    settle_file(cx, &local.join("notes.txt"), b"hello");
+    settle_window(cx, handle, "the downloaded row", |w| {
+        w.try_find("local-row-notes.txt").is_some()
+    });
+
+    // Double-clicking a local folder opens it; the up button comes back.
+    cx.update_window(handle, |_, window, cx| {
+        window.double_click("local-row-photos", cx)
+    })
+    .unwrap();
+    settle_window(cx, handle, "the photos folder", |w| {
+        w.try_find("local-row-report.csv").is_none()
+    });
+    cx.update_window(handle, |_, window, cx| window.click("local-up", cx))
+        .unwrap();
+    settle_window(cx, handle, "the local folder", |w| {
+        w.try_find("local-row-report.csv").is_some()
+    });
+
+    // Terminal brings the shell back beside the (narrow) files panel.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("files-show-terminal", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("terminal").is_some());
+        assert!(window.try_find("files-panel").is_some());
+        assert!(window.try_find("local-row-report.csv").is_none());
+    })
+    .unwrap();
+
+    // …and the panel's expand button goes back to files only.
+    cx.update_window(handle, |_, window, cx| window.click("files-expand", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("terminal").is_none());
+        assert!(window.try_find("local-row-report.csv").is_some());
+    })
+    .unwrap();
+
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+fn top_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> gpui_kit::Pixels {
+    let id = gpui_kit::SharedString::from(id.to_owned());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).bounds().top()
+    })
+    .unwrap()
+}
+
+fn shown(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> bool {
+    let id = gpui_kit::SharedString::from(id.to_owned());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn the_two_pane_tab_sorts_selects_and_goes_to_typed_paths(cx: &mut TestAppContext) {
+    let scratch = std::env::temp_dir().join(format!("termon-ui-panes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let (remote, local) = (scratch.join("remote"), scratch.join("local"));
+    for dir in [
+        &remote,
+        &local,
+        &remote.join("srv/app"),
+        &local.join("deep/er"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(remote.join("big.bin"), vec![0u8; 5_000]).unwrap();
+    std::fs::write(remote.join("small.txt"), b"hi").unwrap();
+    std::fs::write(remote.join(".bashrc"), b"alias").unwrap();
+    std::fs::write(remote.join("srv/app/app.log"), b"log").unwrap();
+    std::fs::write(local.join("one.txt"), b"1").unwrap();
+    std::fs::write(local.join("two.txt"), b"22").unwrap();
+    std::fs::write(local.join("readme.md"), b"r").unwrap();
+    std::fs::write(local.join(".zshrc"), b"z").unwrap();
+    cx.update(|cx| cx.set_global(crate::files::LocalFolder(local.clone())));
+
+    let (_runtime, server, handle, _workspace) = live_session(cx).await;
+    server.serve_files(&remote);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let click = |cx: &mut TestAppContext, id: &str| {
+        let id = gpui_kit::SharedString::from(id.to_owned());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    press(cx, &secondary("4"));
+    cx.update_window(handle, |_, window, cx| {
+        window.input("box", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_window(cx, handle, "the server listing", |w| {
+        row_shown(w, "big.bin")
+    });
+
+    // Dot files stay hidden on both sides until asked for.
+    assert!(!shown(cx, handle, "file-row-.bashrc"));
+    assert!(!shown(cx, handle, "local-row-.zshrc"));
+    click(cx, "files-hidden");
+    assert!(shown(cx, handle, "file-row-.bashrc"));
+    assert!(shown(cx, handle, "local-row-.zshrc"));
+    press(cx, &secondary("shift-."));
+    assert!(
+        !shown(cx, handle, "file-row-.bashrc"),
+        "⌘⇧. hides them again"
+    );
+
+    // Name order, then largest first by Size, then back.
+    assert!(top_of(cx, handle, "file-row-big.bin") < top_of(cx, handle, "file-row-small.txt"));
+    click(cx, "files-sort-size");
+    assert!(top_of(cx, handle, "file-row-big.bin") < top_of(cx, handle, "file-row-small.txt"));
+    click(cx, "files-sort-size");
+    assert!(top_of(cx, handle, "file-row-small.txt") < top_of(cx, handle, "file-row-big.bin"));
+    click(cx, "files-sort-name");
+    click(cx, "local-sort-name");
+    assert!(
+        top_of(cx, handle, "local-row-two.txt") < top_of(cx, handle, "local-row-one.txt"),
+        "Z–A"
+    );
+    click(cx, "local-sort-name");
+
+    // ⌘-click picks two local files; → uploads both.
+    click(cx, "local-row-one.txt");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let toggle = gpui_kit::Modifiers::secondary_key(cx);
+        window.click_with_modifiers("local-row-two.txt", toggle, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click(cx, "files-copy-up");
+    settle_file(cx, &remote.join("one.txt"), b"1");
+    settle_file(cx, &remote.join("two.txt"), b"22");
+
+    // Typing jumps to a name in the active pane; Enter copies it across.
+    press(cx, "r");
+    press(cx, "enter");
+    settle_file(cx, &remote.join("readme.md"), b"r");
+
+    // Tab moves to the server pane: a letter jumps, ⇧↓ extends, Enter
+    // downloads both (a name taken locally gets a free one).
+    press(cx, "tab");
+    settle_window(cx, handle, "the uploaded rows", |w| row_shown(w, "two.txt"));
+    press(cx, "b");
+    press(cx, "shift-down");
+    press(cx, "enter");
+    settle_file(cx, &local.join("one (1).txt"), b"1");
+    // The two downloads finish in either order.
+    let big = local.join("big.bin");
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if std::fs::metadata(&big).is_ok_and(|m| m.len() == 5_000) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(&big).unwrap().len(), 5_000);
+
+    // ⌘L types a server path; the path bar's text opens a local one.
+    press(cx, &secondary("l"));
+    cx.update_window(handle, |_, window, cx| {
+        window.input("/srv/app", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_window(cx, handle, "the typed folder", |w| row_shown(w, "app.log"));
+    click(cx, "local-path");
+    cx.update_window(handle, |_, window, cx| {
+        window.input("deep/er", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!shown(cx, handle, "local-row-one.txt"), "now in deep/er");
+    press(cx, &secondary("l"));
+    cx.update_window(handle, |_, window, cx| {
+        window.input("..", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        shown(cx, handle, "local-row-er"),
+        "⌘L acts on the active (local) pane"
+    );
+
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[gpui_kit::test]
+async fn server_files_open_in_an_editor_tab_that_saves_safely(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let remote = std::env::temp_dir().join(format!("termon-ui-editor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&remote);
+    std::fs::create_dir_all(&remote).unwrap();
+    let config = remote.join("app.yml");
+    std::fs::write(&config, b"name: one\n").unwrap();
+    std::fs::write(remote.join("blob.bin"), [0x7f, b'E', 0, 1]).unwrap();
+
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    server.serve_files(&remote);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let type_text = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(handle, |_, window, cx| window.input(text, cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let text = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let editor = workspace.read(cx).active_editor().cloned();
+            editor.map(|e| e.read(cx).text(cx))
+        })
+    };
+    press(cx, &secondary("shift-e"));
+    settle_window(cx, handle, "the listing", |w| row_shown(w, "app.yml"));
+
+    // ⌘E on a file opens it in its own tab, highlighted as YAML.
+    cx.update_window(handle, |_, window, cx| window.click("file-row-app.yml", cx))
+        .unwrap();
+    press(cx, &secondary("e"));
+    settle_window(cx, handle, "the editor", |w| {
+        w.try_find("editor-text").is_some()
+    });
+    assert_eq!(text(cx).as_deref(), Some("name: one\n"));
+    assert!(!shown(cx, handle, "editor-edited"));
+
+    // Typing marks it edited; ⌘S saves it to the server.
+    type_text(cx, "# hi\n");
+    assert!(shown(cx, handle, "editor-edited"));
+    press(cx, &secondary("s"));
+    settle_file(cx, &config, b"# hi\nname: one\n");
+    settle_window(cx, handle, "the saved note", |w| {
+        w.try_find("editor-note").is_some()
+    });
+    assert!(!shown(cx, handle, "editor-edited"));
+    let leftovers: Vec<_> = std::fs::read_dir(&remote)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("termon-save"))
+        .collect();
+    assert!(leftovers.is_empty(), "no temporary copies: {leftovers:?}");
+
+    // A change made on the server meanwhile isn't overwritten silently.
+    std::fs::write(&config, b"name: changed elsewhere\n").unwrap();
+    type_text(cx, "x");
+    press(cx, &secondary("s"));
+    settle_window(cx, handle, "the changed question", |w| {
+        w.try_find_by_label("Overwrite").is_some()
+    });
+    assert_eq!(
+        std::fs::read(&config).unwrap(),
+        b"name: changed elsewhere\n"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let overwrite = window.find_by_label("Overwrite");
+        click_point(window, overwrite.bounds().center(), cx);
+    })
+    .unwrap();
+    settle_file(cx, &config, b"# hi\nxname: one\n");
+
+    // Opening it again shows the same tab.
+    press(cx, &secondary("1"));
+    cx.update(|cx| assert!(workspace.read(cx).active_editor().is_none()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(gpui_kit::ElementId::from(("tab-session", 0usize)), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("file-row-app.yml", cx);
+    })
+    .unwrap();
+    press(cx, &secondary("e"));
+    cx.update(|cx| assert_eq!(workspace.read(cx).sessions(cx).len(), 1));
+    assert_eq!(text(cx).as_deref(), Some("# hi\nxname: one\n"));
+
+    // Closing with unsaved changes asks first.
+    type_text(cx, "y");
+    press(cx, &secondary("w"));
+    settle_window(cx, handle, "the discard question", |w| {
+        w.try_find_by_label("Discard Changes").is_some()
+    });
+    cx.update(|cx| assert!(workspace.read(cx).active_editor().is_some()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let discard = window.find_by_label("Discard Changes");
+        click_point(window, discard.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert!(workspace.read(cx).active_editor().is_none()));
+    assert_eq!(std::fs::read(&config).unwrap(), b"# hi\nxname: one\n");
+
+    // A binary file says why it can't be edited.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("file-row-blob.bin", cx);
+    })
+    .unwrap();
+    press(cx, &secondary("e"));
+    settle_window(cx, handle, "the refusal", |w| {
+        w.try_find("editor-failed").is_some()
+    });
+
+    std::fs::remove_dir_all(&remote).unwrap();
+}
+
+#[gpui_kit::test]
+async fn the_terminal_shows_server_stats_and_settings_turn_them_off(cx: &mut TestAppContext) {
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    // The test server can't run the stats loop at first: like a Mac.
+    settle_window(cx, handle, "the unsupported note", |w| {
+        w.try_find("stats-unsupported").is_some()
+    });
+
+    let frame = |uptime: u32, busy: u64, idle: u64, rx: u64| {
+        format!(
+            "@sample\n@uptime\n{uptime}.00 1.00\n@cpu\ncpu  {busy} 0 0 {idle} 0 0 0 0\n2\n\
+             @mem\nMemTotal: 4000000 kB\nMemAvailable: 1000000 kB\n\
+             @load\n0.42 0.30 0.10 1/99 123\n\
+             @net\neth0: {rx} 1 0 0 0 0 0 0 {rx} 1 0 0 0 0 0 0\n\
+             @df\n/dev/sda1 1000 950 50 95% /\n/dev/sdb1 2000 500 1500 25% /data\n\
+             @ps\n4242 33.0 5.0 nginx\n@end\n"
+        )
+    };
+    server.serve_stats(vec![
+        frame(100, 100, 300, 0),
+        frame(102, 400, 400, 2_468_000),
+    ]);
+    let set = |cx: &mut TestAppContext, on: bool| {
+        cx.update_window(handle, |_, window, cx| {
+            crate::settings::SettingsModel::global(cx)
+                .update(cx, |model, cx| {
+                    model.update(|s| s.terminal.server_stats = on, window, cx)
+                })
+                .detach();
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    set(cx, false);
+    settle_window(cx, handle, "the bar to go", |w| {
+        w.try_find("stats-bar").is_none()
+    });
+    set(cx, true);
+    let text = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let session = workspace.read(cx).active_session(cx).unwrap();
+            session.read(cx).stats_text()
+        })
+    };
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if text(cx).is_some_and(|t| !t[0].is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        text(cx).unwrap(),
+        ["75%", "95%", "1.2 MB/s", "1.2 MB/s"].map(String::from)
+    );
+    for id in [
+        "stats-cpu",
+        "stats-memory",
+        "stats-load",
+        "stats-disk",
+        "stats-in",
+        "stats-out",
+    ] {
+        assert!(shown(cx, handle, id), "{id}");
+    }
+    assert!(!shown(cx, handle, "stats-unsupported"));
+
+    // Clicking the bar opens the detail panel; its close button shuts it.
+    let session = workspace.read_with(cx, |w, cx| w.active_session(cx).unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("stats-bar", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(session.read_with(cx, |v, _| v.stats_open()));
+    for id in [
+        "stats-detail",
+        "stats-uptime",
+        "stats-spark-cpu",
+        "stats-spark-memory",
+        "stats-processes",
+    ] {
+        assert!(shown(cx, handle, id), "{id}");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("stats-detail-close", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!shown(cx, handle, "stats-detail"));
+
+    // The host list shows the live figures, with a red dot for the full disk.
+    let host = session.read_with(cx, |v, _| v.host_id());
+    let live = cx.update(|cx| {
+        crate::sessions::LiveStats::global(cx)
+            .read(cx)
+            .get(host)
+            .cloned()
+    });
+    let live = live.expect("published for the host list");
+    assert_eq!(
+        crate::sessions::summary(&live),
+        "CPU 75% · RAM 75% · Disk 95%"
+    );
+    assert_eq!(
+        crate::sessions::health(&live),
+        crate::sessions::Level::Danger
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("1"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(shown(cx, handle, &format!("host-health-{host}")));
+
+    // Closing the pane withdraws them.
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |w, cx| w.reveal_pane(&session, window, cx));
+    })
+    .unwrap();
+    drop(session);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("w"), cx);
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        crate::sessions::LiveStats::global(cx)
+            .read(cx)
+            .get(host)
+            .is_none()
+    });
+}
+
+/// The active tab's panes, in order.
+fn panes_of(workspace: &Entity<Workspace>, cx: &App) -> Vec<Entity<crate::sessions::SessionView>> {
+    workspace
+        .read(cx)
+        .active_panes()
+        .map(|panes| panes.read(cx).panes())
+        .unwrap_or_default()
+}
+
+#[gpui_kit::test]
+async fn splits_share_the_connection_move_focus_zoom_and_are_saved(cx: &mut TestAppContext) {
+    use termon_core::{LayoutNode, SplitAxis};
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let connected = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            panes_of(&workspace, cx)
+                .iter()
+                .all(|p| p.read(cx).is_connected())
+        })
+    };
+    let active = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let panes = panes_of(&workspace, cx);
+            let active = workspace.read(cx).active_session(cx).unwrap();
+            panes.iter().position(|p| *p == active).unwrap()
+        })
+    };
+
+    // ⌘D: a second shell beside the first, on the same connection, with no
+    // questions asked.
+    press(cx, &secondary("d"));
+    settle_slowly(cx, "two panes connected", |cx| {
+        panes_of(&workspace, cx).len() == 2
+            && panes_of(&workspace, cx)
+                .iter()
+                .all(|p| p.read(cx).is_connected())
+    });
+    assert!(connected(cx));
+    assert_eq!(server.open_connections(), 1);
+    assert_eq!(active(cx), 1, "the new pane has focus");
+    assert!(shown(cx, handle, "tab-panes"));
+
+    // ⌘⇧D: the new pane splits downwards.
+    press(cx, &secondary("shift-d"));
+    settle_slowly(cx, "three panes connected", |cx| {
+        panes_of(&workspace, cx).len() == 3
+            && panes_of(&workspace, cx)
+                .iter()
+                .all(|p| p.read(cx).is_connected())
+    });
+    assert_eq!(active(cx), 2);
+    let layout = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .active_panes()
+            .unwrap()
+            .read(cx)
+            .to_layout(cx)
+    });
+    let Some(LayoutNode::Split { axis, children, .. }) = layout else {
+        panic!("{layout:?}")
+    };
+    assert_eq!(axis, SplitAxis::Horizontal);
+    assert!(matches!(
+        &children[1],
+        LayoutNode::Split {
+            axis: SplitAxis::Vertical,
+            ..
+        }
+    ));
+
+    // ⌘⌥ arrows move between panes.
+    press(cx, &secondary("alt-left"));
+    assert_eq!(active(cx), 0);
+    press(cx, &secondary("alt-right"));
+    assert_eq!(active(cx), 1, "enters the right column at its top");
+    press(cx, &secondary("alt-down"));
+    assert_eq!(active(cx), 2);
+
+    // Zoom fills the tab with one pane; again brings the rest back.
+    press(cx, &secondary("shift-enter"));
+    cx.update(|cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .active_panes()
+                .unwrap()
+                .read(cx)
+                .is_zoomed()
+        )
+    });
+    press(cx, &secondary("shift-enter"));
+    cx.update(|cx| {
+        assert!(
+            !workspace
+                .read(cx)
+                .active_panes()
+                .unwrap()
+                .read(cx)
+                .is_zoomed()
+        )
+    });
+
+    // ⌘W closes one pane; the others and the connection stay.
+    press(cx, &secondary("w"));
+    cx.update(|cx| assert_eq!(panes_of(&workspace, cx).len(), 2));
+    assert_eq!(active(cx), 1, "focus moves to the pane before");
+    assert!(connected(cx));
+    assert_eq!(server.open_connections(), 1);
+
+    // The layout is saved (host ids and sizes only).
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let saved = cx
+        .update(|cx| crate::core(cx).layouts().load())
+        .await
+        .unwrap();
+    assert_eq!(saved.active, 1);
+    assert!(matches!(
+        &saved.tabs[..],
+        [LayoutNode::Split {
+            axis: SplitAxis::Horizontal,
+            children,
+            ..
+        }] if children.len() == 2
+    ));
+}
+
+#[gpui_kit::test]
+async fn tabs_reorder_by_dragging_and_drop_into_a_split(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    let host = cx.update(|cx| panes_of(&workspace, cx)[0].read(cx).host_id());
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |w, cx| w.open_session(host, window, cx))
+    })
+    .unwrap();
+    settle_slowly(cx, "the second tab", |cx| {
+        workspace.read(cx).sessions(cx).len() == 2
+            && workspace
+                .read(cx)
+                .sessions(cx)
+                .iter()
+                .all(|s| s.read(cx).is_connected())
+    });
+    let first = cx.update(|cx| workspace.read(cx).sessions(cx)[0].clone());
+    let second = cx.update(|cx| workspace.read(cx).sessions(cx)[1].clone());
+
+    // Dragging the second tab onto the first puts it first.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.drag_to(
+            gpui_kit::ElementId::from(("tab-session", 1usize)),
+            gpui_kit::ElementId::from(("tab-session", 0usize)),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).sessions(cx),
+            vec![second.clone(), first.clone()]
+        )
+    });
+
+    // Dragging a tab onto the right edge of the shown pane makes it a split.
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |w, cx| w.reveal_pane(&second, window, cx));
+        window.render_frame(cx);
+        let tab = window
+            .find(gpui_kit::ElementId::from(("tab-session", 1usize)))
+            .bounds();
+        let pane = window
+            .find(gpui_kit::ElementId::from((
+                "pane",
+                second.entity_id().as_u64() as usize,
+            )))
+            .bounds();
+        let right_edge = gpui_kit::point(
+            pane.right() - gpui_kit::px(20.),
+            pane.top() + pane.size.height / 2.,
+        );
+        window.drag(tab.center(), right_edge, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            panes_of(&workspace, cx),
+            vec![second.clone(), first.clone()]
+        );
+        assert_eq!(workspace.read(cx).sessions(cx).len(), 2, "one tab now");
+        assert!(first.read(cx).is_connected() && second.read(cx).is_connected());
+    });
+    assert!(!shown(cx, handle, "tab-session-1"));
+}
+
+#[gpui_kit::test]
+async fn restored_tabs_wait_to_connect_then_connect_together(cx: &mut TestAppContext) {
+    use termon_core::{Layout, LayoutNode, SplitAxis};
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    let host = cx.update(|cx| panes_of(&workspace, cx)[0].read(cx).host_id());
+    // Closing the live tab leaves the library; then the saved layout comes
+    // back as at launch.
+    cx.update_window(handle, |_, window, cx| window.press(&secondary("w"), cx))
+        .unwrap();
+    cx.run_until_parked();
+    let pane = |files_only| LayoutNode::Pane { host, files_only };
+    let layout = Layout {
+        tabs: vec![LayoutNode::Split {
+            axis: SplitAxis::Vertical,
+            children: vec![pane(false), pane(false)],
+            sizes: vec![0.7, 0.3],
+        }],
+        active: 1,
+    };
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |w, cx| w.restore(layout, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let panes = cx.update(|cx| panes_of(&workspace, cx));
+    assert_eq!(panes.len(), 2);
+    cx.update(|cx| assert!(panes.iter().all(|p| p.read(cx).is_idle())));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find_all("session-connect").len(),
+            2,
+            "each pane offers Connect"
+        );
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(server.open_connections(), 0, "nothing reaches the server");
+
+    // Enter in one pane connects the tab, over one connection.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "both panes connected", |cx| {
+        panes.iter().all(|p| p.read(cx).is_connected())
+    });
+    assert_eq!(server.open_connections(), 1);
+}
+
+/// What the server got, without bracketed-paste markers.
+fn typed(server: &termon_ssh::testing::TestServer) -> String {
+    server_input(server)
+        .replace("\x1b[200~", "")
+        .replace("\x1b[201~", "")
+}
+
+fn snippet_count(cx: &mut TestAppContext) -> usize {
+    cx.update(|cx| {
+        crate::snippets::SnippetStore::global(cx)
+            .read(cx)
+            .snippets()
+            .len()
+    })
+}
+
+fn save_snippet(cx: &mut TestAppContext, draft: termon_core::SnippetDraft) {
+    let before = snippet_count(cx);
+    cx.update(|cx| {
+        crate::snippets::SnippetStore::global(cx)
+            .update(cx, |store, cx| store.save(None, draft, cx))
+            .detach();
+    });
+    settle(cx, |cx| {
+        crate::snippets::SnippetStore::global(cx)
+            .read(cx)
+            .snippets()
+            .len()
+            > before
+    });
+}
+
+#[gpui_kit::test]
+async fn snippets_are_written_in_the_sheet_listed_and_deleted(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (handle, workspace) = open_workspace(cx).await;
+    let host = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            name: "Web".into(),
+            hostname: "web.example.com".into(),
+            ..Default::default()
+        },
+    );
+
+    // ⌘5 shows the page, empty.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("5"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        workspace.read_with(cx, |w, _| w.destination()),
+        crate::shell::Destination::Snippets
+    );
+    assert!(exists(cx, handle, "empty-new-snippet".into()));
+
+    // The sheet: name, a command with a placeholder, run immediately, one host.
+    let form = cx
+        .update_window(handle, |_, window, cx| {
+            crate::snippets::open_snippet_sheet(None, None, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("Tail log", cx);
+        form.update(cx, |form, cx| {
+            form.set_body("tail -n {{lines:20}} {{file}}", window, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    render(cx, handle);
+    assert!(exists(cx, handle, "snippet-asks".into()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("snippet-run", cx);
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::SharedString::from(format!("snippet-host-{}", host.id)),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("snippet-save", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        crate::snippets::SnippetStore::global(cx)
+            .read(cx)
+            .snippets()
+            .len()
+            == 1
+    });
+    let saved = cx.update(|cx| {
+        crate::snippets::SnippetStore::global(cx)
+            .read(cx)
+            .snippets()[0]
+            .clone()
+    });
+    assert_eq!(saved.name, "Tail log");
+    assert_eq!(saved.body, "tail -n {{lines:20}} {{file}}");
+    assert!(saved.run_immediately);
+    assert_eq!(saved.hosts, [host.id]);
+
+    // A bad command keeps the sheet open and saves nothing.
+    let form = cx
+        .update_window(handle, |_, window, cx| {
+            crate::snippets::open_snippet_sheet(None, None, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("Broken", cx);
+        form.update(cx, |form, cx| {
+            form.set_body("echo {{not closed", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("snippet-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(snippet_count(cx), 1);
+    assert!(exists(cx, handle, "snippet-name".into()), "still open");
+    cx.update_window(handle, |_, window, cx| window.close_sheet(cx))
+        .unwrap();
+    finish_animations(cx, handle);
+
+    // Listed with its row; deleting asks first.
+    let row = format!("snippet-row-{}", saved.id);
+    assert!(exists(cx, handle, row.clone()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(gpui_kit::SharedString::from(row.clone()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let item = window.find_by_label("Delete snippet…");
+        click_point(window, item.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let delete = window.find_by_label("Delete snippet");
+        click_point(window, delete.bounds().center(), cx);
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        crate::snippets::SnippetStore::global(cx)
+            .read(cx)
+            .snippets()
+            .is_empty()
+    });
+}
+
+#[gpui_kit::test]
+async fn snippets_run_in_the_focused_pane_ask_for_values_and_broadcast(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    let draft = |name: &str, body: &str, run: bool| termon_core::SnippetDraft {
+        name: name.into(),
+        body: body.into(),
+        run_immediately: run,
+        ..Default::default()
+    };
+    save_snippet(cx, draft("Disk usage", "df -h /srv", false));
+    save_snippet(
+        cx,
+        draft("Tail a log", "tail -n {{lines:5}} {{file}}", false),
+    );
+    save_snippet(cx, draft("Uptime everywhere", "uptime -p", true));
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        finish_animations(cx, handle);
+    };
+    let type_and_enter = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+        cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        finish_animations(cx, handle);
+    };
+
+    // ⌘⇧S: pick one; it's typed at the prompt, not run.
+    press(cx, &secondary("shift-s"));
+    type_and_enter(cx, "disk");
+    settle_slowly(cx, "the snippet typed", |_| {
+        typed(&server).contains("df -h /srv")
+    });
+    assert!(!typed(&server).contains("df -h /srv\r"), "not run");
+
+    // From ⌘K, with values: the default is filled in, the rest asked for.
+    press(cx, &secondary("k"));
+    type_and_enter(cx, "tail a log");
+    assert!(exists(cx, handle, "snippet-value-file".into()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("snippet-value-file", cx);
+        window.input("/var/log/syslog", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    settle_slowly(cx, "the filled snippet", |_| {
+        typed(&server).contains("tail -n 5 /var/log/syslog")
+    });
+
+    // Every pane: asks first, then runs in both.
+    press(cx, &secondary("d"));
+    settle_slowly(cx, "two panes connected", |cx| {
+        let panes = panes_of(&workspace, cx);
+        panes.len() == 2 && panes.iter().all(|p| p.read(cx).is_connected())
+    });
+    press(cx, &secondary("alt-shift-s"));
+    type_and_enter(cx, "uptime");
+    assert!(
+        !typed(&server).contains("uptime -p"),
+        "nothing before confirming"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ok = window.find_by_label("Send to 2 panes");
+        click_point(window, ok.bounds().center(), cx);
+    })
+    .unwrap();
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if typed(&server).matches("uptime -p\r").count() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        typed(&server).matches("uptime -p\r").count(),
+        2,
+        "{:?}",
+        typed(&server)
+    );
+}
+
+#[gpui_kit::test]
+async fn openssh_hosts_and_keys_import_after_picking(cx: &mut TestAppContext) {
+    let (handle, _workspace) = open_workspace(cx).await;
+    // A stand-in ~/.ssh: the real one is never touched by tests.
+    let dir = std::env::temp_dir().join(format!("termon-ui-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config"),
+        "Host web\n  HostName web.example.com\n  User deploy\n\
+         Host db\n  HostName db.example.com\n  ProxyJump bastion\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("known_hosts"),
+        "web.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n",
+    )
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        crate::hosts::open_openssh_import_from(dir.clone(), window, cx);
+    })
+    .unwrap();
+    settle(cx, |_| true);
+    finish_animations(cx, handle);
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if exists(cx, handle, "import-host-1".into()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(exists(cx, handle, "import-keys-note".into()));
+
+    // Leave db (it needs a jump host) out; keep the key.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("import-host-1", cx);
+        window.render_frame(cx);
+        window.click("import-save", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    let host = cx.update(|cx| HostStore::global(cx).read(cx).hosts()[0].clone());
+    assert_eq!(host.name, "web");
+    assert_eq!(host.username, "deploy");
+    let core = cx.update(|cx| crate::core(cx).clone());
+    let key = futures_lite::future::block_on(core.known_hosts().get("web.example.com", 22))
+        .unwrap()
+        .expect("the key is trusted");
+    assert_eq!(key.algorithm, "ssh-ed25519");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+async fn a_public_key_is_copied_to_the_server_after_confirming(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let remote = std::env::temp_dir().join(format!("termon-ui-authkeys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&remote);
+    std::fs::create_dir_all(&remote).unwrap();
+    let (_runtime, server, handle, _workspace) = live_session(cx).await;
+    server.serve_files(&remote);
+    let mut keys = Vec::new();
+    for name in ["desk", "laptop"] {
+        let task = cx.update(|cx| {
+            crate::keys::KeyStore::global(cx)
+                .update(cx, |store, cx| store.generate(name.into(), cx))
+        });
+        keys.push(task.await.unwrap());
+    }
+    let laptop = keys[1].public_key.clone();
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        finish_animations(cx, handle);
+    };
+    let type_and_enter = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+        cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        finish_animations(cx, handle);
+    };
+    let file = remote.join(".ssh/authorized_keys");
+
+    // ⌘K → the command, pick "laptop": nothing is written before confirming.
+    press(cx, &secondary("k"));
+    type_and_enter(cx, "copy public key");
+    type_and_enter(cx, "laptop");
+    settle_window(cx, handle, "the confirmation", |w| {
+        w.try_find_by_label("Add key").is_some()
+    });
+    assert!(!file.exists(), "nothing before confirming");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ok = window.find_by_label("Add key");
+        click_point(window, ok.bounds().center(), cx);
+    })
+    .unwrap();
+    settle_file(cx, &file, format!("{laptop}\n").as_bytes());
+}
+
+#[gpui_kit::test]
+async fn sync_turns_on_in_settings_and_brings_in_another_devices_hosts(cx: &mut TestAppContext) {
+    use futures_lite::future::block_on;
+    let folder = std::env::temp_dir().join(format!("termon-ui-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    const PASS: &str = "purple otter battery staple";
+    let (handle, _workspace) = open_workspace(cx).await;
+    let badge = |cx: &mut TestAppContext| cx.update(|cx| crate::sync::badge(cx).1.to_string());
+    settle(cx, |cx| {
+        crate::sync::SyncModel::global(cx)
+            .read(cx)
+            .status()
+            .is_some()
+    });
+    assert_eq!(badge(cx), "Local only");
+
+    // Settings shows the way in.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary(","), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(shown(cx, handle, "sync-turn-on"));
+
+    // The folder picker is the OS's; open the dialog it leads to.
+    let dir = folder.clone();
+    cx.update_window(handle, |_, window, cx| {
+        crate::sync::open_sync_dialog(
+            crate::sync::Mode::TurnOn {
+                folder: dir,
+                joining: false,
+            },
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+    let type_into = |cx: &mut TestAppContext, id: &'static str, text: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    type_into(cx, "sync-passphrase", PASS);
+    type_into(cx, "sync-confirm", "a different passphrase");
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        shown(cx, handle, "sync-error"),
+        "mismatched passphrases are caught"
+    );
+    assert!(
+        !folder.join(termon_core::SYNC_FOLDER_NAME).exists(),
+        "nothing written"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sync-confirm", cx);
+        window.press(&secondary("a"), cx);
+        window.input(PASS, cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "sync on", |cx| {
+        let model = crate::sync::SyncModel::global(cx).read(cx);
+        model.is_on() && !model.syncing() && model.devices().len() == 1
+    });
+    finish_animations(cx, handle);
+    assert!(shown(cx, handle, "sync-summary"));
+    assert_eq!(badge(cx), "Synced");
+
+    // Another computer joins and adds a host; Sync now brings it here.
+    let other = AppCore::start_in_memory().unwrap();
+    block_on(other.sync().turn_on(termon_core::SyncSetup {
+        folder: folder.clone(),
+        device_name: "Desk".into(),
+        passphrase: termon_core::Secret::new(PASS),
+    }))
+    .unwrap();
+    block_on(other.hosts().create(
+        termon_hosts::HostDraft {
+            name: "from the desk".into(),
+            hostname: "desk.example.com".into(),
+            port: "22".into(),
+            username: "me".into(),
+            ..Default::default()
+        },
+        termon_core::PasswordChange::Keep,
+    ))
+    .unwrap();
+    block_on(other.sync().sync_now()).unwrap();
+
+    // What **Sync now** does (the button is below the fold in a test window).
+    assert!(shown(cx, handle, "sync-now"));
+    cx.update(|cx| {
+        crate::sync::SyncModel::global(cx).update(cx, |model, cx| model.sync_now(cx));
+    });
+    settle_slowly(cx, "the desk's host", |cx| {
+        HostStore::global(cx)
+            .read(cx)
+            .hosts()
+            .iter()
+            .any(|h| h.name == "from the desk")
+    });
+    settle_slowly(cx, "two devices listed", |cx| {
+        crate::sync::SyncModel::global(cx).read(cx).devices().len() == 2
+    });
+    cx.update(|cx| {
+        let model = crate::sync::SyncModel::global(cx).read(cx);
+        let names: Vec<_> = model
+            .devices()
+            .iter()
+            .filter_map(|d| d.name.clone())
+            .collect();
+        assert!(names.contains(&"Desk".to_string()), "{names:?}");
+        assert!(model.devices().iter().any(|d| d.this_device));
+    });
+    assert!(shown(cx, handle, "sync-devices"));
+}

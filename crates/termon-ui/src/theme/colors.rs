@@ -1,0 +1,121 @@
+//! The Warp Desktop palette: warm near-black, cream text, almost no colour.
+//!
+//! GPUI Kit's `ThemeColor` stays the one theme model; this maps the design
+//! system's roles onto it. With Warm Dark (the house theme) every role is the
+//! exact design value. Other themes derive the same roles from their own
+//! background and foreground, so the chrome stays hue-free in all of them.
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{App, Hsla, Rgba, rgb, rgba};
+
+/// The theme the design values belong to.
+pub(crate) const HOUSE_DARK: &str = "Warm Dark";
+
+/// Design roles, resolved for the active theme.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // Every role is part of the palette, used or not yet.
+pub(crate) struct DesignColors {
+    /// App and window background.
+    pub bg: Hsla,
+    /// Sidebar, cards, inputs, panels.
+    pub surface: Hsla,
+    /// Primary text (never pure white).
+    pub fg: Hsla,
+    /// Secondary text; sidebar rows at rest.
+    pub fg_2: Hsla,
+    /// Labels, counts, placeholders, status.
+    pub muted: Hsla,
+    /// Decoration only: fails contrast for small text.
+    pub meta: Hsla,
+    /// Every hairline edge.
+    pub border: Hsla,
+    /// Hover and selected fill.
+    pub veil: Hsla,
+    /// Pill button fill and its states.
+    pub accent: Hsla,
+    pub accent_on: Hsla,
+    pub accent_hover: Hsla,
+    pub accent_active: Hsla,
+    pub focus_ring: Hsla,
+    pub shadow_color: Hsla,
+    /// States only.
+    pub success: Hsla,
+    pub warn: Hsla,
+    pub danger: Hsla,
+}
+
+impl DesignColors {
+    /// The design values, exactly.
+    pub(crate) fn warm_dark() -> Self {
+        Self {
+            bg: rgb(0x161412).into(),
+            surface: rgb(0x1f1d1b).into(),
+            fg: rgb(0xfaf9f6).into(),
+            fg_2: rgb(0xafaeac).into(),
+            muted: rgb(0x868584).into(),
+            meta: rgb(0x666469).into(),
+            border: rgba(0xe2e2e259).into(),
+            veil: rgba(0xffffff0a).into(),
+            accent: rgb(0x353534).into(),
+            accent_on: rgb(0xafaeac).into(),
+            accent_hover: rgb(0x454545).into(),
+            accent_active: rgb(0x2c2c2b).into(),
+            focus_ring: rgba(0xfaf9f680).into(),
+            shadow_color: rgba(0x00000033).into(),
+            success: rgb(0x16a34a).into(),
+            warn: rgb(0xeab308).into(),
+            danger: rgb(0xdc2626).into(),
+        }
+    }
+
+    /// The same roles for any theme, as mixes of its background and
+    /// foreground. The mix amounts come within a few steps of the design values
+    /// when applied to Warm Dark's background and foreground.
+    fn derived(cx: &App) -> Self {
+        let theme = cx.theme();
+        let (bg, fg) = (theme.background, theme.foreground);
+        let toward_fg = |amount: f32| mix(bg, fg, amount);
+        Self {
+            bg,
+            surface: toward_fg(0.04),
+            fg,
+            fg_2: toward_fg(0.68),
+            muted: toward_fg(0.49),
+            meta: toward_fg(0.35),
+            border: theme.border,
+            veil: fg.opacity(0.04),
+            accent: toward_fg(0.13),
+            accent_on: toward_fg(0.68),
+            accent_hover: toward_fg(0.21),
+            accent_active: toward_fg(0.10),
+            focus_ring: fg.opacity(0.5),
+            shadow_color: rgba(0x00000033).into(),
+            success: theme.success,
+            warn: theme.warning,
+            danger: theme.danger,
+        }
+    }
+}
+
+/// The design roles for the active theme.
+pub(crate) fn colors(cx: &App) -> DesignColors {
+    if cx.theme().theme_name().as_ref() == HOUSE_DARK {
+        DesignColors::warm_dark()
+    } else {
+        DesignColors::derived(cx)
+    }
+}
+
+/// `a` with `amount` (0–1) of `b` mixed in, in sRGB.
+pub(crate) fn mix(a: Hsla, b: Hsla, amount: f32) -> Hsla {
+    let (a, b): (Rgba, Rgba) = (a.into(), b.into());
+    let t = amount.clamp(0., 1.);
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    Rgba {
+        r: lerp(a.r, b.r),
+        g: lerp(a.g, b.g),
+        b: lerp(a.b, b.b),
+        a: lerp(a.a, b.a),
+    }
+    .into()
+}

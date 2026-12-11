@@ -1,0 +1,17 @@
+[package]
+name = "termon-snippets"
+description = "Saved commands (snippets) for Termon: model, validation and placeholders."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+termon-hosts.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Termon
+GenericName=SSH Client
+Comment=SSH terminal, SFTP and server workstation
+Exec=termon
+Icon=dev.termon.Termon
+Terminal=false
+Categories=Development;Network;RemoteAccess;System;TerminalEmulator;
+Keywords=ssh;sftp;terminal;server;remote;
+StartupWMClass=dev.termon.Termon
+StartupNotify=true

@@ -1,0 +1,49 @@
+[package]
+name = "termon"
+description = "Termon: a native SSH and infrastructure workstation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "termon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+termon-core.workspace = true
+termon-platform.workspace = true
+termon-ui.workspace = true
+
+[lints]
+workspace = true
+
+# `cargo deb -p termon` (scripts/package-linux.sh). Paths are relative to
+# this folder; `target/release/termon` is the built binary.
+[package.metadata.deb]
+name = "termon"
+maintainer = "Termon developers"
+copyright = "Termon developers"
+extended-description = """\
+A native SSH client: split terminals, an SFTP file manager and editor, saved \
+snippets, live server stats, and optional end-to-end encrypted sync. Secrets \
+are kept in the Secret Service keyring."""
+section = "net"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/termon", "usr/bin/", "755"],
+    ["../../assets/linux/dev.termon.Termon.desktop", "usr/share/applications/", "644"],
+    ["../../assets/linux/dev.termon.Termon.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../assets/linux/icons/hicolor/32x32/apps/dev.termon.Termon.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["../../assets/linux/icons/hicolor/48x48/apps/dev.termon.Termon.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["../../assets/linux/icons/hicolor/64x64/apps/dev.termon.Termon.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["../../assets/linux/icons/hicolor/128x128/apps/dev.termon.Termon.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["../../assets/linux/icons/hicolor/256x256/apps/dev.termon.Termon.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["../../assets/linux/icons/hicolor/512x512/apps/dev.termon.Termon.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+]

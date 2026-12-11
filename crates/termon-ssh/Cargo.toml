@@ -1,0 +1,29 @@
+[package]
+name = "termon-ssh"
+description = "SSH connections for Termon: host key verification, authentication and PTY channels (russh)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# An in-process SSH server for other crates' tests.
+testing = ["dep:ssh-key", "dep:russh-sftp"]
+
+[dependencies]
+ssh-key = { workspace = true, optional = true }
+russh-sftp = { workspace = true, optional = true }
+russh.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+termon-secrets.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+ssh-key.workspace = true
+termon-ssh = { path = ".", features = ["testing"] }
