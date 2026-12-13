@@ -1975,7 +1975,8 @@ impl Render for SessionView {
         // The bottom bar: the server's stats, and Ask AI.
         let bottom = (!self.files_only() && ended.is_none()).then(|| {
             let theme = cx.theme();
-            let (border, bar_bg) = (theme.border, theme.background);
+            // The same soft line as the stats bar beside it.
+            let (border, bar_bg) = (crate::theme::colors::colors(cx).divider, theme.background);
             let shown = self.agent_shown;
             h_flex()
                 .id("session-bottom-bar")

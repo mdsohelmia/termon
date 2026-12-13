@@ -145,9 +145,10 @@ fn chip(name: SharedString, cx: &App) -> impl IntoElement {
         .gap_1p5()
         .px_2()
         .py_1()
-        .rounded(theme.radius)
+        .rounded(crate::theme::tokens::RADIUS_CONTROL)
+        // Floating: the shadow lifts it; the edge is the faintest hairline.
         .border_1()
-        .border_color(theme.border)
+        .border_color(crate::theme::colors::colors(cx).divider)
         .bg(theme.popover)
         .shadow_md()
         .text_xs()

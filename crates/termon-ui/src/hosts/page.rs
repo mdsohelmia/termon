@@ -82,9 +82,10 @@ pub(crate) struct HostsPage {
     selected: Option<HostId>,
     /// The selected group chip (exclusive with `selected`).
     selected_group: Option<GroupId>,
-    /// The card or row under the pointer; only it (and the selection) lays
-    /// out Connect/Edit, so hidden buttons don't take room from the address.
-    hovered: Option<HostId>,
+    /// The card or row under the pointer (only it and the selection lay out
+    /// Connect/Edit, so hidden buttons don't take room from the address),
+    /// and the one just left, whose hover look is still easing out.
+    hover: crate::theme::motion::HoverFade<HostId>,
     /// Focus of the card area, where arrow keys move the selection.
     list_focus: gpui_kit::FocusHandle,
     scroll: gpui_kit::ScrollHandle,
@@ -154,7 +155,7 @@ impl HostsPage {
             open_group: None,
             selected: None,
             selected_group: None,
-            hovered: None,
+            hover: Default::default(),
             list_focus: cx.focus_handle(),
             scroll: gpui_kit::ScrollHandle::new(),
             reveal: Rc::new(Cell::new(false)),
@@ -454,8 +455,6 @@ impl HostsPage {
             .px_6()
             .py_3()
             .gap_2()
-            .border_b_1()
-            .border_color(colors(cx).border)
             .child(
                 div()
                     .flex_1()
@@ -595,14 +594,9 @@ impl HostsPage {
 
     /// Tracks the pointer for [`Self::hover_actions`].
     fn on_hover_host(&mut self, id: HostId, hovered: bool, cx: &mut Context<Self>) {
-        if hovered {
-            self.hovered = Some(id);
-        } else if self.hovered == Some(id) {
-            self.hovered = None;
-        } else {
-            return;
+        if self.hover.set(id, hovered) {
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// A dot for a host with an open, connected session tab: green, or
@@ -673,14 +667,11 @@ impl HostsPage {
                 .group("host-card")
                 .flex()
                 .items_center()
+                .relative()
                 .min_w_0()
                 .gap_3()
-                // Selection: the active fill plus the ring shadow, no extra border width.
-                .when(selected, |this| {
-                    this.bg(active)
-                        .border_color(active_border)
-                        .shadow(crate::theme::components::shadow_ring(&colors(cx)))
-                })
+                // Selection: the active fill and border; no extra ring.
+                .when(selected, |this| this.bg(active).border_color(active_border))
                 .cursor_pointer()
                 .when(selected, |this| this.on_prepaint(self.reveal_on_paint()))
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -689,6 +680,16 @@ impl HostsPage {
                 .on_click(cx.listener(move |this, event, window, cx| {
                     this.on_host_click(id, event, window, cx)
                 }))
+                // The hover look eases in and out; the selection has its own.
+                .children(crate::theme::components::hover_overlay(
+                    format!("host-card-{id}"),
+                    if selected {
+                        crate::theme::motion::Hover::Rest
+                    } else {
+                        self.hover.phase(&id)
+                    },
+                    cx,
+                ))
                 .child(crate::os::host_tile(host.os, selected, true, cx))
                 .child(
                     v_flex()
@@ -727,7 +728,7 @@ impl HostsPage {
                 })
                 .child(Self::hover_actions(
                     host,
-                    selected || self.hovered == Some(id),
+                    selected || self.hover.hovered() == Some(&id),
                 ))
                 .test_support();
         // The wrapper owns the context menu; the observed card stays findable in tests.
@@ -764,7 +765,7 @@ impl HostsPage {
                 .gap_3()
                 .px_2()
                 .py_1p5()
-                .rounded(theme.radius)
+                .rounded(crate::theme::tokens::RADIUS_CONTROL)
                 .when(selected, |this| this.bg(active))
                 .when(!selected, |this| this.hover(move |style| style.bg(hover)))
                 .when(selected, |this| this.on_prepaint(self.reveal_on_paint()))
@@ -825,7 +826,7 @@ impl HostsPage {
                 .child(Self::favorite_lane(host, cx))
                 .child(Self::hover_actions(
                     host,
-                    selected || self.hovered == Some(id),
+                    selected || self.hover.hovered() == Some(&id),
                 ))
                 .test_support();
         // The wrapper owns the context menu; the observed card stays findable in tests.
@@ -863,9 +864,7 @@ impl HostsPage {
             .px(crate::theme::tokens::SPACE_3)
             .gap_2()
             .flex_none()
-            .rounded(crate::theme::tokens::RADIUS_SM)
-            .border_1()
-            .border_color(c.border)
+            .rounded(crate::theme::tokens::RADIUS_CONTROL)
             .bg(c.surface)
             .text_sm()
             .cursor_pointer()

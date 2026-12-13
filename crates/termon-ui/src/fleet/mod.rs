@@ -360,7 +360,7 @@ impl FleetPage {
             .p_3()
             .gap_2()
             .border_l_1()
-            .border_color(c.border)
+            .border_color(c.divider)
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -395,7 +395,7 @@ impl Render for FleetPage {
                     .gap_2()
                     .p_2()
                     .border_b_1()
-                    .border_color(c.border)
+                    .border_color(c.divider)
                     // A thread's scope is fixed while it works.
                     .child(
                         div().id("fleet-scope").test_support().flex_1().child(

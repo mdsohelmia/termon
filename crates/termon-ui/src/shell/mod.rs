@@ -16,9 +16,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _,
+    AnimationExt as _, AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use termon_hosts::HostId;
 use termon_settings::{HostLayout, ThemePreference};
@@ -45,8 +46,11 @@ use palette::{PaletteChoice, PaletteCommand};
 use sidebar::Sidebar;
 
 use crate::theme::colors::colors;
-use crate::theme::components::{status_dot, tab};
-use crate::theme::tokens::{COMPACT_BELOW, TEXT_MICRO};
+use crate::theme::components::{key_cap, status_dot, tab, tab_close};
+use crate::theme::motion;
+use crate::theme::tokens::{
+    COMPACT_BELOW, RADIUS_CONTROL, SPACE_1, SPACE_2, SPACE_4, TEXT_LABEL, TEXT_MICRO,
+};
 
 pub(crate) fn init(cx: &mut gpui_kit::App) {
     sidebar::init(cx);
@@ -134,6 +138,71 @@ impl Tab {
         match self {
             Tab::Terminal(panes) => panes.entity_id(),
             Tab::Editor(editor) => editor.entity_id(),
+        }
+    }
+}
+
+/// `tab`, fading in over its first moments on screen. The wrapper fades, not
+/// the tab, so the tab itself never reads as hidden.
+fn fading_in(id: (&'static str, usize), tab: impl IntoElement) -> impl IntoElement {
+    div().flex_none().child(tab).with_animation(
+        id,
+        motion::ease_out_over(motion::APPEAR),
+        |wrapper, t| wrapper.opacity(t),
+    )
+}
+
+/// A session tab's connection, as its status dot shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabStatus {
+    /// Connecting, reconnecting or waiting on a prompt: amber, pulsing.
+    Connecting,
+    Connected,
+    /// Restored at launch, not connected until asked.
+    NotConnected,
+    /// The connection closed or failed.
+    Dropped,
+}
+
+impl TabStatus {
+    fn of(busy: bool, connected: bool, idle: bool) -> Self {
+        match (busy, connected, idle) {
+            (true, _, _) => TabStatus::Connecting,
+            (_, true, _) => TabStatus::Connected,
+            (_, _, true) => TabStatus::NotConnected,
+            _ => TabStatus::Dropped,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TabStatus::Connecting => "Connecting",
+            TabStatus::Connected => "Connected",
+            TabStatus::NotConnected => "Not connected",
+            TabStatus::Dropped => "Disconnected",
+        }
+    }
+
+    /// The 6px dot of tab `i`.
+    fn dot(self, i: usize, cx: &gpui_kit::App) -> AnyElement {
+        let c = colors(cx);
+        let color = match self {
+            TabStatus::Connecting => c.warn,
+            TabStatus::Connected => c.success,
+            TabStatus::NotConnected => c.meta,
+            TabStatus::Dropped => c.danger,
+        };
+        let dot = status_dot(color)
+            .id(("tab-status", i))
+            .aria_label(self.label())
+            .test_support();
+        if self == TabStatus::Connecting {
+            dot.with_animation(("tab-status-pulse", i), motion::pulse(0.35), |dot, t| {
+                dot.opacity(t)
+            })
+            .into_any_element()
+        } else {
+            dot.into_any_element()
         }
     }
 }
@@ -692,7 +761,8 @@ impl Workspace {
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode.is_dark();
         let (title, icon) = (self.destination.label(), self.destination.icon());
-        let palette_hint = Kbd::binding_for_action(&OpenPalette, Some(WORKSPACE_CONTEXT), window);
+        let palette_hint = Kbd::binding_for_action(&OpenPalette, Some(WORKSPACE_CONTEXT), window)
+            .map(|kbd| kbd.appearance(false));
         TitleBar::new().child(
             h_flex()
                 // Fill what the traffic-light padding leaves; `w_full` would overflow by it.
@@ -738,9 +808,7 @@ impl Workspace {
                         let busy = panes.read(cx).panes().iter().any(|p| p.read(cx).is_busy());
                         let rang = panes.read(cx).panes().iter().any(|p| p.read(cx).rang());
                         let view = session.read(cx);
-                        let prefix: AnyElement = if busy {
-                            Spinner::new().xsmall().into_any_element()
-                        } else if view.files_only() {
+                        let prefix: AnyElement = if view.files_only() {
                             Icon::new(gpui_kit::assets::IconName::FolderOpen)
                                 .small()
                                 .into_any_element()
@@ -752,16 +820,22 @@ impl Workspace {
                         let tooltip = view.title().unwrap_or_else(|| view.name());
                         let muted = colors(cx).muted;
                         let index = i + 1;
+                        let active = self.active_tab == index;
+                        let status = TabStatus::of(busy, view.is_connected(), view.is_idle());
+                        let connection = status.dot(i, cx);
                         let dragged = DraggedTab {
                             id: panes.entity_id(),
                             panes: true,
                             label: view.name(),
                         };
-                        tabs = tabs.child(
-                            tab(("tab-session", i), self.active_tab == index, cx)
+                        let fade_in = ("tab-fade-in", panes.entity_id().as_u64() as usize);
+                        tabs = tabs.child(fading_in(
+                            fade_in,
+                            tab(("tab-session", i), active, cx)
                                 .test_support()
                                 .pr_1()
                                 .child(prefix)
+                                .child(connection)
                                 .child(view.name())
                                 .when(count > 1, |this| {
                                     this.child(
@@ -796,7 +870,8 @@ impl Workspace {
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tooltip.clone()).build(window, cx)
                                 })
-                                .child(
+                                .child(tab_close(
+                                    active,
                                     Button::new(("close-tab", i))
                                         .ghost()
                                         .xsmall()
@@ -813,11 +888,12 @@ impl Workspace {
                                                 this.close_tab(id, window, cx);
                                             }
                                         })),
-                                )
+                                ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_tab(index, window, cx)
-                                })),
-                        );
+                                }))
+                                .into_any_element(),
+                        ));
                     }
                     tabs
                 })
@@ -830,15 +906,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
                 )
                 .child(div().flex_1())
-                .child(
-                    Button::new("open-palette")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Search)
-                        .label("Command palette")
-                        .when_some(palette_hint, |this, hint| this.child(hint))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
-                )
+                .child(self.render_palette_button(palette_hint, cx))
                 .child(
                     Button::new("toggle-theme")
                         .ghost()
@@ -876,7 +944,9 @@ impl Workspace {
             label: view.name(),
         };
         let before = editor.entity_id();
-        tab(("tab-editor", i), self.active_tab == index, cx)
+        let active = self.active_tab == index;
+        let fade_in = ("tab-fade-in", editor.entity_id().as_u64() as usize);
+        let tab = tab(("tab-editor", i), active, cx)
             .test_support()
             .pr_1()
             // Tabs drag, not the window under them.
@@ -897,7 +967,8 @@ impl Workspace {
                 this.child(status_dot(fg).id(("tab-edited", i)).test_support())
             })
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .child(
+            .child(tab_close(
+                active,
                 Button::new(("close-editor", i))
                     .ghost()
                     .xsmall()
@@ -907,8 +978,35 @@ impl Workspace {
                         cx.stop_propagation();
                         let _ = close.update(cx, |editor, cx| editor.request_close(window, cx));
                     })),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| this.select_tab(index, window, cx)))
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| this.select_tab(index, window, cx)));
+        fading_in(fade_in, tab)
+    }
+
+    /// The command palette's button, dressed as a compact search field: a
+    /// veil-filled pill (no border) with the search icon, a placeholder and
+    /// the shortcut.
+    fn render_palette_button(&self, hint: Option<Kbd>, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        // A button underneath, so it stays a keyboard stop.
+        Button::new("open-palette")
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Search).xsmall())
+            .label("Search or run…")
+            .tooltip("Command palette")
+            .h(px(26.))
+            .pl(SPACE_2)
+            .pr(SPACE_1)
+            .gap(SPACE_2)
+            .rounded(RADIUS_CONTROL)
+            .bg(c.veil)
+            .text_size(TEXT_LABEL)
+            .text_color(c.muted)
+            .when_some(hint, |this, hint| {
+                this.child(div().pl(SPACE_4).child(key_cap(hint, cx)))
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1040,8 +1138,6 @@ impl Workspace {
         StatusBar::new()
             .text_size(TEXT_MICRO)
             .text_color(c.muted)
-            .border_t_1()
-            .border_color(c.border)
             .left(left)
             .right({
                 let (badge, label, tip) = crate::sync::badge(cx);

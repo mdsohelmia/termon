@@ -708,7 +708,7 @@ impl TabPanes {
             .min_h_0()
             .when(many, |this| {
                 this.border_1()
-                    .border_color(if active { c.accent } else { c.border })
+                    .border_color(if active { c.accent } else { c.divider })
             })
             .child(view)
             .when(dragging_tab, |this| {

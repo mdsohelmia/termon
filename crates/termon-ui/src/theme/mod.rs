@@ -7,6 +7,7 @@
 pub(crate) mod colors;
 pub(crate) mod components;
 mod import;
+pub(crate) mod motion;
 pub(crate) mod tokens;
 pub(crate) mod warp;
 
@@ -193,6 +194,32 @@ pub(crate) fn terminal_palette(cx: &App) -> termon_terminal::Palette {
     }
 }
 
+/// Least contrast the focus ring keeps with the background (WCAG's 3:1 for
+/// non-text indicators).
+pub(crate) const MIN_FOCUS_CONTRAST: f32 = 3.0;
+
+/// `ring`, mixed toward `fg` in steps until it reaches [`MIN_FOCUS_CONTRAST`].
+fn legible_ring(mut ring: Hsla, bg: Hsla, fg: Hsla) -> Hsla {
+    for _ in 0..10 {
+        if contrast_over(ring, bg) >= MIN_FOCUS_CONTRAST {
+            break;
+        }
+        ring = colors::mix(ring, fg, 0.2);
+    }
+    ring
+}
+
+/// Whether two fills differ enough to separate regions without a line.
+pub(crate) fn backgrounds_differ(a: Hsla, b: Hsla) -> bool {
+    contrast_over(a, b) >= 1.03
+}
+
+/// WCAG contrast of `color` (possibly translucent) painted over `bg`.
+pub(crate) fn contrast_over(color: Hsla, bg: Hsla) -> f32 {
+    let bg = rgb(bg, None);
+    rgb(color, Some(bg)).contrast(bg)
+}
+
 /// An opaque terminal color, compositing translucent colors over `under`.
 fn rgb(color: Hsla, under: Option<termon_terminal::Rgb>) -> termon_terminal::Rgb {
     let c = color.to_rgb();
@@ -263,4 +290,32 @@ pub(crate) fn apply(appearance: &AppearanceSettings, window: Option<&Window>, cx
     });
     // `change` reloads the registered theme for `mode` and projects it everywhere.
     Theme::change(mode, None, cx);
+    harmonize_kit_theme(cx);
+}
+
+/// Gives GPUI Kit's own controls (inputs, buttons, selects, popovers,
+/// tables, scrollbars) the design's soft hairlines and radii in place of the
+/// theme file's. The focus ring keeps the theme's colour, leaned
+/// toward the foreground where it would be too faint to find.
+fn harmonize_kit_theme(cx: &mut App) {
+    let c = colors::colors(cx);
+    Theme::update(cx, |theme| {
+        theme.ring = legible_ring(theme.ring, c.bg, c.fg);
+        theme.border = c.border;
+        theme.input = c.border.alpha(colors::INPUT_BORDER_ALPHA);
+        // The sidebar's own fill sets it apart; the status bar is quiet
+        // enough to need no edge.
+        theme.sidebar_border = gpui_kit::transparent_black();
+        theme.status_bar_border = gpui_kit::transparent_black();
+        theme.title_bar_border = if backgrounds_differ(theme.title_bar, c.bg) {
+            gpui_kit::transparent_black()
+        } else {
+            c.divider
+        };
+        theme.table_row_border = c.divider;
+        // One radius for controls, one for cards and panels, whatever the
+        // theme file says.
+        theme.radius = tokens::RADIUS_CONTROL;
+        theme.radius_lg = tokens::RADIUS_CARD;
+    });
 }

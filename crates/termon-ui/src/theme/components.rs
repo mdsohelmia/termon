@@ -2,13 +2,16 @@
 //! plain GPUI element to keep building on; behaviour (clicks, focus) stays
 //! with the caller.
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    App, BoxShadow, Div, ElementId, Entity, Hsla, InteractiveElement as _, ParentElement as _,
-    SharedString, Stateful, Styled as _, div, point, px,
+    AnimationExt as _, App, BoxShadow, Div, ElementId, Entity, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, Stateful, Styled as _, div, point,
+    prelude::FluentBuilder as _, px,
 };
 
 use super::colors::{DesignColors, colors, mix};
+use super::motion::{self, Hover};
 use super::tokens::*;
 
 /// The box of a panel beside the terminal: `width` wide, or filling the tab
@@ -24,8 +27,8 @@ pub(crate) fn side_panel_box(wide: bool, width: f32) -> gpui_kit::StyleRefinemen
     }
 }
 
-/// A 1px ring in the border colour, for the active sidebar row and anything
-/// that can't take a border.
+/// A 1px ring in the border colour: marks the selection on something that
+/// has no border of its own (the selected group chip).
 pub(crate) fn shadow_ring(c: &DesignColors) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: c.border,
@@ -73,9 +76,9 @@ pub(crate) fn section_label(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(SharedString::from(text.to_uppercase()))
 }
 
-/// GPUI Kit's text field in the design's style: surface fill, hairline
-/// border, 6px radius; focus turns the border secondary-text coloured (the
-/// theme's `ring`), with no glow.
+/// GPUI Kit's text field in the design's style: surface fill, the kit's
+/// input hairline (a touch firmer than a card's), the control radius; focus
+/// turns the border the theme's `ring`, with no glow.
 pub(crate) fn text_input(
     state: &Entity<gpui_kit::component::input::InputState>,
     cx: &App,
@@ -85,53 +88,153 @@ pub(crate) fn text_input(
     Input::new(state)
         .focus_ring(false)
         .bg(c.surface)
-        .border_color(c.border)
-        .rounded(RADIUS_SM)
+        .border_color(cx.theme().input)
+        .rounded(RADIUS_CONTROL)
 }
 
-/// Host and feature cards: surface fill, hairline border, no shadow. Hover
-/// lays the veil over the fill and lifts the border.
+/// Host and feature cards: surface fill, hairline border, no shadow, no
+/// hover of their own. A clickable card adds [`ease_hover`].
 pub(crate) fn card(cx: &App) -> Div {
     let c = colors(cx);
-    let hover_fill = layer(c.surface, c.veil);
-    let hover_border = c.fg_2.opacity(0.5);
     div()
         .bg(c.surface)
         .border_1()
         .border_color(c.border)
-        .rounded(RADIUS_MD)
+        .rounded(RADIUS_CARD)
         .p(SPACE_4)
-        .hover(move |s| s.bg(hover_fill).border_color(hover_border))
 }
 
-/// A title-bar tab. Active: veil fill and primary text; no hue, no border.
+/// A card's hover: the veil over the fill and a firmer hairline, eased in
+/// over [`motion::HOVER`] and out again after the mouse leaves. Add it as the
+/// card's first child, so the content paints over it; it lies exactly over
+/// the card's 1px border. `key` names the card uniquely. Nothing at rest.
+pub(crate) fn hover_overlay(
+    key: impl std::fmt::Display,
+    phase: Hover,
+    cx: &App,
+) -> Option<gpui_kit::AnyElement> {
+    let c = colors(cx);
+    let (direction, entering) = match phase {
+        Hover::Rest => return None,
+        Hover::Entering => ("in", true),
+        Hover::Leaving => ("out", false),
+    };
+    Some(
+        div()
+            .absolute()
+            .top(px(-1.))
+            .left(px(-1.))
+            .right(px(-1.))
+            .bottom(px(-1.))
+            .rounded(RADIUS_CARD)
+            .bg(c.veil)
+            // Over the card's own hairline, this doubles it (about 22%).
+            .border_1()
+            .border_color(c.border)
+            .with_animation(
+                ElementId::Name(format!("{key}-hover-{direction}").into()),
+                motion::ease_out_over(motion::HOVER),
+                move |overlay, t| overlay.opacity(if entering { t } else { 1. - t }),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Group name every title-bar tab carries, so its parts can react to the
+/// tab being hovered (the close button shows).
+pub(crate) const TAB_GROUP: &str = "title-tab";
+
+/// A hairline-soft drop shadow: lifts the active tab off the title bar.
+pub(crate) fn shadow_soft(c: &DesignColors) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: c.shadow_color,
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(3.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
+}
+
+/// The fill of a raised element on the title bar: a step lighter than the
+/// surface in dark themes, the page background (the lightest fill) in light
+/// ones.
+pub(crate) fn raised_fill(c: &DesignColors, cx: &App) -> Hsla {
+    if cx.theme().mode.is_dark() {
+        mix(c.surface, c.fg, 0.06)
+    } else {
+        c.bg
+    }
+}
+
+/// A title-bar tab. Active: raised, with a lighter fill, a soft hairline and
+/// a small shadow, in primary text. Inactive: flat, secondary text, the veil
+/// on hover.
 pub(crate) fn tab(id: impl Into<ElementId>, active: bool, cx: &App) -> Stateful<Div> {
     let c = colors(cx);
+    let raised = raised_fill(&c, cx);
     div()
         .id(id)
+        .group(TAB_GROUP)
         .flex()
         .flex_none()
         .items_center()
         .gap(px(6.))
         .h(px(28.))
         .px(SPACE_2)
-        .rounded(RADIUS_SM)
+        .rounded(RADIUS_CONTROL)
+        .border_1()
         .text_size(TEXT_CAPTION)
         .cursor_pointer()
-        .text_color(if active { c.fg } else { c.fg_2 })
-        .when_active(active, c.veil)
-        .hover(move |s| s.bg(c.veil).text_color(c.fg))
+        .map(|this| {
+            if active {
+                this.bg(raised)
+                    .border_color(c.border)
+                    .shadow(shadow_soft(&c))
+                    .text_color(c.fg)
+            } else {
+                this.border_color(gpui_kit::transparent_black())
+                    .text_color(c.fg_2)
+                    .hover(move |s| s.bg(c.veil).text_color(c.fg))
+            }
+        })
         .focus_visible(move |s| s.shadow(shadow_focus(&c)))
 }
 
-/// Floating layers (menus, the palette, popovers): the only real shadow.
+/// A tab's close button: always shown on the active tab, otherwise only
+/// while the tab is hovered. Hidden by opacity, so it keeps its place and
+/// stays hit-testable.
+pub(crate) fn tab_close(active: bool, button: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .when(!active, |this| {
+            this.opacity(0.).group_hover(TAB_GROUP, |s| s.opacity(1.))
+        })
+        .child(button)
+}
+
+/// A key cap for a shortcut hint: a veil fill, no border, small muted text.
+pub(crate) fn key_cap(text: impl IntoElement, cx: &App) -> Div {
+    let c = colors(cx);
+    div()
+        .flex_none()
+        .px(px(5.))
+        .rounded(RADIUS_XS)
+        .bg(c.veil)
+        .text_size(TEXT_MICRO)
+        .text_color(c.muted)
+        .child(text)
+}
+
+/// Floating layers (menus, the palette, popovers): the only real shadow,
+/// which does the lifting; the edge is the faintest hairline.
 pub(crate) fn menu_surface(cx: &App) -> Div {
     let c = colors(cx);
     div()
         .bg(c.surface)
         .border_1()
-        .border_color(c.border)
-        .rounded(RADIUS_LG)
+        .border_color(c.divider)
+        .rounded(RADIUS_POPOVER)
         .shadow(shadow_raised(&c))
 }
 
@@ -140,21 +243,11 @@ pub(crate) fn status_dot(color: Hsla) -> Div {
     div().flex_none().size(px(6.)).rounded_full().bg(color)
 }
 
-/// A horizontal hairline with 8px above and below.
+/// A horizontal hairline in the soft divider colour, 8px above and below.
 pub(crate) fn divider(cx: &App) -> Div {
     div()
         .flex_none()
         .h(px(1.))
         .my(SPACE_2)
-        .bg(colors(cx).border)
-}
-
-trait WhenActive {
-    fn when_active(self, active: bool, fill: gpui_kit::Hsla) -> Self;
-}
-
-impl WhenActive for Stateful<Div> {
-    fn when_active(self, active: bool, fill: gpui_kit::Hsla) -> Self {
-        if active { self.bg(fill) } else { self }
-    }
+        .bg(colors(cx).divider)
 }

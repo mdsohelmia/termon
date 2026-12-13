@@ -396,7 +396,7 @@ impl FileEditor {
             .px_3()
             .gap_2()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(crate::theme::colors::colors(cx).divider)
             .child(
                 Icon::new(IconName::File)
                     .small()

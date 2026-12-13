@@ -27,6 +27,14 @@ pub(crate) const RADIUS_IMG: Pixels = px(8.);
 pub(crate) const RADIUS_MD: Pixels = px(12.);
 /// Panels, the terminal pane, dialogs, the command palette, the window.
 pub(crate) const RADIUS_LG: Pixels = px(14.);
+/// The three radii by role. Everything rounded picks one of these (or a
+/// smaller one for something nested inside): controls (inputs, buttons,
+/// rows, tabs, chips), cards and panels, and floating layers (popovers,
+/// menus, dialogs, the palette). GPUI Kit's `radius` and `radius_lg` are set
+/// to the first two, so its controls agree.
+pub(crate) const RADIUS_CONTROL: Pixels = RADIUS_SM;
+pub(crate) const RADIUS_CARD: Pixels = RADIUS_MD;
+pub(crate) const RADIUS_POPOVER: Pixels = RADIUS_LG;
 /// The pill button.
 pub(crate) const RADIUS_CTA: Pixels = px(50.);
 /// Status dots, progress bars, avatars.
@@ -52,12 +60,19 @@ pub(crate) const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 
 /// Sidebar widths.
 pub(crate) const SIDEBAR_WIDTH: Pixels = px(220.);
-pub(crate) const SIDEBAR_COMPACT_WIDTH: Pixels = px(64.);
+pub(crate) const SIDEBAR_COMPACT_WIDTH: Pixels = px(56.);
+/// The sidebar's inset from its edges: 8px beside the rows, 16px above and below.
+pub(crate) const SIDEBAR_INSET_X: Pixels = SPACE_2;
+pub(crate) const SIDEBAR_INSET_Y: Pixels = SPACE_4;
 /// Sidebar rows: height with labels, the square of a compact row, the icon
-/// and its gap to the label.
-pub(crate) const SIDEBAR_ROW_HEIGHT: Pixels = px(32.);
+/// and its gap to the label. The icon sits 20px from the edge either way:
+/// 8px inset plus 12px row padding, or 8px plus (40 - 16) / 2.
+pub(crate) const SIDEBAR_ROW_HEIGHT: Pixels = px(34.);
 pub(crate) const SIDEBAR_COMPACT_ROW: Pixels = px(40.);
 pub(crate) const SIDEBAR_ICON: Pixels = px(16.);
 pub(crate) const SIDEBAR_ICON_GAP: Pixels = px(10.);
+/// The active row's bar: 3px wide, 16px tall, on the sidebar's left edge.
+pub(crate) const SIDEBAR_BAR_WIDTH: Pixels = px(3.);
+pub(crate) const SIDEBAR_BAR_HEIGHT: Pixels = px(16.);
 /// Below this window width the sidebar is compact automatically.
 pub(crate) const COMPACT_BELOW: Pixels = px(1100.);

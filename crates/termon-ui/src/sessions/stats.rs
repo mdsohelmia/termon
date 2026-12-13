@@ -239,7 +239,7 @@ pub(super) fn render(
         .px_3()
         .gap_4()
         .border_t_1()
-        .border_color(c.border)
+        .border_color(c.divider)
         .bg(c.bg)
         .text_xs()
         .text_color(c.muted)
@@ -583,7 +583,7 @@ pub(super) fn render_detail(
         .gap_3()
         .p_3()
         .border_t_1()
-        .border_color(c.border)
+        .border_color(c.divider)
         .bg(c.bg)
         .font_family(theme.mono_font_family.clone())
         .child(

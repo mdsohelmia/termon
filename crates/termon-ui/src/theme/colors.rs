@@ -8,6 +8,13 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Hsla, Rgba, rgb, rgba};
 
+/// Strength of hairlines, as alpha of the foreground over the background.
+const BORDER_ALPHA: f32 = 0.12;
+const DIVIDER_ALPHA: f32 = 0.07;
+/// GPUI Kit's input and button outlines: a touch firmer than a card's edge,
+/// so a field still reads as a field.
+pub(crate) const INPUT_BORDER_ALPHA: f32 = 0.16;
+
 /// The theme the design values belong to.
 pub(crate) const HOUSE_DARK: &str = "Warm Dark";
 
@@ -27,8 +34,12 @@ pub(crate) struct DesignColors {
     pub muted: Hsla,
     /// Decoration only: fails contrast for small text.
     pub meta: Hsla,
-    /// Every hairline edge.
+    /// Every hairline edge: about 12% of the foreground over the background,
+    /// so it's felt more than seen. Cards, inputs, popovers, the active tab.
     pub border: Hsla,
+    /// Softer still (about 7%): structural separators between regions that
+    /// share a background. Where the background already changes, use no line.
+    pub divider: Hsla,
     /// Hover and selected fill.
     pub veil: Hsla,
     /// Pill button fill and its states.
@@ -37,6 +48,10 @@ pub(crate) struct DesignColors {
     pub accent_hover: Hsla,
     pub accent_active: Hsla,
     pub focus_ring: Hsla,
+    /// The one coloured mark of the chrome: the active sidebar row's bar.
+    /// Cream in the house themes, the theme's accent (its focus ring, opaque)
+    /// elsewhere.
+    pub highlight: Hsla,
     pub shadow_color: Hsla,
     /// States only.
     pub success: Hsla,
@@ -54,13 +69,15 @@ impl DesignColors {
             fg_2: rgb(0xafaeac).into(),
             muted: rgb(0x868584).into(),
             meta: rgb(0x666469).into(),
-            border: rgba(0xe2e2e259).into(),
+            border: rgba(0xe2e2e21f).into(),
+            divider: rgba(0xe2e2e212).into(),
             veil: rgba(0xffffff0a).into(),
             accent: rgb(0x353534).into(),
             accent_on: rgb(0xafaeac).into(),
             accent_hover: rgb(0x454545).into(),
             accent_active: rgb(0x2c2c2b).into(),
             focus_ring: rgba(0xfaf9f680).into(),
+            highlight: rgb(0xfaf9f6).into(),
             shadow_color: rgba(0x00000033).into(),
             success: rgb(0x16a34a).into(),
             warn: rgb(0xeab308).into(),
@@ -82,13 +99,15 @@ impl DesignColors {
             fg_2: toward_fg(0.68),
             muted: toward_fg(0.49),
             meta: toward_fg(0.35),
-            border: theme.border,
+            border: fg.opacity(BORDER_ALPHA),
+            divider: fg.opacity(DIVIDER_ALPHA),
             veil: fg.opacity(0.04),
             accent: toward_fg(0.13),
             accent_on: toward_fg(0.68),
             accent_hover: toward_fg(0.21),
             accent_active: toward_fg(0.10),
             focus_ring: fg.opacity(0.5),
+            highlight: theme.ring.alpha(1.),
             shadow_color: rgba(0x00000033).into(),
             success: theme.success,
             warn: theme.warning,

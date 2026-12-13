@@ -297,14 +297,16 @@ impl Render for ImportSheet {
             _ => None,
         };
         let theme = cx.theme();
-        let (muted, radius, border) = (theme.muted_foreground, theme.radius_lg, theme.border);
+        let muted = theme.muted_foreground;
+        let fill = crate::theme::colors::colors(cx).veil;
         let card = || {
             v_flex()
                 .gap_2()
                 .p_3()
-                .rounded(radius)
-                .border_1()
-                .border_color(border)
+                .rounded(crate::theme::tokens::RADIUS_CARD)
+                // Inside a sheet, a fill step groups the fields; a border
+                // would box them in twice.
+                .bg(fill)
         };
         let heading = |title: &'static str| {
             div()

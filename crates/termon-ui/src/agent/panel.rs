@@ -1333,7 +1333,7 @@ impl AgentPanel {
             .pr_1()
             .gap_1()
             .border_b_1()
-            .border_color(c.border)
+            .border_color(c.divider)
             .child(Icon::new(IconName::Sparkles).small().text_color(c.accent))
             .child(
                 div()
@@ -1417,8 +1417,7 @@ impl AgentPanel {
                 .px_3()
                 .py_2()
                 .rounded(RADIUS_SM)
-                .border_1()
-                .border_color(c.border)
+                // The page fill on the panel's surface sets it apart.
                 .bg(c.bg)
                 .text_sm()
                 .child(text.clone())
@@ -1598,8 +1597,6 @@ impl AgentPanel {
                     .gap_1()
                     .px_2()
                     .py_1()
-                    .border_t_1()
-                    .border_color(c.border)
                     .bg(c.bg)
                     .child(
                         div()
@@ -1969,8 +1966,6 @@ impl AgentPanel {
                         .gap_1()
                         .px_2()
                         .py_1()
-                        .border_t_1()
-                        .border_color(c.border)
                         .bg(c.bg)
                         .child(
                             div()
@@ -2039,7 +2034,7 @@ impl AgentPanel {
                     .px_3()
                     .py_1()
                     .border_t_1()
-                    .border_color(c.border)
+                    .border_color(c.divider)
                     .text_xs()
                     .text_color(c.muted)
                     .child(Icon::new(icon).xsmall())
@@ -2737,7 +2732,7 @@ impl Render for AgentPanel {
                 gpui_kit::Refineable::refine(this.style(), &self.cached_style());
                 this
             })
-            .when(!self.wide, |this| this.border_l_1().border_color(c.border))
+            // Beside the terminal, the surface fill is the edge; no line.
             .overflow_hidden()
             .bg(c.surface)
             .child(self.render_header(cx))

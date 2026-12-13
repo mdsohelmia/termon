@@ -387,7 +387,7 @@ impl Render for Transfers {
             .id("files-transfers")
             .flex_none()
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(crate::theme::colors::colors(cx).divider)
             .py_1()
             .child(
                 h_flex()

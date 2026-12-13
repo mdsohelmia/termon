@@ -400,9 +400,10 @@ impl Render for SnippetForm {
             v_flex()
                 .gap_2()
                 .p_3()
-                .rounded(theme.radius_lg)
-                .border_1()
-                .border_color(theme.border)
+                .rounded(crate::theme::tokens::RADIUS_CARD)
+                // Inside a sheet, a fill step groups the fields; a border
+                // would box them in twice.
+                .bg(crate::theme::colors::colors(cx).veil)
         };
         let heading = |title: &'static str| {
             div()

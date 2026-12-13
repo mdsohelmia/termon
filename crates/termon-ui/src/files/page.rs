@@ -141,7 +141,7 @@ impl FilesPage {
             .h(px(52.))
             .px_3()
             .gap_3()
-            .rounded(theme.radius)
+            .rounded(crate::theme::tokens::RADIUS_CONTROL)
             .cursor_pointer()
             .hover(|style| style.bg(theme.list_hover))
             .child(tile)

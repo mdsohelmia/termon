@@ -975,6 +975,61 @@ async fn terminal_colors_stay_legible_in_light_and_dark_themes(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn borders_are_faint_but_visible_in_every_bundled_theme(cx: &mut TestAppContext) {
+    use crate::theme::colors::colors;
+    use crate::theme::contrast_over;
+    let _ = open_workspace(cx).await;
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let names = cx.update(|cx| crate::theme::theme_names(mode, cx));
+        for name in names {
+            cx.update(|cx| {
+                let appearance = termon_settings::AppearanceSettings {
+                    theme: if mode.is_dark() {
+                        ThemePreference::Dark
+                    } else {
+                        ThemePreference::Light
+                    },
+                    light_theme: name.to_string(),
+                    dark_theme: name.to_string(),
+                };
+                crate::theme::apply(&appearance, None, cx);
+                let c = colors(cx);
+                let border = contrast_over(c.border, c.bg);
+                let divider = contrast_over(c.divider, c.bg);
+                assert!(
+                    (1.1..=1.6).contains(&border),
+                    "{name}: border contrast {border:.2}"
+                );
+                assert!(
+                    divider > 1.03 && divider < border,
+                    "{name}: divider contrast {divider:.2} (border {border:.2})"
+                );
+                // GPUI Kit's own controls draw with the same soft hairlines.
+                let theme = cx.theme();
+                assert_eq!(theme.border, c.border, "{name}: kit border");
+                let input = contrast_over(theme.input, c.bg);
+                assert!(
+                    (1.1..=1.7).contains(&input),
+                    "{name}: input border contrast {input:.2}"
+                );
+                // A change of background separates the bars from the content;
+                // a line is added only where the title bar matches the page.
+                assert_eq!(theme.status_bar_border.a, 0., "{name}: status bar line");
+                let title_differs = crate::theme::backgrounds_differ(theme.title_bar, c.bg);
+                let expected = if title_differs { 0. } else { c.divider.a };
+                assert_eq!(theme.title_bar_border.a, expected, "{name}: title bar line");
+                // Focus stays clearly visible.
+                let ring = contrast_over(theme.ring, c.bg);
+                assert!(
+                    ring >= crate::theme::MIN_FOCUS_CONTRAST,
+                    "{name}: focus ring contrast {ring:.2}"
+                );
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 async fn a_server_outage_keeps_the_tab_and_offers_reconnect_now(cx: &mut TestAppContext) {
     use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
 
@@ -1351,6 +1406,101 @@ async fn a_narrow_window_is_compact_and_the_toggle_expands_it_without_saving(
             .sidebar_collapsed
     });
     assert!(!saved, "a narrow-window expand is not saved");
+}
+
+#[gpui_kit::test]
+async fn compact_sidebar_rows_name_themselves_in_a_tooltip(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    cx.update_window(handle, |_, window, cx| window.click("collapse", cx))
+        .unwrap();
+    cx.run_until_parked();
+    render(cx, handle);
+    assert!(workspace.read_with(cx, |w, _| w.sidebar_compact()));
+    // No visible text: the label names the row.
+    let label = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("nav-keys").label().map(str::to_owned)
+        })
+        .unwrap();
+    assert_eq!(label.as_deref(), Some("Keys"));
+    assert!(!exists(cx, handle, "nav-keys-tooltip".into()));
+
+    cx.update_window(handle, |_, window, cx| window.hover("nav-keys", cx))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(exists(cx, handle, "nav-keys-tooltip".into()));
+}
+
+#[gpui_kit::test]
+async fn hovering_a_sidebar_row_shows_its_shortcut_in_place_of_the_count(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "web.example.com".into(),
+            ..Default::default()
+        },
+    );
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    render(cx, handle);
+    assert!(exists(cx, handle, "nav-hosts-count".into()));
+    assert!(!exists(cx, handle, "nav-hosts-shortcut".into()));
+
+    cx.update_window(handle, |_, window, cx| window.hover("nav-hosts", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(exists(cx, handle, "nav-hosts-shortcut".into()));
+    assert!(!exists(cx, handle, "nav-hosts-count".into()));
+    // Only the hovered row swaps.
+    assert!(!exists(cx, handle, "nav-keys-shortcut".into()));
+
+    cx.update_window(handle, |_, window, cx| window.hover("nav-keys", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(exists(cx, handle, "nav-keys-shortcut".into()));
+    assert!(exists(cx, handle, "nav-hosts-count".into()));
+    assert!(!exists(cx, handle, "nav-hosts-shortcut".into()));
+}
+
+#[gpui_kit::test]
+async fn a_session_tab_dot_shows_the_connection(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, _) = live_session(cx).await;
+    let label = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find(gpui_kit::ElementId::from(("tab-status", 0usize)))
+                .label()
+                .map(str::to_owned)
+        })
+        .unwrap();
+    assert_eq!(label.as_deref(), Some("Connected"));
+}
+
+#[gpui_kit::test]
+async fn keys_and_snippets_centre_their_content(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace_sized(cx, 1600.).await;
+    for (nav, column, scroll) in [
+        ("nav-keys", "keys-column", "keys-page"),
+        ("nav-snippets", "snippets-column", "snippets-page"),
+    ] {
+        let (column, page) = cx
+            .update_window(handle, |_, window, cx| {
+                window.click(nav, cx);
+                window.render_frame(cx);
+                (window.find(column).bounds(), window.find(scroll).bounds())
+            })
+            .unwrap();
+        assert!(column.size.width < page.size.width, "{column:?} is capped");
+        let left = column.left() - page.left();
+        let right = page.right() - column.right();
+        assert!(
+            (left - right).abs() <= gpui_kit::px(1.),
+            "{nav}: {left:?} left of the column, {right:?} right"
+        );
+    }
 }
 
 #[gpui_kit::test]

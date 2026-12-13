@@ -1107,7 +1107,7 @@ impl FilesPanel {
             .px_3()
             .gap_1()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(crate::theme::colors::colors(cx).divider)
             .child(
                 div()
                     .flex_1()
@@ -1249,7 +1249,7 @@ impl FilesPanel {
                     .test_support()
                     .flex_none()
                     .px_0p5()
-                    .rounded_sm()
+                    .rounded(crate::theme::tokens::RADIUS_XS)
                     .text_color(if last {
                         theme.foreground
                     } else {
@@ -1388,7 +1388,7 @@ impl FilesPanel {
             .gap_2()
             .text_xs()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(crate::theme::colors::colors(cx).divider)
             .child(div().w(px(16.)).flex_none())
             .child(heading(Column::Name, "Name", cx).flex_1().min_w_0())
             .child(
@@ -1733,7 +1733,6 @@ impl FilesPanel {
 
     /// Between the panes: copy the selection across.
     fn render_copy_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
         let ready = self.files.is_some();
         let up = self
             .local
@@ -1749,7 +1748,7 @@ impl FilesPanel {
             .gap_2()
             .border_l_1()
             .border_r_1()
-            .border_color(theme.border)
+            .border_color(crate::theme::colors::colors(cx).divider)
             .child(
                 Button::new("files-copy-up")
                     .small()
@@ -1972,9 +1971,7 @@ impl Render for FilesPanel {
                 gpui_kit::Refineable::refine(this.style(), &self.cached_style());
                 this
             })
-            .when(!self.wide, |this| {
-                this.border_l_1().border_color(theme.border)
-            })
+            // Beside the terminal, the surface fill is the edge; no line.
             .overflow_hidden()
             .bg(crate::theme::colors::colors(cx).surface)
             .on_action(cx.listener(Self::switch_pane))

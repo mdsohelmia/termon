@@ -352,16 +352,15 @@ fn add_host_row(target: &SshTarget) -> CommandItem {
         })
 }
 
-/// A small keycap for the footer hints.
+/// A small keycap for the footer hints: a veil fill, no border.
 fn keycap(key: &'static str, cx: &App) -> impl IntoElement {
     div()
         .px_1()
         .min_w(px(18.))
         .flex()
         .justify_center()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border)
+        .rounded(crate::theme::tokens::RADIUS_XS)
+        .bg(crate::theme::colors::colors(cx).veil)
         .text_color(cx.theme().foreground)
         .child(key)
 }
@@ -498,7 +497,7 @@ pub(crate) fn open(
                         .py_2()
                         .gap_4()
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(crate::theme::colors::colors(cx).divider)
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(hint("↑↓", "Navigate", cx))

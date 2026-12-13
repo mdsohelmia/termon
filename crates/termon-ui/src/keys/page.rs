@@ -27,6 +27,7 @@ use super::{
 use crate::feedback::load_state_view;
 use crate::hosts::HostStore;
 use crate::theme::colors::colors;
+use crate::theme::tokens::{RADIUS_CARD, RADIUS_CONTROL};
 
 pub(crate) fn key_element_id(prefix: &str, id: KeyId) -> ElementId {
     SharedString::from(format!("{prefix}-{id}")).into()
@@ -80,13 +81,11 @@ impl KeysPage {
             || key.algorithm.to_lowercase().contains(&query)
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self) -> impl IntoElement {
         h_flex()
             .px_6()
             .py_3()
             .gap_2()
-            .border_b_1()
-            .border_color(colors(cx).border)
             .child(
                 div().flex_1().child(
                     Input::new(&self.search)
@@ -143,7 +142,7 @@ impl KeysPage {
             .gap_3()
             .px_3()
             .py_2p5()
-            .rounded(theme.radius_lg)
+            .rounded(RADIUS_CARD)
             .border_1()
             .border_color(border)
             .hover(move |style| style.bg(hover))
@@ -154,7 +153,7 @@ impl KeysPage {
                     .items_center()
                     .justify_center()
                     .size_9()
-                    .rounded(theme.radius)
+                    .rounded(RADIUS_CONTROL)
                     .bg(theme.accent)
                     .text_color(muted)
                     .child(Icon::new(gpui_kit::assets::IconName::KeyRound)),
@@ -336,17 +335,30 @@ impl Render for KeysPage {
             }
         };
         v_flex()
+            .id("keys-page")
+            .test_support()
             .size_full()
             .min_h_0()
             .overflow_hidden()
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar())
             .child(
                 div()
                     .id("keys-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .child(div().px_6().py_4().max_w(gpui_kit::rems(56.)).child(body)),
+                    .child(
+                        // A readable column, centred in the page.
+                        div()
+                            .id("keys-column")
+                            .test_support()
+                            .w_full()
+                            .max_w(gpui_kit::rems(56.))
+                            .mx_auto()
+                            .px_6()
+                            .py_4()
+                            .child(body),
+                    ),
             )
     }
 }

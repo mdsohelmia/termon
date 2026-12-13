@@ -305,7 +305,7 @@ impl Render for JobsList {
             .flex_none()
             .h_full()
             .border_r_1()
-            .border_color(c.border)
+            .border_color(c.divider)
             .child(
                 div()
                     .flex_none()
@@ -714,13 +714,13 @@ impl Render for JobView {
                     div()
                         .pt_2()
                         .border_t_1()
-                        .border_color(c.border)
+                        .border_color(c.divider)
                         .child(report)
                         .into_any_element(),
                     div()
                         .pt_2()
                         .border_t_1()
-                        .border_color(c.border)
+                        .border_color(c.divider)
                         .child(self.render_audit(rows, cx))
                         .into_any_element(),
                 ]

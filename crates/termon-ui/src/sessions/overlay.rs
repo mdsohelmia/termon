@@ -29,9 +29,11 @@ impl SessionView {
             .max_w_full()
             .gap_4()
             .p_6()
-            .rounded(theme.radius_lg)
+            .rounded(crate::theme::tokens::RADIUS_POPOVER)
+            // Floating over the terminal: the shadow lifts it, the edge is
+            // the faintest hairline.
             .border_1()
-            .border_color(theme.border)
+            .border_color(crate::theme::colors::colors(cx).divider)
             .bg(theme.background)
             .shadow_lg()
             .child(
@@ -112,7 +114,7 @@ impl SessionView {
                         v_flex()
                             .gap_1()
                             .p_3()
-                            .rounded(theme.radius)
+                            .rounded(crate::theme::tokens::RADIUS_CONTROL)
                             .bg(theme.muted)
                             .child(div().text_xs().text_color(muted).child(match &hash {
                                 Some((alg, _)) => format!("{} · {alg}", key.algorithm),
@@ -408,8 +410,6 @@ impl SessionView {
                 .gap_3()
                 .px_3()
                 .py_1p5()
-                .border_t_1()
-                .border_color(theme.border)
                 .bg(theme.muted)
                 .text_sm()
                 .text_color(theme.muted_foreground)
@@ -463,8 +463,6 @@ impl SessionView {
                 .justify_between()
                 .px_3()
                 .py_1p5()
-                .border_t_1()
-                .border_color(theme.border)
                 .bg(theme.muted)
                 .text_sm()
                 .text_color(theme.muted_foreground)

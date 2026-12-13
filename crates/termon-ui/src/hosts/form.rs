@@ -495,14 +495,14 @@ impl HostForm {
     }
 }
 
-/// A rounded, bordered group of related fields. Depth comes from the border.
+/// A rounded group of related fields. Inside the sheet, a fill step sets it
+/// apart; a border would box the fields in twice.
 fn card(cx: &App) -> gpui_kit::Div {
     v_flex()
         .gap_2()
         .p_3()
-        .rounded(cx.theme().radius_lg)
-        .border_1()
-        .border_color(cx.theme().border)
+        .rounded(crate::theme::tokens::RADIUS_CARD)
+        .bg(crate::theme::colors::colors(cx).veil)
 }
 
 /// A small uppercase section label in muted text.
