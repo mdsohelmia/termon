@@ -89,7 +89,8 @@ pub struct AppCore {
 }
 
 struct Inner {
-    runtime: Runtime,
+    /// Always `Some` until the core is dropped.
+    runtime: Option<Runtime>,
     database: Database,
     secrets: Arc<dyn SecretStore>,
     paths: AppPaths,
@@ -158,7 +159,7 @@ impl AppCore {
         }
         Self {
             inner: Arc::new(Inner {
-                runtime,
+                runtime: Some(runtime),
                 database,
                 secrets,
                 paths,
@@ -258,17 +259,17 @@ impl AppCore {
         E: From<ShutDown> + Send + 'static,
         F: Future<Output = Result<T, E>> + Send + 'static,
     {
-        let handle = self.inner.runtime.spawn(future);
+        let handle = self.inner.runtime().spawn(future);
         async move { handle.await.map_err(|_| ShutDown)? }
     }
 
     pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
-        &self.inner.runtime
+        self.inner.runtime()
     }
 
     /// Starts a background task on the I/O runtime.
     pub(crate) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        self.inner.runtime.spawn(future);
+        self.inner.runtime().spawn(future);
     }
 
     /// Runs a credential-store call on a blocking thread: the OS may show an
@@ -295,10 +296,32 @@ impl AppCore {
     /// so the history says it was cut short rather than showing it complete.
     pub fn shutdown(&self) {
         let database = self.inner.database.clone();
-        self.inner.runtime.block_on(async move {
+        self.inner.runtime().block_on(async move {
             let _ = tokio::time::timeout(Duration::from_secs(2), database.close()).await;
         });
         tracing::info!("core shut down");
+    }
+}
+
+impl Inner {
+    fn runtime(&self) -> &Runtime {
+        self.runtime
+            .as_ref()
+            .expect("the runtime lives as long as the core")
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        // The last handle can go inside a task on the runtime itself (a
+        // service call still running when the UI let go), where dropping a
+        // runtime panics. There, let it wind down without waiting.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -371,5 +394,28 @@ async fn move_legacy_secrets(database: Database, paths: AppPaths) {
         }
         Ok(Err(error)) => tracing::warn!(%error, "moving keychain entries failed; will retry"),
         Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::AppCore;
+
+    #[test]
+    fn the_last_handle_can_go_inside_a_task_on_the_runtime() {
+        let core = AppCore::start_in_memory().unwrap();
+        let held = core.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        core.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(held);
+            done.send(()).unwrap();
+        });
+        drop(core);
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the task outlives the core and ends cleanly");
     }
 }
