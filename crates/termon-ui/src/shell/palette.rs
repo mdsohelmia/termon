@@ -1,8 +1,8 @@
 //! The ⌘K command palette: every host and every app command in one search.
 //!
-//! Hosts come first (favorites on top), then commands. Typing a destination
-//! such as `deploy@web.example.com:2222` adds a first row that opens the new
-//! host sheet filled in.
+//! Hosts always come first (favorites on top), then a typed destination such
+//! as `deploy@web.example.com:2222` as a row that opens the new host sheet
+//! filled in, then the focused terminal's snippets, then commands.
 //!
 //! Items carry no GPUI action. The palette lives in a dialog layer outside the
 //! workspace's element tree, so a dispatched action would not reach the
@@ -433,7 +433,13 @@ pub(crate) fn open(
             let target = SshTarget::parse(query.trim());
 
             // Rebuilt each render so the typed-destination row can come and go.
+            // Hosts always lead: an existing host beats adding one or a snippet.
             let mut layout: Sections = Vec::new();
+            if !host_items.is_empty() {
+                layout.push(host_ids.iter().copied().map(PaletteChoice::Host).collect());
+                command =
+                    command.group(CommandGroup::new().label("Hosts").items(host_items.clone()));
+            }
             if let Some(target) = &target {
                 layout.push(vec![PaletteChoice::AddHost(target.clone())]);
                 command =
@@ -452,11 +458,6 @@ pub(crate) fn open(
                         .label("Snippets")
                         .items(snippet_items.clone()),
                 );
-            }
-            if !host_items.is_empty() {
-                layout.push(host_ids.iter().copied().map(PaletteChoice::Host).collect());
-                command =
-                    command.group(CommandGroup::new().label("Hosts").items(host_items.clone()));
             }
             layout.push(
                 PaletteCommand::ALL
