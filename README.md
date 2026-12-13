@@ -7,6 +7,18 @@ Termon works fully offline. No account is needed; everything is stored on
 your computer, and optionally synced, end-to-end encrypted, through a folder
 you choose.
 
+![Termon: hosts](docs/screenshots/hosts.png)
+
+## Screenshots
+
+Shown with the bundled Gruvbox Dark theme and example hosts.
+
+| | |
+| --- | --- |
+| ![Command palette](docs/screenshots/command-palette.png) **Command palette** (`⌘K`): every command and host, with its shortcut. | ![New host](docs/screenshots/new-host.png) **New host**: OS, group, tags, port, password or key (kept in the system keychain), notes, agent forwarding. |
+| ![Snippets](docs/screenshots/snippets.png) **Snippets** (`⌘5`): saved commands with tags, `{{placeholders}}` and per-host scope, plus a library of ready-made packs. | ![Fleet agent](docs/screenshots/fleet-agent.png) **Fleet agent** (`⌘6`): Claude works across a scope of servers within each host's level; jobs, reports and **Check all servers**. |
+| ![Settings](docs/screenshots/settings-appearance.png) **Settings**: light, dark or system mode, 19 bundled themes, Warp theme import, terminal font and size. | |
+
 ## Status
 
 Phases 1–4, 6 and 7 are complete, and Phase 5 has begun: you can connect to your servers, work in split terminals, move files over SFTP, run saved snippets, watch server health, bring in your OpenSSH hosts and keys, and sync your library between computers. See [docs/ROADMAP.md](docs/ROADMAP.md).
