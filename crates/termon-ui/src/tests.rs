@@ -482,14 +482,7 @@ async fn the_edit_button_opens_the_host_in_the_side_sheet(cx: &mut TestAppContex
             "edit sheet offers delete"
         );
         window.click("host-name", cx);
-        window.press(
-            if cfg!(target_os = "macos") {
-                "cmd-a"
-            } else {
-                "ctrl-a"
-            },
-            cx,
-        );
+        window.press(&secondary("a"), cx);
         window.input("Primary web", cx);
         window.click("host-save", cx);
     })
@@ -619,6 +612,10 @@ async fn typing_user_at_host_offers_to_add_it_prefilled(cx: &mut TestAppContext)
     });
 }
 
+/// A raw chord with the platform's primary modifier: ⌘ on macOS, Ctrl
+/// elsewhere. Only for keys a view reads itself (the Files panel, inputs);
+/// app commands are pressed with [`key_for`], as their chords differ by
+/// platform.
 fn secondary(key: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("cmd-{key}")
@@ -627,12 +624,58 @@ fn secondary(key: &str) -> String {
     }
 }
 
+/// The keys bound to `action` where the focus is now, as a user would press
+/// them. Panics if nothing there runs it: the action is unbound there, or
+/// another handled binding takes its keys first.
+fn key_for(window: &mut gpui_kit::Window, action: &dyn gpui_kit::Action, cx: &mut App) -> String {
+    window.render_frame(cx);
+    let os = cx.platform_info().os;
+    let stack = window.context_stack();
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    // As dispatch does: of the bindings for the keys, in precedence order
+    // (disabled ones left out), the first one handled along the focus path
+    // runs. GPUI's `highest_precedence_binding_for_action` only looks at the
+    // first, handled or not.
+    let binding = keymap
+        .bindings_for_action(action)
+        .rev()
+        .find(|binding| {
+            let (matches, _) = keymap.bindings_for_input(binding.keystrokes(), &stack);
+            matches
+                .iter()
+                .find(|m| window.is_action_available(m.action(), cx))
+                .is_some_and(|m| m.action().partial_eq(action))
+        })
+        .unwrap_or_else(|| panic!("no key runs {} with focus in {stack:?}", action.name()));
+    let keys: Vec<String> = binding
+        .keystrokes()
+        .iter()
+        .map(|keystroke| keystroke.unparse(os))
+        .collect();
+    assert_eq!(keys.len(), 1, "{} is bound to a sequence", action.name());
+    keys.into_iter().next().unwrap()
+}
+
+/// Presses the keys bound to `action` where the focus is now.
+fn press_action(window: &mut gpui_kit::Window, action: &dyn gpui_kit::Action, cx: &mut App) {
+    let key = key_for(window, action, cx);
+    window.press(&key, cx);
+}
+
+/// [`press_action`] in `handle`'s window, then lets the app settle.
+fn press_for(cx: &mut TestAppContext, handle: AnyWindowHandle, action: &dyn gpui_kit::Action) {
+    cx.update_window(handle, |_, window, cx| press_action(window, action, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
 /// Opens the ⌘K palette, types `query` and confirms the first match.
 fn run_in_palette(cx: &mut TestAppContext, handle: AnyWindowHandle, query: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("host-search", cx);
-        window.press(&secondary("k"), cx);
+        press_action(window, &crate::actions::OpenPalette, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -927,14 +970,7 @@ async fn double_clicking_a_host_opens_a_live_terminal(cx: &mut TestAppContext) {
     // Closing the tab returns to the library.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(
-            if cfg!(target_os = "macos") {
-                "cmd-w"
-            } else {
-                "ctrl-shift-w"
-            },
-            cx,
-        );
+        press_action(window, &crate::sessions::CloseTab, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1689,15 +1725,15 @@ async fn find_select_all_and_zoom_work_from_the_keyboard(cx: &mut TestAppContext
     };
 
     // Select all + copy takes the whole screen.
-    press(cx, &secondary("a"));
-    press(cx, &secondary("c"));
+    press_for(cx, handle, &crate::sessions::SelectAll);
+    press_for(cx, handle, &crate::sessions::Copy);
     let copied = cx
         .update(|cx| cx.read_from_clipboard().and_then(|i| i.text()))
         .unwrap();
     assert!(copied.contains("welcome"), "{copied:?}");
 
     // Find: a match selects it; a miss says so; Esc closes.
-    press(cx, &secondary("f"));
+    press_for(cx, handle, &crate::sessions::Find);
     assert!(exists(cx, handle, "find-bar".into()));
     cx.update_window(handle, |_, window, cx| window.input("WELCOME", cx))
         .unwrap();
@@ -1718,7 +1754,7 @@ async fn find_select_all_and_zoom_work_from_the_keyboard(cx: &mut TestAppContext
     // Esc closes the bar; the match stays selected for ⌘C.
     press(cx, "escape");
     assert!(!exists(cx, handle, "find-bar".into()));
-    press(cx, &secondary("c"));
+    press_for(cx, handle, &crate::sessions::Copy);
     let copied = cx
         .update(|cx| cx.read_from_clipboard().and_then(|i| i.text()))
         .unwrap();
@@ -1726,7 +1762,7 @@ async fn find_select_all_and_zoom_work_from_the_keyboard(cx: &mut TestAppContext
 
     // Zoom is saved; ⌘0 goes back to the theme's size.
     let theme_size = cx.update(|cx| f32::from(cx.theme().mono_font_size).round() as u16);
-    press(cx, &secondary("="));
+    press_for(cx, handle, &crate::sessions::IncreaseFontSize);
     settle(cx, |cx| {
         crate::settings::SettingsModel::global(cx)
             .read(cx)
@@ -1735,7 +1771,7 @@ async fn find_select_all_and_zoom_work_from_the_keyboard(cx: &mut TestAppContext
             .font_size
             == Some(theme_size + 1)
     });
-    press(cx, &secondary("0"));
+    press_for(cx, handle, &crate::sessions::ResetFontSize);
     settle(cx, |cx| {
         crate::settings::SettingsModel::global(cx)
             .read(cx)
@@ -2030,7 +2066,7 @@ async fn the_files_panel_browses_and_transfers_over_the_session(cx: &mut TestApp
     };
 
     // ⌘⇧E opens the panel on the session's connection, at the home folder.
-    press(cx, &secondary("shift-e"));
+    press_for(cx, handle, &crate::sessions::ToggleFiles);
     settle_window(cx, handle, "the listing", |w| row_shown(w, "notes.txt"));
     assert!(
         cx.update_window(handle, |_, w, _| row_shown(w, "docs"))
@@ -2157,7 +2193,7 @@ async fn the_files_panel_browses_and_transfers_over_the_session(cx: &mut TestApp
         .unwrap();
     press(cx, "left");
     settle_window(cx, handle, "the home folder", |w| row_shown(w, "notes.txt"));
-    press(cx, &secondary("shift-e"));
+    press_for(cx, handle, &crate::sessions::ToggleFiles);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("files-panel").is_none());
@@ -2204,7 +2240,7 @@ async fn the_sftp_page_opens_a_two_pane_tab_that_copies_by_dragging(cx: &mut Tes
     // ⌘4 shows the SFTP page: the open session, then the saved hosts.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("4"), cx);
+        press_action(window, &crate::actions::ShowFiles, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -2370,7 +2406,7 @@ async fn the_two_pane_tab_sorts_selects_and_goes_to_typed_paths(cx: &mut TestApp
         .unwrap();
         cx.run_until_parked();
     };
-    press(cx, &secondary("4"));
+    press_for(cx, handle, &crate::actions::ShowFiles);
     cx.update_window(handle, |_, window, cx| {
         window.input("box", cx);
         window.press("enter", cx);
@@ -2505,7 +2541,7 @@ async fn server_files_open_in_an_editor_tab_that_saves_safely(cx: &mut TestAppCo
             editor.map(|e| e.read(cx).text(cx))
         })
     };
-    press(cx, &secondary("shift-e"));
+    press_for(cx, handle, &crate::sessions::ToggleFiles);
     settle_window(cx, handle, "the listing", |w| row_shown(w, "app.yml"));
 
     // ⌘E on a file opens it in its own tab, highlighted as YAML.
@@ -2521,7 +2557,7 @@ async fn server_files_open_in_an_editor_tab_that_saves_safely(cx: &mut TestAppCo
     // Typing marks it edited; ⌘S saves it to the server.
     type_text(cx, "# hi\n");
     assert!(shown(cx, handle, "editor-edited"));
-    press(cx, &secondary("s"));
+    press_for(cx, handle, &crate::editor::SaveFile);
     settle_file(cx, &config, b"# hi\nname: one\n");
     settle_window(cx, handle, "the saved note", |w| {
         w.try_find("editor-note").is_some()
@@ -2538,7 +2574,7 @@ async fn server_files_open_in_an_editor_tab_that_saves_safely(cx: &mut TestAppCo
     // A change made on the server meanwhile isn't overwritten silently.
     std::fs::write(&config, b"name: changed elsewhere\n").unwrap();
     type_text(cx, "x");
-    press(cx, &secondary("s"));
+    press_for(cx, handle, &crate::editor::SaveFile);
     settle_window(cx, handle, "the changed question", |w| {
         w.try_find_by_label("Overwrite").is_some()
     });
@@ -2555,7 +2591,7 @@ async fn server_files_open_in_an_editor_tab_that_saves_safely(cx: &mut TestAppCo
     settle_file(cx, &config, b"# hi\nxname: one\n");
 
     // Opening it again shows the same tab.
-    press(cx, &secondary("1"));
+    press_for(cx, handle, &crate::actions::ShowHosts);
     cx.update(|cx| assert!(workspace.read(cx).active_editor().is_none()));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -2574,7 +2610,7 @@ async fn server_files_open_in_an_editor_tab_that_saves_safely(cx: &mut TestAppCo
 
     // Closing with unsaved changes asks first.
     type_text(cx, "y");
-    press(cx, &secondary("w"));
+    press_for(cx, handle, &crate::sessions::CloseTab);
     settle_window(cx, handle, "the discard question", |w| {
         w.try_find_by_label("Discard Changes").is_some()
     });
@@ -2715,7 +2751,7 @@ async fn the_terminal_shows_server_stats_and_settings_turn_them_off(cx: &mut Tes
     );
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("1"), cx);
+        press_action(window, &crate::actions::ShowHosts, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -2729,7 +2765,7 @@ async fn the_terminal_shows_server_stats_and_settings_turn_them_off(cx: &mut Tes
     drop(session);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("w"), cx);
+        press_action(window, &crate::sessions::CloseTab, cx);
     })
     .unwrap();
     settle(cx, |cx| {
@@ -2753,14 +2789,6 @@ fn panes_of(workspace: &Entity<Workspace>, cx: &App) -> Vec<Entity<crate::sessio
 async fn splits_share_the_connection_move_focus_zoom_and_are_saved(cx: &mut TestAppContext) {
     use termon_core::{LayoutNode, SplitAxis};
     let (_runtime, server, handle, workspace) = live_session(cx).await;
-    let press = |cx: &mut TestAppContext, key: &str| {
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.press(key, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-    };
     let connected = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             panes_of(&workspace, cx)
@@ -2778,7 +2806,7 @@ async fn splits_share_the_connection_move_focus_zoom_and_are_saved(cx: &mut Test
 
     // ⌘D: a second shell beside the first, on the same connection, with no
     // questions asked.
-    press(cx, &secondary("d"));
+    press_for(cx, handle, &crate::panes::SplitRight);
     settle_slowly(cx, "two panes connected", |cx| {
         panes_of(&workspace, cx).len() == 2
             && panes_of(&workspace, cx)
@@ -2791,7 +2819,7 @@ async fn splits_share_the_connection_move_focus_zoom_and_are_saved(cx: &mut Test
     assert!(shown(cx, handle, "tab-panes"));
 
     // ⌘⇧D: the new pane splits downwards.
-    press(cx, &secondary("shift-d"));
+    press_for(cx, handle, &crate::panes::SplitDown);
     settle_slowly(cx, "three panes connected", |cx| {
         panes_of(&workspace, cx).len() == 3
             && panes_of(&workspace, cx)
@@ -2820,15 +2848,15 @@ async fn splits_share_the_connection_move_focus_zoom_and_are_saved(cx: &mut Test
     ));
 
     // ⌘⌥ arrows move between panes.
-    press(cx, &secondary("alt-left"));
+    press_for(cx, handle, &crate::panes::FocusLeft);
     assert_eq!(active(cx), 0);
-    press(cx, &secondary("alt-right"));
+    press_for(cx, handle, &crate::panes::FocusRight);
     assert_eq!(active(cx), 1, "enters the right column at its top");
-    press(cx, &secondary("alt-down"));
+    press_for(cx, handle, &crate::panes::FocusDown);
     assert_eq!(active(cx), 2);
 
     // Zoom fills the tab with one pane; again brings the rest back.
-    press(cx, &secondary("shift-enter"));
+    press_for(cx, handle, &crate::panes::ZoomPane);
     cx.update(|cx| {
         assert!(
             workspace
@@ -2839,7 +2867,7 @@ async fn splits_share_the_connection_move_focus_zoom_and_are_saved(cx: &mut Test
                 .is_zoomed()
         )
     });
-    press(cx, &secondary("shift-enter"));
+    press_for(cx, handle, &crate::panes::ZoomPane);
     cx.update(|cx| {
         assert!(
             !workspace
@@ -2852,7 +2880,7 @@ async fn splits_share_the_connection_move_focus_zoom_and_are_saved(cx: &mut Test
     });
 
     // ⌘W closes one pane; the others and the connection stay.
-    press(cx, &secondary("w"));
+    press_for(cx, handle, &crate::sessions::CloseTab);
     cx.update(|cx| assert_eq!(panes_of(&workspace, cx).len(), 2));
     assert_eq!(active(cx), 1, "focus moves to the pane before");
     assert!(connected(cx));
@@ -2952,8 +2980,10 @@ async fn restored_tabs_wait_to_connect_then_connect_together(cx: &mut TestAppCon
     let host = cx.update(|cx| panes_of(&workspace, cx)[0].read(cx).host_id());
     // Closing the live tab leaves the library; then the saved layout comes
     // back as at launch.
-    cx.update_window(handle, |_, window, cx| window.press(&secondary("w"), cx))
-        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        press_action(window, &crate::sessions::CloseTab, cx)
+    })
+    .unwrap();
     cx.run_until_parked();
     let pane = |files_only| LayoutNode::Pane { host, files_only };
     let layout = Layout {
@@ -3209,7 +3239,7 @@ async fn snippets_are_written_in_the_sheet_listed_and_deleted(cx: &mut TestAppCo
     // ⌘5 shows the page, empty.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("5"), cx);
+        press_action(window, &crate::actions::ShowSnippets, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -3222,7 +3252,7 @@ async fn snippets_are_written_in_the_sheet_listed_and_deleted(cx: &mut TestAppCo
     // A search with no results offers to clear itself.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("f"), cx);
+        press_action(window, &crate::actions::FocusSearch, cx);
         window.input("zzz", cx);
     })
     .unwrap();
@@ -3358,15 +3388,6 @@ async fn snippets_run_in_the_focused_pane_ask_for_values_and_broadcast(cx: &mut 
         draft("Tail a log", "tail -n {{lines:5}} {{file}}", false),
     );
     save_snippet(cx, draft("Uptime everywhere", "uptime -p", true));
-    let press = |cx: &mut TestAppContext, key: &str| {
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.press(key, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        finish_animations(cx, handle);
-    };
     let type_and_enter = |cx: &mut TestAppContext, text: &str| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -3382,7 +3403,8 @@ async fn snippets_run_in_the_focused_pane_ask_for_values_and_broadcast(cx: &mut 
     };
 
     // ⌘⇧S: pick one; it's typed at the prompt, not run.
-    press(cx, &secondary("shift-s"));
+    press_for(cx, handle, &crate::snippets::RunSnippet);
+    finish_animations(cx, handle);
     type_and_enter(cx, "disk");
     settle_slowly(cx, "the snippet typed", |_| {
         typed(&server).contains("df -h /srv")
@@ -3390,7 +3412,8 @@ async fn snippets_run_in_the_focused_pane_ask_for_values_and_broadcast(cx: &mut 
     assert!(!typed(&server).contains("df -h /srv\r"), "not run");
 
     // From ⌘K, with values: the default is filled in, the rest asked for.
-    press(cx, &secondary("k"));
+    press_for(cx, handle, &crate::actions::OpenPalette);
+    finish_animations(cx, handle);
     type_and_enter(cx, "tail a log");
     assert!(exists(cx, handle, "snippet-value-file".into()));
     cx.update_window(handle, |_, window, cx| {
@@ -3406,12 +3429,14 @@ async fn snippets_run_in_the_focused_pane_ask_for_values_and_broadcast(cx: &mut 
     });
 
     // Every pane: asks first, then runs in both.
-    press(cx, &secondary("d"));
+    press_for(cx, handle, &crate::panes::SplitRight);
+    finish_animations(cx, handle);
     settle_slowly(cx, "two panes connected", |cx| {
         let panes = panes_of(&workspace, cx);
         panes.len() == 2 && panes.iter().all(|p| p.read(cx).is_connected())
     });
-    press(cx, &secondary("alt-shift-s"));
+    press_for(cx, handle, &crate::snippets::RunSnippetOnAllPanes);
+    finish_animations(cx, handle);
     type_and_enter(cx, "uptime");
     assert!(
         !typed(&server).contains("uptime -p"),
@@ -3509,15 +3534,6 @@ async fn a_public_key_is_copied_to_the_server_after_confirming(cx: &mut TestAppC
         keys.push(task.await.unwrap());
     }
     let laptop = keys[1].public_key.clone();
-    let press = |cx: &mut TestAppContext, key: &str| {
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.press(key, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        finish_animations(cx, handle);
-    };
     let type_and_enter = |cx: &mut TestAppContext, text: &str| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -3534,7 +3550,8 @@ async fn a_public_key_is_copied_to_the_server_after_confirming(cx: &mut TestAppC
     let file = remote.join(".ssh/authorized_keys");
 
     // ⌘K → the command, pick "laptop": nothing is written before confirming.
-    press(cx, &secondary("k"));
+    press_for(cx, handle, &crate::actions::OpenPalette);
+    finish_animations(cx, handle);
     type_and_enter(cx, "copy public key");
     type_and_enter(cx, "laptop");
     settle_window(cx, handle, "the confirmation", |w| {
@@ -3841,7 +3858,7 @@ async fn the_agent_waits_to_be_turned_on_and_follows_each_hosts_access(cx: &mut 
     // Off by default: the panel offers to turn it on and opens no thread.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("shift-i"), cx);
+        press_action(window, &crate::agent::ToggleAgent, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -3901,7 +3918,7 @@ async fn a_suggested_command_is_typed_only_when_asked_and_the_terminal_asks_back
         .unwrap();
         cx.run_until_parked();
     };
-    press(cx, &secondary("shift-i"));
+    press_for(cx, handle, &crate::agent::ToggleAgent);
     // The thread starts with the playbook and this server's facts.
     settle_slowly(cx, "the thread", |_| !seen.sessions().is_empty());
     let host = cx.update(|cx| crate::hosts::HostStore::global(cx).read(cx).hosts()[0].clone());
@@ -4071,7 +4088,7 @@ async fn claude_asks_before_running_a_command_on_the_tab_server(cx: &mut TestApp
     };
 
     // ⌘⇧I opens the panel with its message field focused.
-    press(cx, &secondary("shift-i"));
+    press_for(cx, handle, &crate::agent::ToggleAgent);
     assert!(shown(cx, handle, "agent-intro"));
     // The thread opens while the panel does, before any message.
     settle_slowly(cx, "the warm thread", |cx| {
@@ -4102,7 +4119,7 @@ async fn claude_asks_before_running_a_command_on_the_tab_server(cx: &mut TestApp
     );
     assert!(server.seen().input.is_empty());
     // ⌘Y answers the open card, as Allow does.
-    press(cx, &secondary("y"));
+    press_for(cx, handle, &crate::agent::AllowAction);
     settle_slowly(cx, "the reply", |cx| {
         agent_transcript(&workspace, cx)
             .last()
@@ -4168,7 +4185,7 @@ async fn claude_asks_before_running_a_command_on_the_tab_server(cx: &mut TestApp
     // Denied: Claude is told, and nothing runs.
     ask(cx, "run warn nope");
     let card = wait_for_card(cx, &workspace);
-    press(cx, &secondary("alt-z"));
+    press_for(cx, handle, &crate::agent::DenyAction);
     settle_slowly(cx, "the refusal", |cx| {
         agent_transcript(&workspace, cx)
             .last()
@@ -4250,7 +4267,7 @@ async fn claude_asks_before_running_a_command_on_the_tab_server(cx: &mut TestApp
     );
     assert_eq!(cx.update(|cx| agent_header(&workspace, cx)).0, "");
     assert!(shown(cx, handle, "agent-intro"));
-    press(cx, &secondary("shift-i"));
+    press_for(cx, handle, &crate::agent::ToggleAgent);
     assert!(!shown(cx, handle, "agent-panel"));
 
     // Ask AI in the bottom bar does the same.
@@ -4301,11 +4318,6 @@ async fn a_question_keeps_the_keyboard_when_its_tab_comes_back(cx: &mut TestAppC
         }
         panic!("{id} never appeared");
     };
-    let (previous, next) = if cfg!(target_os = "macos") {
-        ("cmd-shift-[", "cmd-shift-]")
-    } else {
-        ("ctrl-pageup", "ctrl-pagedown")
-    };
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -4320,9 +4332,9 @@ async fn a_question_keeps_the_keyboard_when_its_tab_comes_back(cx: &mut TestAppC
     wait_for(cx, "session-secret");
 
     // Away to the library and back: the password field has the keyboard.
-    press(cx, previous);
+    press_for(cx, handle, &crate::sessions::PreviousTab);
     assert!(exists(cx, handle, "host-search".into()), "in the library");
-    press(cx, next);
+    press_for(cx, handle, &crate::sessions::NextTab);
     assert!(exists(cx, handle, "session-secret".into()));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -4369,11 +4381,6 @@ async fn a_question_in_a_background_tab_leaves_the_keyboard_alone(cx: &mut TestA
         .unwrap();
         cx.run_until_parked();
     };
-    let (previous, next) = if cfg!(target_os = "macos") {
-        ("cmd-shift-[", "cmd-shift-]")
-    } else {
-        ("ctrl-pageup", "ctrl-pagedown")
-    };
 
     // Open the host and go straight back to the library, before the
     // server's key arrives.
@@ -4385,7 +4392,7 @@ async fn a_question_in_a_background_tab_leaves_the_keyboard_alone(cx: &mut TestA
         window.render_frame(cx);
     })
     .unwrap();
-    press(cx, previous);
+    press_for(cx, handle, &crate::sessions::PreviousTab);
     assert!(exists(cx, handle, "host-search".into()), "in the library");
     // The question comes while the tab is hidden.
     for _ in 0..100 {
@@ -4396,7 +4403,7 @@ async fn a_question_in_a_background_tab_leaves_the_keyboard_alone(cx: &mut TestA
     // Keys pressed in the library stay there: Enter doesn't answer it.
     press(cx, "escape");
     press(cx, "enter");
-    press(cx, next);
+    press_for(cx, handle, &crate::sessions::NextTab);
     for _ in 0..500 {
         cx.run_until_parked();
         render(cx, handle);
@@ -4459,7 +4466,7 @@ async fn the_agent_thread_scrolls_and_follows_only_at_the_bottom(cx: &mut TestAp
         })
     };
 
-    press(cx, &secondary("shift-i"));
+    press_for(cx, handle, &crate::agent::ToggleAgent);
     let long = "a long message that wraps over a few lines in the panel ".repeat(4);
     for i in 0..8 {
         ask(cx, &format!("{i}: {long}"));
@@ -4508,7 +4515,7 @@ async fn the_agent_thread_scrolls_and_follows_only_at_the_bottom(cx: &mut TestAp
     let (up, _) = scroll(cx);
     assert!(up < offset - 100., "scrolled up: {up} from {offset}");
     let before = cx.update(|cx| replies(cx));
-    press(cx, &secondary("y"));
+    press_for(cx, handle, &crate::agent::AllowAction);
     render(cx, handle);
     let (shown, _) = scroll(cx);
     assert!(
@@ -4519,7 +4526,7 @@ async fn the_agent_thread_scrolls_and_follows_only_at_the_bottom(cx: &mut TestAp
         agent_transcript_has_open_card(&workspace, cx),
         "not answered unseen"
     );
-    press(cx, &secondary("y"));
+    press_for(cx, handle, &crate::agent::AllowAction);
     settle_slowly(cx, "the late reply", |cx| replies(cx) > before);
     render(cx, handle);
     let (after, max) = scroll(cx);
@@ -4559,7 +4566,7 @@ async fn a_big_folder_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
     server.serve_files(&folder);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("shift-e"), cx);
+        press_action(window, &crate::sessions::ToggleFiles, cx);
     })
     .unwrap();
     settle_window(cx, handle, "the listing", |w| {
@@ -4600,7 +4607,7 @@ async fn terminal_output_leaves_the_agent_thread_as_drawn(cx: &mut TestAppContex
     use_scripted_agent(cx, handle);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("shift-i"), cx);
+        press_action(window, &crate::agent::ToggleAgent, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -4669,7 +4676,7 @@ async fn frame_times(cx: &mut TestAppContext) {
     time(cx, "terminal output", &output);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("shift-e"), cx);
+        press_action(window, &crate::sessions::ToggleFiles, cx);
     })
     .unwrap();
     settle_window(cx, handle, "the listing", |w| {
@@ -4678,8 +4685,8 @@ async fn frame_times(cx: &mut TestAppContext) {
     time(cx, "terminal output, 3000 files open", &output);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("shift-e"), cx);
-        window.press(&secondary("shift-i"), cx);
+        press_action(window, &crate::sessions::ToggleFiles, cx);
+        press_action(window, &crate::agent::ToggleAgent, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -4836,8 +4843,10 @@ async fn closed_tabs_release_their_subscriptions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| workspace.read(cx).sessions(cx).len()), 3);
     for _ in 0..8 {
-        cx.update_window(handle, |_, window, cx| window.press(&secondary("w"), cx))
-            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            press_action(window, &crate::sessions::CloseTab, cx)
+        })
+        .unwrap();
         cx.run_until_parked();
     }
     cx.update(|cx| {
@@ -4854,7 +4863,7 @@ async fn a_write_card_is_diffed_once_and_its_rows_follow_without_a_render(cx: &m
     use_scripted_agent(cx, handle);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary("shift-i"), cx);
+        press_action(window, &crate::agent::ToggleAgent, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -5199,13 +5208,10 @@ async fn the_fleet_page_checks_every_host_in_scope_and_stop_all_ends_it(cx: &mut
     settle(cx, |cx| {
         page.read(cx).busy(cx) && fleet_transcript(&page, cx).contains("Working…")
     });
-    let stop_keys = if cfg!(target_os = "macos") {
-        "cmd-shift-escape"
-    } else {
-        "ctrl-alt-shift-escape"
-    };
-    cx.update_window(handle, |_, window, cx| window.press(stop_keys, cx))
-        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        press_action(window, &crate::actions::StopAll, cx)
+    })
+    .unwrap();
     settle(cx, |cx| !page.read(cx).busy(cx));
     drop(runtime);
 }
@@ -5338,13 +5344,10 @@ fn last_session_prompt(seen: &termon_agent::testing::Seen) -> String {
 }
 
 fn press_stop_all(cx: &mut TestAppContext, handle: AnyWindowHandle) {
-    let keys = if cfg!(target_os = "macos") {
-        "cmd-shift-escape"
-    } else {
-        "ctrl-alt-shift-escape"
-    };
-    cx.update_window(handle, |_, window, cx| window.press(keys, cx))
-        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        press_action(window, &crate::actions::StopAll, cx)
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -5665,13 +5668,10 @@ async fn always_on_a_fleet_read_covers_the_host_for_the_thread(cx: &mut TestAppC
         panel.read(cx).open_questions() == ["Read this file on web-01?"]
     });
     focus_fleet_panel(cx, handle, &page);
-    let always = if cfg!(target_os = "macos") {
-        "cmd-alt-y"
-    } else {
-        "ctrl-alt-y"
-    };
-    cx.update_window(handle, |_, window, cx| window.press(always, cx))
-        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        press_action(window, &crate::agent::AllowAlways, cx)
+    })
+    .unwrap();
     settle(cx, |cx| !page.read(cx).busy(cx));
 
     // Another read there asks nothing.
