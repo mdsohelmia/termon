@@ -1,0 +1,29 @@
+# Temporary: runs the termon-ui tests on Ubuntu while fixing Linux-only failures.
+name: Linux UI tests
+
+on:
+  push:
+    branches: [ci/linux-ui-tests]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-ui-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux build dependencies
+        run: scripts/install-linux-deps.sh
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: termon-ui tests
+        run: cargo test -p termon-ui --lib --locked -- --test-threads=4
