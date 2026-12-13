@@ -146,6 +146,10 @@ pub(crate) fn init(cx: &mut App) {
             KeyBinding::new("ctrl-shift-w", CloseTab, workspace),
             KeyBinding::new("ctrl-pagedown", NextTab, workspace),
             KeyBinding::new("ctrl-pageup", PreviousTab, workspace),
+            // Ctrl+K is the shell's below, but the palette (with the
+            // focused terminal's snippets and Copy Key to Server) must
+            // still open from the keyboard.
+            KeyBinding::new("ctrl-shift-p", crate::actions::OpenPalette, terminal),
         ]);
         cx.bind_keys(
             [

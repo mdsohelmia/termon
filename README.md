@@ -114,7 +114,7 @@ TERMON_DATA_DIR=/tmp/termon-dev cargo run
 | --- | --- |
 | `⌘N` / `Ctrl+N` | New host… |
 | `⌘⇧N` / `Ctrl+Shift+N` | New group… |
-| `⌘K` / `Ctrl+K` | Command palette (every command and host) |
+| `⌘K` / `Ctrl+K` (`Ctrl+Shift+P` in a terminal) | Command palette (every command and host) |
 | `⌘F` / `Ctrl+F` | Search hosts |
 | `⌘⇧L` / `Ctrl+Shift+L` | Toggle light/dark theme |
 | `⌘1` `⌘2` `⌘3` `⌘4` `⌘5` | Hosts, Favorites, Keys, SFTP, Snippets |
