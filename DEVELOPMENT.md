@@ -63,6 +63,11 @@ Each file gets a `.sha256`.
 - **Release builds:** CI builds (no certificate) are ad-hoc and not notarized; Gatekeeper refuses the first open; users allow it once (README, "First open on macOS"). Each release is ad-hoc signed with a new `cdhash`, so the keychain asks again after every update. Builds from `cargo run` aren't bundled, so their keychain prompts don't carry over to the app.
 - **Adding a real certificate later:** swap the `codesign --sign -` line for a Developer ID identity with `--options runtime`, then notarize with `xcrun notarytool` and staple the DMG.
 
+**Homebrew** (`scripts/update-homebrew-cask.sh`, `.github/workflows/homebrew.yml`):
+- The cask lives in the tap `mdsohelmia/homebrew-termon` (`Casks/termon.rb`); users run `brew install --cask mdsohelmia/termon/termon`, which trusts only that cask.
+- Publishing a release runs `homebrew.yml`: it reads the universal DMG's `.sha256` from the release and pushes the new cask. It needs the `TAP_TOKEN` secret (a fine-grained token with Contents read and write on the tap only); without it the job only warns. It can also be run by hand with a tag.
+- The official `homebrew/cask` tap requires signed and notarized apps, so Termon stays in its own tap until it has a Developer ID. Homebrew quarantines cask downloads, so the first open still needs Open Anyway; the cask's caveats say so.
+
 **Linux** (`scripts/package-linux.sh`, metadata in `apps/desktop/Cargo.toml` under `[package.metadata.deb]`, assets in `assets/linux/`):
 - Installs a desktop entry `dev.termon.Termon.desktop`, AppStream metainfo, and hicolor icons from 32 to 512 px.
 - **Launcher matching:** the window's app id is `dev.termon.Termon`, so docks match the window to its launcher.

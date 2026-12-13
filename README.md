@@ -50,7 +50,14 @@ Phases 1–4, 6 and 7 are complete, and Phase 5 has begun: you can connect to yo
 
 ## Install
 
-Packages are attached to each [GitHub release](https://github.com/mdsohelmia/termon/releases):
+On macOS, with [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask mdsohelmia/termon/termon
+```
+
+`brew upgrade --cask termon` updates it. Packages are also attached to each
+[GitHub release](https://github.com/mdsohelmia/termon/releases):
 
 | Platform | File | Notes |
 | --- | --- | --- |
