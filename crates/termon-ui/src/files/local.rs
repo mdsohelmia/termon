@@ -6,84 +6,68 @@ use std::path::{Path, PathBuf};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::{
-    App, Context, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString, Styled as _,
-    Window, div, px,
+    App, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    UniformListScrollHandle, Window, div, px,
 };
 
 use super::listing::{Item, Listing};
 
-/// What a local pane shows.
+/// What a local pane shows. The panel reads folders off the UI thread and
+/// hands the result to [`LocalPane::show`].
 pub(crate) struct LocalPane {
     pub(crate) dir: PathBuf,
     pub(crate) listing: Listing,
-    pub(crate) error: Option<String>,
-    pub(crate) scroll: ScrollHandle,
+    pub(crate) scroll: UniformListScrollHandle,
 }
 
 impl LocalPane {
+    /// A pane on `dir`, empty until its items are shown.
     pub(crate) fn new(dir: PathBuf, show_hidden: bool) -> Self {
-        let mut pane = Self {
-            dir: dir.clone(),
+        Self {
+            dir,
             listing: Listing::new(show_hidden),
-            error: None,
-            scroll: ScrollHandle::new(),
-        };
-        pane.open(dir);
-        pane
-    }
-
-    /// Lists `dir` (on failure, keeps the previous folder and says why).
-    pub(crate) fn open(&mut self, dir: PathBuf) -> bool {
-        match read_folder(&dir) {
-            Ok(items) => {
-                if dir != self.dir {
-                    self.listing.clear();
-                    self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
-                }
-                self.dir = dir;
-                self.listing.set_items(items);
-                self.error = None;
-                true
-            }
-            Err(error) => {
-                self.error = Some(format!("Couldn’t open {}: {error}", dir.display()));
-                false
-            }
+            scroll: UniformListScrollHandle::new(),
         }
     }
 
-    pub(crate) fn refresh(&mut self) {
-        self.open(self.dir.clone());
-    }
-
-    pub(crate) fn up(&mut self) {
-        if let Some(parent) = self.dir.parent() {
-            let from = self
-                .dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned());
-            if self.open(parent.to_path_buf())
-                && let Some(from) = from
-            {
-                self.listing.reveal(&from);
-            }
+    /// Shows `dir`'s items, as read. Another folder starts at the top with
+    /// nothing selected, or with `reveal` selected.
+    pub(crate) fn show(&mut self, dir: PathBuf, items: Vec<Item>, reveal: Option<&str>) {
+        if dir != self.dir {
+            self.listing.clear();
+            super::scroll_to_top(&self.scroll);
+        }
+        self.dir = dir;
+        self.listing.set_items(items);
+        if let Some(name) = reveal {
+            self.listing.reveal(name);
         }
     }
 
-    /// Opens a typed path: `~` is the home folder, relative paths start
-    /// from the folder shown.
-    pub(crate) fn go_to(&mut self, typed: &str, home: Option<&Path>) -> bool {
+    /// The enclosing folder, with the name to select there (the folder
+    /// left).
+    pub(crate) fn parent(&self) -> Option<(PathBuf, Option<String>)> {
+        let parent = self.dir.parent()?.to_path_buf();
+        let from = self
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        Some((parent, from))
+    }
+
+    /// A typed path: `~` is the home folder, relative paths start from the
+    /// folder shown.
+    pub(crate) fn resolve(&self, typed: &str, home: Option<&Path>) -> Option<PathBuf> {
         let typed = typed.trim();
         if typed.is_empty() {
-            return false;
+            return None;
         }
-        let path = match (typed.strip_prefix('~'), home) {
+        Some(match (typed.strip_prefix('~'), home) {
             (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
                 home.join(rest.trim_start_matches('/'))
             }
             _ => self.dir.join(typed),
-        };
-        self.open(path)
+        })
     }
 
     pub(crate) fn path_of(&self, name: &str) -> PathBuf {
@@ -186,9 +170,12 @@ mod tests {
         assert_eq!(items.len(), 3, "dot files are read; the listing hides them");
         let b = items.iter().find(|i| i.name == "b.txt").unwrap();
         assert!(b.file && !b.folder && b.size == 2 && b.modified.is_some());
+        assert!(read_folder(&dir.join("missing")).is_err());
 
         let mut pane = LocalPane::new(dir.join("src"), false);
-        pane.up();
+        let (parent, from) = pane.parent().unwrap();
+        assert_eq!(parent, dir);
+        pane.show(parent, items, from.as_deref());
         assert_eq!(pane.dir, dir);
         assert!(
             pane.listing.is_selected("src"),
@@ -201,18 +188,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["src", "b.txt"]
         );
-        assert!(!pane.go_to("missing", None));
         assert_eq!(
-            pane.dir, dir,
-            "a folder that can't be read keeps the old one"
+            pane.resolve("src/deep", None),
+            Some(dir.join("src/deep")),
+            "relative to the folder shown"
         );
-        assert!(pane.error.is_some());
-        assert!(pane.go_to("src/deep", None), "relative to the folder shown");
-        assert_eq!(pane.dir, dir.join("src/deep"));
-        assert!(pane.go_to("~/src", Some(&dir)));
-        assert_eq!(pane.dir, dir.join("src"));
-        assert!(pane.go_to(dir.to_str().unwrap(), None));
-        assert_eq!(pane.dir, dir);
+        assert_eq!(pane.resolve("~/src", Some(&dir)), Some(dir.join("src")));
+        assert_eq!(pane.resolve(dir.to_str().unwrap(), None), Some(dir.clone()));
+        assert_eq!(pane.resolve("  ", None), None);
+        // The same folder again keeps the selection.
+        let items = read_folder(&dir).unwrap();
+        pane.show(dir.clone(), items, None);
+        assert!(pane.listing.is_selected("src"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

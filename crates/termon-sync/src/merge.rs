@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
+use termon_keys::normalize_host;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -212,11 +213,11 @@ pub fn plan(local: &Snapshot, remotes: &[Snapshot]) -> Plan {
     let mine: HashSet<(String, u16)> = local
         .known_hosts
         .iter()
-        .map(|k| (k.host.to_lowercase(), k.port))
+        .map(|k| (normalize_host(&k.host), k.port))
         .collect();
     let mut offered: HashMap<(String, u16), Vec<&KnownHostRecord>> = HashMap::new();
     for key in remotes.iter().flat_map(|s| &s.known_hosts) {
-        let at = (key.host.to_lowercase(), key.port);
+        let at = (normalize_host(&key.host), key.port);
         if !mine.contains(&at) {
             offered.entry(at).or_default().push(key);
         }

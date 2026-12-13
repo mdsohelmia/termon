@@ -1,0 +1,335 @@
+//! A scripted ACP agent for tests (feature `testing`): no adapter, no
+//! network, no model. It stands in for Claude, calling the `termon` tools
+//! over ACP as the real adapter does.
+//!
+//! What a prompt does, by its text:
+//! - `run CMD` calls `run_command` with `CMD`;
+//! - `read PATH` calls `read_file`;
+//! - `list PATH` calls `list_dir`;
+//! - `write PATH TEXT` calls `write_file`;
+//! - `suggest CMD` calls `suggest_command`;
+//! - `hosts TARGET` calls `fleet_hosts`;
+//! - `fleet TARGET CMD` calls `fleet_run` with `CMD` on `TARGET`;
+//! - `fread HOST PATH` calls `fleet_read_file`;
+//! - `plan JSON` calls `submit_plan` with the parsed JSON;
+//! - `wait` streams "Working…" and ends only when the turn is cancelled;
+//! - a snippet draft request (ending in `Description: TEXT`) is answered
+//!   with a snippet named TEXT, in a code fence, in two chunks;
+//! - anything else is answered "You said: TEXT", after a two-step plan.
+//!
+//! Sessions offer two settings, a model (`opus`, `sonnet`) and an effort
+//! (`low`, `medium`, `high`), and can be renamed: the first prompt sets
+//! the session's title to its text.
+//!
+//! A tool call is reported as a tool call (`ToolStarted`, then
+//! `ToolFinished`), then the tool's text is sent back as the reply.
+
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::{Agent, Client, ConnectTo, Responder, UntypedMessage, V1};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+/// The MCP revision the SDK speaks over ACP.
+const MCP_VERSION: &str = "2026-07-28";
+
+#[derive(Default)]
+struct State {
+    /// The id the client gave its `termon` server in `session/new`.
+    server: Option<Value>,
+    /// Every `session/new` params object, for assertions.
+    sessions: Vec<Value>,
+    /// Ends the waiting turn.
+    cancel: Option<oneshot::Sender<()>>,
+    calls: u64,
+    model: String,
+    effort: String,
+    titled: bool,
+}
+
+fn config_options(state: &State) -> Value {
+    let select = |id: &str, name: &str, category: &str, current: &str, choices: &[(&str, &str)]| {
+        json!({
+            "id": id,
+            "name": name,
+            "category": category,
+            "type": "select",
+            "currentValue": current,
+            "options": choices
+                .iter()
+                .map(|(value, name)| json!({ "value": value, "name": name }))
+                .collect::<Vec<_>>(),
+        })
+    };
+    json!([
+        select(
+            "model",
+            "Model",
+            "model",
+            &state.model,
+            &[("opus", "Opus"), ("sonnet", "Sonnet")]
+        ),
+        select(
+            "effort",
+            "Effort",
+            "thought_level",
+            &state.effort,
+            &[("low", "Low"), ("medium", "Medium"), ("high", "High")],
+        ),
+        // Left out by the client: Claude's own permission modes.
+        select("mode", "Mode", "mode", "default", &[("default", "Default")]),
+    ])
+}
+
+/// What the scripted agent saw. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct Seen(Arc<Mutex<State>>);
+
+impl Seen {
+    /// The params of every `session/new` so far.
+    pub fn sessions(&self) -> Vec<Value> {
+        self.0.lock().unwrap().sessions.clone()
+    }
+}
+
+/// The agent, and a view of what it was sent.
+pub fn scripted_agent() -> (impl ConnectTo<Client> + 'static, Seen) {
+    let seen = Seen::default();
+    let state = seen.0.clone();
+    let cancels = seen.0.clone();
+    let agent = Agent
+        .v1()
+        .on_receive_request(
+            async move |request: UntypedMessage, responder: Responder<Value, V1>, cx| {
+                let params = request.params().clone();
+                match request.method() {
+                    "initialize" => responder.respond(json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "mcpCapabilities": { "acp": true } },
+                        "authMethods": [],
+                    })),
+                    "session/set_config_option" => {
+                        let mut state = state.lock().unwrap();
+                        let value = params["value"].as_str().unwrap_or_default().to_owned();
+                        match params["configId"].as_str() {
+                            Some("model") => state.model = value,
+                            Some("effort") => state.effort = value,
+                            _ => {
+                                return responder.respond_with_error(
+                                    agent_client_protocol::Error::invalid_params(),
+                                );
+                            }
+                        }
+                        responder.respond(json!({ "configOptions": config_options(&state) }))
+                    }
+                    "session/new" => {
+                        let mut state = state.lock().unwrap();
+                        if state.model.is_empty() {
+                            state.model = "opus".into();
+                            state.effort = "high".into();
+                        }
+                        state.server = params["mcpServers"]
+                            .as_array()
+                            .and_then(|s| s.iter().find(|s| s["name"] == "termon"))
+                            .map(|s| s["serverId"].clone());
+                        state.sessions.push(params);
+                        let id = format!("s{}", state.sessions.len());
+                        responder.respond(json!({
+                            "sessionId": id,
+                            "configOptions": config_options(&state),
+                        }))
+                    }
+                    "session/prompt" => {
+                        let session = params["sessionId"].clone();
+                        let text = params["prompt"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|block| block["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let state = state.clone();
+                        let connection = cx.clone();
+                        // Off the dispatch loop: a tool call waits on the client.
+                        cx.spawn(async move {
+                            let stop = turn(&connection, &state, session, text).await?;
+                            responder.respond(json!({ "stopReason": stop }))
+                        })
+                    }
+                    method => responder.respond_with_error(
+                        agent_client_protocol::Error::method_not_found().data(method),
+                    ),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |notification: UntypedMessage, _cx| {
+                if notification.method() == "session/cancel"
+                    && let Some(cancel) = cancels.lock().unwrap().cancel.take()
+                {
+                    let _ = cancel.send(());
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        );
+    (agent, seen)
+}
+
+fn update(session: &Value, update: Value) -> Result<UntypedMessage, agent_client_protocol::Error> {
+    UntypedMessage::new(
+        "session/update",
+        json!({ "sessionId": session, "update": update }),
+    )
+}
+
+fn say(
+    cx: &ConnectionTo<Client>,
+    session: &Value,
+    text: &str,
+) -> Result<(), agent_client_protocol::Error> {
+    cx.send_notification(update(
+        session,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": text },
+        }),
+    )?)
+}
+
+/// Plays one turn; returns its stop reason.
+async fn turn(
+    cx: &ConnectionTo<Client>,
+    state: &Arc<Mutex<State>>,
+    session: Value,
+    text: String,
+) -> Result<&'static str, agent_client_protocol::Error> {
+    let titled = std::mem::replace(&mut state.lock().unwrap().titled, true);
+    if !titled {
+        cx.send_notification(update(
+            &session,
+            json!({ "sessionUpdate": "session_info_update", "title": text }),
+        )?)?;
+    }
+    let (word, rest) = text.split_once(' ').unwrap_or((text.as_str(), ""));
+    let tool = match word {
+        "run" => Some(("run_command", json!({ "command": rest }))),
+        "read" => Some(("read_file", json!({ "path": rest }))),
+        "list" => Some(("list_dir", json!({ "path": rest }))),
+        "suggest" => Some(("suggest_command", json!({ "command": rest }))),
+        "hosts" => Some(("fleet_hosts", json!({ "target": rest }))),
+        // `fleet TARGET CMD…`
+        "fleet" => {
+            let (target, command) = rest.split_once(' ').unwrap_or((rest, ""));
+            Some(("fleet_run", json!({ "target": target, "command": command })))
+        }
+        // `fread HOST PATH`
+        "fread" => {
+            let (host, path) = rest.split_once(' ').unwrap_or((rest, ""));
+            Some(("fleet_read_file", json!({ "host": host, "path": path })))
+        }
+        // `plan {json}`
+        "plan" => Some((
+            "submit_plan",
+            serde_json::from_str(rest).unwrap_or(Value::String(rest.to_owned())),
+        )),
+        "write" => {
+            let (path, content) = rest.split_once(' ').unwrap_or((rest, ""));
+            Some(("write_file", json!({ "path": path, "content": content })))
+        }
+        _ => None,
+    };
+    if let Some((_, description)) = text.rsplit_once("Description: ") {
+        let idea = json!({
+            "name": description,
+            "command": "echo {{word:hi}}",
+            "tags": ["test"],
+        });
+        say(cx, &session, "```json\n")?;
+        say(cx, &session, &format!("{idea}\n```"))?;
+        return Ok("end_turn");
+    }
+    if word == "wait" {
+        let (cancel, cancelled) = oneshot::channel();
+        state.lock().unwrap().cancel = Some(cancel);
+        say(cx, &session, "Working…")?;
+        let _ = cancelled.await;
+        return Ok("cancelled");
+    }
+    let Some((name, arguments)) = tool else {
+        cx.send_notification(update(
+            &session,
+            json!({
+                "sessionUpdate": "plan",
+                "entries": [
+                    { "content": "Read the question", "priority": "high", "status": "completed" },
+                    { "content": "Answer", "priority": "high", "status": "in_progress" },
+                ],
+            }),
+        )?)?;
+        say(cx, &session, "You said: ")?;
+        say(cx, &session, &text)?;
+        return Ok("end_turn");
+    };
+
+    let (server, call) = {
+        let mut state = state.lock().unwrap();
+        state.calls += 1;
+        (state.server.clone(), format!("call-{}", state.calls))
+    };
+    cx.send_notification(update(
+        &session,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": call,
+            "title": format!("termon: {name}"),
+            "kind": "execute",
+            "status": "pending",
+        }),
+    )?)?;
+    let request = UntypedMessage::new(
+        "mcp/message",
+        json!({
+            "serverId": server,
+            "requestId": call,
+            "method": "tools/call",
+            "sessionId": session,
+            "toolCallId": call,
+            "params": {
+                "name": name,
+                "arguments": arguments,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": MCP_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
+        }),
+    )?;
+    let result = cx.send_request(request).block_task().await;
+    let (ok, reply) = match result {
+        Ok(reply) => {
+            // `mcp/message` wraps the inner MCP response.
+            let result = &reply["result"];
+            let text: String = result["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["text"].as_str())
+                .collect();
+            (result["isError"] != json!(true), text)
+        }
+        Err(error) => (false, error.to_string()),
+    };
+    cx.send_notification(update(
+        &session,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": call,
+            "status": if ok { "completed" } else { "failed" },
+        }),
+    )?)?;
+    say(cx, &session, &reply)?;
+    Ok("end_turn")
+}

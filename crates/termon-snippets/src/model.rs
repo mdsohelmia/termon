@@ -1,38 +1,10 @@
-use std::fmt;
-
 use termon_hosts::{GroupId, HostId};
 use time::OffsetDateTime;
-use uuid::Uuid;
 
-/// Stable identity of a [`Snippet`]. UUIDv7, so ids sort by creation time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SnippetId(Uuid);
-
-impl SnippetId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-
-    pub fn from_uuid(uuid: Uuid) -> Self {
-        Self(uuid)
-    }
-
-    pub fn as_uuid(&self) -> Uuid {
-        self.0
-    }
-}
-
-impl Default for SnippetId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for SnippetId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
+termon_hosts::uuid_id!(
+    /// Stable identity of a [`Snippet`].
+    SnippetId
+);
 
 /// A saved command.
 #[derive(Debug, Clone, PartialEq)]

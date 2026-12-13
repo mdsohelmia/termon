@@ -2,15 +2,19 @@
 //! snippet in the terminal (see [`run`]).
 
 mod form;
+mod library;
 mod page;
 mod run;
 mod store;
 
-use gpui_kit::component::{WindowExt as _, button::ButtonVariant, notification::Notification};
+use gpui_kit::component::{WindowExt as _, button::ButtonVariant};
 use gpui_kit::{App, KeyBinding, SharedString, Window};
 use termon_core::SnippetId;
 
+use crate::feedback::report_err;
+
 pub(crate) use form::open_snippet_sheet;
+pub(crate) use library::open_library_sheet;
 pub(crate) use page::SnippetsPage;
 pub(crate) use run::{Reach, open_picker, run, snippet_row};
 pub(crate) use store::SnippetStore;
@@ -59,21 +63,7 @@ pub(crate) fn confirm_delete_snippet(id: SnippetId, window: &mut Window, cx: &mu
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, window, cx| {
                 let task = SnippetStore::global(cx).update(cx, |store, cx| store.delete(id, cx));
-                window
-                    .spawn(cx, async move |cx| {
-                        if let Err(error) = task.await {
-                            cx.update(|window, cx| {
-                                window.push_notification(
-                                    Notification::error(format!(
-                                        "Couldn’t delete the snippet. {error}"
-                                    )),
-                                    cx,
-                                )
-                            })
-                            .ok();
-                        }
-                    })
-                    .detach();
+                report_err(task, "delete the snippet", window, cx);
                 true
             })
     });

@@ -2,9 +2,19 @@
 //! tab's own connection, with uploads and downloads.
 
 mod listing;
+
+/// Scrolls a file list back to its first row.
+fn scroll_to_top(scroll: &gpui_kit::UniformListScrollHandle) {
+    scroll
+        .0
+        .borrow()
+        .base_handle
+        .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+}
 mod local;
 mod page;
 mod panel;
+mod transfers;
 
 use std::path::{Path, PathBuf};
 

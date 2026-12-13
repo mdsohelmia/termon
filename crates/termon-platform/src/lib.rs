@@ -1,5 +1,7 @@
-//! Operating system integration: where Termon keeps its data, and how that
-//! data is protected on disk.
+//! Operating system integration: where Termon keeps its data, how that
+//! data is protected on disk, and the `PATH` for tools Termon starts.
+
+mod tool_path;
 
 use std::{
     fs, io,
@@ -7,6 +9,8 @@ use std::{
 };
 
 use thiserror::Error;
+
+pub use tool_path::{find_program, tool_path};
 
 /// Environment variable that overrides the data directory (development, tests,
 /// portable installs).
@@ -105,9 +109,10 @@ impl AppPaths {
         let old = self.data_dir.join(LEGACY_DATABASE);
         if old.is_file() && !database.exists() {
             // SQLite's companions move with it, or the WAL's pages are lost.
-            for suffix in ["", "-wal", "-shm"] {
-                let from = PathBuf::from(format!("{}{suffix}", old.display()));
-                let to = PathBuf::from(format!("{}{suffix}", database.display()));
+            for (from, to) in sqlite_companions(&old)
+                .into_iter()
+                .zip(sqlite_companions(&database))
+            {
                 if from.exists() {
                     fs::rename(&from, &to).map_err(|source| PlatformError::Io {
                         path: from.clone(),
@@ -128,6 +133,16 @@ impl AppPaths {
         })?;
         restrict_to_owner(&self.data_dir, true)
     }
+}
+
+/// A SQLite database file and its `-wal` and `-shm` companions, which may
+/// not exist.
+pub fn sqlite_companions(database: &Path) -> [PathBuf; 3] {
+    ["", "-wal", "-shm"].map(|suffix| {
+        let mut file = database.as_os_str().to_owned();
+        file.push(suffix);
+        PathBuf::from(file)
+    })
 }
 
 /// Restricts `path` to the current user: `0700` for directories, `0600` for
@@ -202,6 +217,18 @@ mod tests {
         assert!(paths.ensure_data_dir().unwrap());
         assert_eq!(fs::read(dir.join("termon.db")).unwrap(), b"db");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_companions_sit_beside_the_database() {
+        assert_eq!(
+            sqlite_companions(Path::new("/tmp/x/termon.db")),
+            [
+                PathBuf::from("/tmp/x/termon.db"),
+                PathBuf::from("/tmp/x/termon.db-wal"),
+                PathBuf::from("/tmp/x/termon.db-shm"),
+            ]
+        );
     }
 
     #[test]

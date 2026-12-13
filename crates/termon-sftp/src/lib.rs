@@ -9,7 +9,9 @@
 //!   partial file in the chosen folder and then given the first free name
 //!   (`name`, `name (1).ext`, …). A failed or cancelled download leaves
 //!   nothing behind.
-//! - Uploads never replace a remote file unless the caller asks.
+//! - Uploads never replace a remote file unless the caller asks. A
+//!   replacement is uploaded beside the file and swapped in when complete,
+//!   so a failed or cancelled upload leaves the old file as it was.
 //! - Folders are deleted only when empty.
 //! - Edited files are saved only if unchanged on the server since they were
 //!   read (unless the user says to overwrite), by swapping in a complete copy
@@ -21,6 +23,7 @@ mod local;
 mod path;
 
 use std::{
+    io::SeekFrom,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -30,11 +33,11 @@ use std::{
 };
 
 use russh_sftp::{
-    client::{SftpSession, error::Error as ClientError},
+    client::{SftpSession, error::Error as ClientError, fs::Metadata},
     protocol::{OpenFlags, StatusCode},
 };
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 pub use authorized_keys::Authorized;
 pub use edit::{Saved, Stamp, TEXT_LIMIT, TextFile, as_text};
@@ -67,12 +70,34 @@ pub enum SftpError {
     Server(String),
     #[error("Couldn’t use the file on this computer: {0}")]
     Local(String),
-    #[error("The file is too large to edit here ({0} bytes; the limit is 2 MB).")]
-    TooLarge(u64),
+    #[error(
+        "The file is too large to edit here ({}; the limit is {}).",
+        size_text(*size),
+        size_text(*limit)
+    )]
+    TooLarge { size: u64, limit: u64 },
     #[error("This doesn’t look like a text file (it isn’t UTF-8 text).")]
     NotText,
     #[error("The file changed on the server since it was opened.")]
     Changed,
+    #[error("That isn’t an OpenSSH public key.")]
+    NotPublicKey,
+}
+
+/// `512 bytes`, `4 KB`, `2.5 MB`: binary units, one decimal unless exact.
+fn size_text(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    let (unit, name) = match bytes {
+        MB.. => (MB, "MB"),
+        KB.. => (KB, "KB"),
+        _ => return format!("{bytes} bytes"),
+    };
+    if bytes.is_multiple_of(unit) {
+        format!("{} {name}", bytes / unit)
+    } else {
+        format!("{:.1} {name}", bytes as f64 / unit as f64)
+    }
 }
 
 impl From<ClientError> for SftpError {
@@ -89,6 +114,11 @@ impl From<ClientError> for SftpError {
             },
             ClientError::Timeout => SftpError::Timeout,
             ClientError::IO(_) => SftpError::Closed,
+            // russh-sftp's word for a channel that's gone (the connection
+            // dropped), not a refusal.
+            ClientError::UnexpectedBehavior(message) if message == "session closed" => {
+                SftpError::Closed
+            }
             ClientError::Limited(message) | ClientError::UnexpectedBehavior(message) => {
                 SftpError::Server(message)
             }
@@ -197,9 +227,7 @@ impl RemoteFs {
                 kind,
                 link,
                 size: meta.size.unwrap_or(0),
-                modified: meta
-                    .mtime
-                    .map(|secs| UNIX_EPOCH + Duration::from_secs(secs.into())),
+                modified: modified(&meta),
                 permissions: meta.permissions,
             });
         }
@@ -277,20 +305,15 @@ impl RemoteFs {
         let mut remote = self.sftp.open(file.as_str()).await?;
         let (partial, mut local) = local::create_partial(into, &name).await?;
         let copied = async {
-            let mut buffer = vec![0; CHUNK];
-            let mut done = 0u64;
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(SftpError::Cancelled);
-                }
-                let read = remote.read(&mut buffer).await.map_err(remote_io)?;
-                if read == 0 {
-                    break;
-                }
-                local.write_all(&buffer[..read]).await?;
-                done += read as u64;
-                progress(done);
-            }
+            copy(
+                &mut remote,
+                &mut local,
+                cancel,
+                &mut progress,
+                remote_io,
+                SftpError::from,
+            )
+            .await?;
             local.flush().await?;
             local.sync_all().await?;
             Ok(())
@@ -298,7 +321,16 @@ impl RemoteFs {
         .await;
         let _ = remote.shutdown().await;
         drop(local);
-        let saved = copied.and_then(|()| Ok(local::publish(&partial, into, &name)?));
+        let saved = match copied {
+            Ok(()) => {
+                let (from, dir) = (partial.clone(), into.to_owned());
+                tokio::task::spawn_blocking(move || local::publish(&from, &dir, &name))
+                    .await
+                    .map_err(|error| SftpError::Local(error.to_string()))?
+                    .map_err(SftpError::from)
+            }
+            Err(error) => Err(error),
+        };
         if saved.is_err() {
             let _ = tokio::fs::remove_file(&partial).await;
         }
@@ -307,8 +339,10 @@ impl RemoteFs {
 
     /// Copies the local `file` into the remote folder `into` under its own
     /// name. An existing file there is an [`SftpError::Exists`] unless
-    /// `replace` is set. A failed or cancelled upload of a new file removes
-    /// what was written.
+    /// `replace` is set. A failed or cancelled upload leaves the folder as it
+    /// was: a new file is removed, and a replacement is written beside the
+    /// old file and swapped in only when complete (see [`RemoteFs::save_text`]
+    /// for when that can't be done and it's written in place instead).
     pub async fn upload(
         &self,
         file: &Path,
@@ -330,51 +364,148 @@ impl RemoteFs {
         if !replace && self.exists(&target).await? {
             return Err(SftpError::Exists(name));
         }
-        let flags = OpenFlags::WRITE
-            | OpenFlags::CREATE
-            | if replace {
-                OpenFlags::TRUNCATE
-            } else {
-                OpenFlags::EXCLUDE
-            };
-        let mut remote = self.sftp.open_with_flags(target.as_str(), flags).await?;
-        let copied = async {
-            let mut buffer = vec![0; CHUNK];
-            let mut done = 0u64;
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(SftpError::Cancelled);
-                }
-                let read = local.read(&mut buffer).await?;
-                if read == 0 {
-                    break;
-                }
-                remote.write_all(&buffer[..read]).await.map_err(remote_io)?;
-                done += read as u64;
-                progress(done);
+        let old = if replace {
+            self.stat(&target).await?
+        } else {
+            None
+        };
+        let Some(old) = old else {
+            let mut remote = self
+                .sftp
+                .open_with_flags(
+                    target.as_str(),
+                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                )
+                .await?;
+            let copied = async {
+                copy(
+                    &mut local,
+                    &mut remote,
+                    cancel,
+                    &mut progress,
+                    SftpError::from,
+                    remote_io,
+                )
+                .await?;
+                remote.shutdown().await.map_err(remote_io)
             }
-            remote.shutdown().await.map_err(remote_io)?;
-            Ok(())
-        }
-        .await;
-        if let Err(error) = copied {
-            let _ = remote.shutdown().await;
-            if !replace {
+            .await;
+            if let Err(error) = copied {
+                let _ = remote.shutdown().await;
                 let _ = self.sftp.remove_file(target.as_str()).await;
+                return Err(error);
             }
-            return Err(error);
+            return Ok(target);
+        };
+        if old.is_dir() {
+            return Err(SftpError::Exists(name));
         }
+
+        if !self.is_link(&target).await {
+            let swapped = self
+                .swap_in(&target, &old, async |remote| {
+                    copy(
+                        &mut local,
+                        remote,
+                        cancel,
+                        &mut progress,
+                        SftpError::from,
+                        remote_io,
+                    )
+                    .await
+                })
+                .await?;
+            if swapped.is_some() {
+                return Ok(target);
+            }
+        }
+        // Can't swap here: write over the file. Stopping part way would
+        // leave it cut short, so this part isn't cancelled.
+        if cancel.is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
+        local.seek(SeekFrom::Start(0)).await?;
+        let mut remote = self
+            .sftp
+            .open_with_flags(
+                target.as_str(),
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            )
+            .await?;
+        let copied = copy(
+            &mut local,
+            &mut remote,
+            &Cancel::default(),
+            &mut progress,
+            SftpError::from,
+            remote_io,
+        )
+        .await;
+        let closed = remote.shutdown().await.map_err(remote_io);
+        copied.and(closed)?;
         Ok(target)
     }
 
     async fn exists(&self, path: &RemotePath) -> Result<bool, SftpError> {
-        match self.sftp.symlink_metadata(path.as_str()).await {
-            Ok(_) => Ok(true),
-            Err(error) => match SftpError::from(error) {
-                SftpError::NotFound => Ok(false),
-                other => Err(other),
-            },
+        Ok(found(self.sftp.symlink_metadata(path.as_str()).await)?.is_some())
+    }
+
+    /// What's at `path`, following links; `None` when nothing is.
+    async fn stat(&self, path: &RemotePath) -> Result<Option<Metadata>, SftpError> {
+        found(self.sftp.metadata(path.as_str()).await)
+    }
+
+    async fn is_link(&self, path: &RemotePath) -> bool {
+        self.sftp
+            .symlink_metadata(path.as_str())
+            .await
+            .is_ok_and(|meta| meta.is_symlink())
+    }
+}
+
+/// Metadata, or `None` for "no such file".
+fn found(result: Result<Metadata, ClientError>) -> Result<Option<Metadata>, SftpError> {
+    match result {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) => match SftpError::from(error) {
+            SftpError::NotFound => Ok(None),
+            other => Err(other),
+        },
+    }
+}
+
+fn modified(meta: &Metadata) -> Option<SystemTime> {
+    meta.mtime
+        .map(|secs| UNIX_EPOCH + Duration::from_secs(secs.into()))
+}
+
+/// Copies `from` into `to` a chunk at a time, stopping when cancelled.
+/// `progress` gets the bytes copied so far.
+async fn copy<R, W>(
+    from: &mut R,
+    to: &mut W,
+    cancel: &Cancel,
+    progress: &mut impl FnMut(u64),
+    read_error: fn(std::io::Error) -> SftpError,
+    write_error: fn(std::io::Error) -> SftpError,
+) -> Result<(), SftpError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0; CHUNK];
+    let mut done = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SftpError::Cancelled);
         }
+        let read = from.read(&mut buffer).await.map_err(read_error)?;
+        if read == 0 {
+            return Ok(());
+        }
+        to.write_all(&buffer[..read]).await.map_err(write_error)?;
+        done += read as u64;
+        progress(done);
     }
 }
 
@@ -389,5 +520,22 @@ fn remote_io(error: std::io::Error) -> SftpError {
             },
             None => SftpError::Closed,
         },
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_channel_is_closed_not_a_refusal() {
+        assert_eq!(
+            SftpError::from(ClientError::UnexpectedBehavior("session closed".into())),
+            SftpError::Closed
+        );
+        assert_eq!(
+            SftpError::from(ClientError::UnexpectedBehavior("odd".into())),
+            SftpError::Server("odd".into())
+        );
     }
 }

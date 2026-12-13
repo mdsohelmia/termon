@@ -2,10 +2,13 @@
 resolver = "3"
 members = [
     "apps/desktop",
+    "crates/termon-agent",
     "crates/termon-core",
+    "crates/termon-fleet",
     "crates/termon-hosts",
     "crates/termon-keys",
     "crates/termon-platform",
+    "crates/termon-rollout",
     "crates/termon-secrets",
     "crates/termon-settings",
     "crates/termon-sftp",
@@ -56,16 +59,27 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 chacha20poly1305 = "0.11"
 base64 = "0.22"
 
+# AI agent: Termon is an ACP client of the Claude Code adapter, and serves
+# its own tools to it over the same connection (MCP-over-ACP, still a draft
+# in the SDK, hence `unstable_mcp_over_acp`).
+agent-client-protocol = { version = "5.9", features = ["process", "schemars", "unstable_mcp_over_acp"] }
+agent-client-protocol-rmcp = { version = "5.9", features = ["rmcp_3", "unstable_mcp_over_acp"] }
+rmcp = { version = "3.4", default-features = false, features = ["server", "macros", "schemars"] }
+schemars = "1"
+
 # SSH and terminal
 russh = "0.66"
 russh-sftp = "4.0"
 alacritty_terminal = "0.26"
 
 # Internal
+termon-agent = { path = "crates/termon-agent" }
 termon-core = { path = "crates/termon-core" }
+termon-fleet = { path = "crates/termon-fleet" }
 termon-hosts = { path = "crates/termon-hosts" }
 termon-keys = { path = "crates/termon-keys" }
 termon-platform = { path = "crates/termon-platform" }
+termon-rollout = { path = "crates/termon-rollout" }
 termon-secrets = { path = "crates/termon-secrets" }
 termon-settings = { path = "crates/termon-settings" }
 termon-snippets = { path = "crates/termon-snippets" }

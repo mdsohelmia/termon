@@ -43,6 +43,11 @@ pub struct Seen {
     pub input: Vec<u8>,
     /// Commands run without a terminal (`exec`), in order.
     pub commands: Vec<String>,
+    /// Commands still running (`hang`, stats) whose channel the client
+    /// closed, in order.
+    pub closed: Vec<String>,
+    /// Signals the client sent to running commands: `(command, signal)`.
+    pub signals: Vec<(String, String)>,
     /// The client asked for agent forwarding on a shell.
     pub agent_requested: bool,
     /// What the forwarded agent answered to "list your keys" (the server
@@ -100,6 +105,8 @@ struct Behaviour {
     stats: Arc<Mutex<Option<Vec<String>>>>,
     /// Open an agent channel on every shell, asked for or not.
     rogue_agent: Arc<std::sync::atomic::AtomicBool>,
+    /// Close shell channels instead of answering the request.
+    broken_shells: Arc<std::sync::atomic::AtomicBool>,
     /// Open session channels, until a subsystem takes one.
     channels: OpenChannels,
 }
@@ -110,6 +117,8 @@ struct OpenChannels(
     HashMap<ChannelId, Channel<Msg>>,
     /// Channels running SFTP: their data isn't shell input.
     std::collections::HashSet<ChannelId>,
+    /// Exec channels whose command is still running, with the command.
+    HashMap<ChannelId, String>,
 );
 
 impl Clone for OpenChannels {
@@ -250,12 +259,21 @@ impl server::Handler for Behaviour {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self
+            .broken_shells
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            session.close(channel)?;
+            return Ok(());
+        }
+        // Some of the greeting before the reply: a client must keep it.
+        session.data(channel, b"welcome\r\n".to_vec())?;
         session.channel_success(channel)?;
         if self.rogue_agent.load(std::sync::atomic::Ordering::Relaxed) {
             probe_agent(session.handle(), self.seen.clone());
         }
         // Bracketed paste on, as readline and zle do at a prompt.
-        session.data(channel, b"welcome\r\n\x1b[?2004h$ ".to_vec())?;
+        session.data(channel, b"\x1b[?2004h$ ".to_vec())?;
         Ok(())
     }
 
@@ -272,7 +290,9 @@ impl server::Handler for Behaviour {
             .commands
             .push(String::from_utf8_lossy(command).into_owned());
         let stats = self.stats.lock().unwrap().clone();
+        let running = || String::from_utf8_lossy(command).into_owned();
         if let (Some(frames), true) = (stats, contains(command, b"@sample")) {
+            self.channels.2.insert(channel, running());
             // Like the real loop: frames, then the channel stays open.
             for frame in frames {
                 session.data(channel, frame.into_bytes())?;
@@ -282,11 +302,52 @@ impl server::Handler for Behaviour {
         if command.starts_with(b"cat /etc/os-release") {
             session.data(channel, b"NAME=\"Ubuntu\"\nID=ubuntu\n".to_vec())?;
             session.exit_status_request(channel, 0)?;
+        } else if let Some(text) = command.strip_prefix(b"echo ") {
+            let mut line = text.to_vec();
+            line.push(b'\n');
+            session.data(channel, line)?;
+            session.exit_status_request(channel, 0)?;
+        } else if let Some(text) = command.strip_prefix(b"warn ") {
+            // stderr, and a failing status.
+            session.extended_data(channel, 1, text.to_vec())?;
+            session.exit_status_request(channel, 2)?;
+        } else if command == b"hang" {
+            // Never answers, for timeouts.
+            self.channels.2.insert(channel, running());
+            return Ok(());
         } else {
             session.exit_status_request(channel, 127)?;
         }
         session.eof(channel)?;
         session.close(channel)?;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(command) = self.channels.2.remove(&channel) {
+            self.seen.lock().unwrap().closed.push(command);
+        }
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        signal: russh::Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(command) = self.channels.2.get(&channel) {
+            let name = format!("{signal:?}");
+            self.seen
+                .lock()
+                .unwrap()
+                .signals
+                .push((command.clone(), name));
+        }
         Ok(())
     }
 
@@ -318,6 +379,30 @@ impl server::Handler for Behaviour {
             session.exit_status_request(channel, 3)?;
             session.eof(channel)?;
             session.close(channel)?;
+        } else if let Some(bytes) = data
+            .strip_prefix(b"flood ")
+            .and_then(|rest| rest.strip_suffix(b"\r"))
+            .and_then(|n| std::str::from_utf8(n).ok()?.parse::<usize>().ok())
+        {
+            // `flood N`: N bytes of numbered lines as fast as the client
+            // takes them, then a prompt. For throughput tests.
+            let handle = session.handle();
+            tokio::spawn(async move {
+                let mut line = 0u64;
+                let mut sent = 0;
+                while sent < bytes {
+                    let mut chunk = Vec::with_capacity(32 * 1024);
+                    while chunk.len() < 32 * 1024 - 32 && sent + chunk.len() < bytes {
+                        line += 1;
+                        chunk.extend_from_slice(format!("{line}\r\n").as_bytes());
+                    }
+                    sent += chunk.len();
+                    if handle.data(channel, chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = handle.data(channel, b"flood done\r\n$ ".to_vec()).await;
+            });
         } else if let Some(line) = data.strip_suffix(b"\r") {
             // Enter: the line editor lets go while the "command" runs, then
             // draws a fresh prompt, as bash and zsh do.
@@ -336,7 +421,10 @@ impl server::Handler for Behaviour {
 /// [`PASSWORD`], the given client key, and keyboard-interactive ([`CODE`] when
 /// password auth is also enabled, otherwise [`PASSWORD`]). Shells turn on
 /// bracketed paste like a line editor, echo input, answer Enter with a new
-/// `$ ` prompt, and end with status 3 on `exit\r`. Stops when dropped.
+/// `$ ` prompt, and end with status 3 on `exit\r`; `flood N\r` writes N
+/// bytes of numbered lines, then `flood done` and a prompt. Commands run without a
+/// terminal: `echo TEXT` prints TEXT, `warn TEXT` writes it to stderr and
+/// exits 2, `hang` never finishes, others exit 127. Stops when dropped.
 pub struct TestServer {
     pub port: u16,
     host_key: PrivateKey,
@@ -346,6 +434,7 @@ pub struct TestServer {
     files: Arc<Mutex<Option<(PathBuf, bool)>>>,
     stats: Arc<Mutex<Option<Vec<String>>>>,
     rogue_agent: Arc<std::sync::atomic::AtomicBool>,
+    broken_shells: Arc<std::sync::atomic::AtomicBool>,
     connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
     task: Option<JoinHandle<()>>,
 }
@@ -371,6 +460,7 @@ impl TestServer {
             files: Arc::new(Mutex::new(None)),
             stats: Arc::new(Mutex::new(None)),
             rogue_agent: Default::default(),
+            broken_shells: Default::default(),
             connections: Arc::new(Mutex::new(Vec::new())),
             task: None,
         };
@@ -422,6 +512,7 @@ impl TestServer {
             files: self.files.clone(),
             stats: self.stats.clone(),
             rogue_agent: self.rogue_agent.clone(),
+            broken_shells: self.broken_shells.clone(),
             channels: OpenChannels::default(),
         };
         let connections = self.connections.clone();
@@ -466,11 +557,6 @@ impl TestServer {
         connections.len()
     }
 
-    /// Serves `root` as the server's `/` over SFTP, for new and open
-    /// connections. Without it the `sftp` subsystem is refused.
-    /// Answers the server-stats command with these frames (each
-    /// `@sample` … `@end`), then keeps the channel open. Without this it
-    /// fails like a server without `sh`.
     /// Makes every new shell try the client's agent without asking, as a
     /// hostile server would.
     pub fn probe_agent_unasked(&self) {
@@ -478,10 +564,22 @@ impl TestServer {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Makes the server close every new shell channel without answering the
+    /// request, as a broken server would.
+    pub fn break_shells(&self) {
+        self.broken_shells
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Answers the server-stats command with these frames (each
+    /// `@sample` … `@end`), then keeps the channel open. Without this it
+    /// fails like a server without `sh`.
     pub fn serve_stats(&self, frames: Vec<String>) {
         *self.stats.lock().unwrap() = Some(frames);
     }
 
+    /// Serves `root` as the server's `/` over SFTP, for new and open
+    /// connections. Without it the `sftp` subsystem is refused.
     pub fn serve_files(&self, root: impl Into<PathBuf>) {
         *self.files.lock().unwrap() = Some((root.into(), true));
     }

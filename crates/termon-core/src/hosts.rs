@@ -76,7 +76,10 @@ impl HostService {
         })
     }
 
-    /// Validates and saves changes to an existing host and its password.
+    /// Validates and saves changes to an existing host, then its password.
+    /// The host is saved first, so a failed save leaves the password as it
+    /// was; if the password then can't be changed, the host's edits stay and
+    /// the error is returned.
     pub fn update(
         &self,
         id: HostId,
@@ -87,20 +90,29 @@ impl HostService {
         let core = self.core.clone();
         self.core.run(async move {
             let input = draft.validate().map_err(CoreError::Invalid)?;
+            let host = repo.update_host(id, &input).await?;
             let slot = SecretSlot::HostPassword(id.as_uuid());
             match password {
-                PasswordChange::Keep => {}
+                PasswordChange::Keep => return Ok(host),
                 PasswordChange::Set(secret) => {
                     core.with_secrets(move |store| store.set(slot, &secret))
                         .await?;
-                    repo.set_password_saved(id, true).await?;
+                    if let Err(error) = repo.set_password_saved(id, true).await {
+                        // Don't leave a password the host doesn't know about.
+                        if !host.password_saved {
+                            core.with_secrets(move |store| store.delete(slot))
+                                .await
+                                .ok();
+                        }
+                        return Err(error.into());
+                    }
                 }
                 PasswordChange::Remove => {
                     core.with_secrets(move |store| store.delete(slot)).await?;
                     repo.set_password_saved(id, false).await?;
                 }
             }
-            Ok(repo.update_host(id, &input).await?)
+            Ok(repo.get_host(id).await?)
         })
     }
 
@@ -204,6 +216,65 @@ mod tests {
             block_on(hosts.create_group("prod".into())),
             Err(CoreError::DuplicateGroup(_))
         ));
+    }
+
+    #[test]
+    fn editing_a_host_keeps_its_connection_timeouts() {
+        let core = AppCore::start_in_memory().unwrap();
+        let hosts = core.hosts();
+        // As if set on another device and synced in.
+        let draft = HostDraft {
+            hostname: "example.com".into(),
+            connect_timeout_secs: 45,
+            keepalive_interval_secs: 0,
+            ..HostDraft::default()
+        };
+        let host = block_on(hosts.create(draft, PasswordChange::Keep)).unwrap();
+
+        // The edit form starts from the saved host.
+        let draft = HostDraft {
+            name: "renamed".into(),
+            ..HostDraft::from(&host)
+        };
+        let edited = block_on(hosts.update(host.id, draft, PasswordChange::Keep)).unwrap();
+        assert_eq!(edited.name, "renamed");
+        assert_eq!(edited.connection, host.connection);
+        assert_eq!(edited.connection.connect_timeout_secs, 45);
+    }
+
+    #[test]
+    fn a_failed_update_leaves_the_password_alone() {
+        let core = AppCore::start_in_memory().unwrap();
+        let hosts = core.hosts();
+        let draft = HostDraft {
+            hostname: "example.com".into(),
+            ..HostDraft::default()
+        };
+        let host = block_on(hosts.create(draft.clone(), PasswordChange::Keep)).unwrap();
+
+        // A group that doesn't exist fails the update (foreign key).
+        let broken = HostDraft {
+            group_id: Some(GroupId::new()),
+            ..draft.clone()
+        };
+        assert!(
+            block_on(hosts.update(host.id, broken, PasswordChange::Set(Secret::new("pw"))))
+                .is_err()
+        );
+        let after = core
+            .runtime()
+            .block_on(core.inner.database.hosts().get_host(host.id))
+            .unwrap();
+        assert!(!after.password_saved);
+        assert!(block_on(hosts.password(host.id)).unwrap().is_none());
+
+        // Nor does a host that's gone.
+        let gone = HostId::new();
+        assert!(matches!(
+            block_on(hosts.update(gone, draft, PasswordChange::Set(Secret::new("pw")))),
+            Err(CoreError::NotFound("host"))
+        ));
+        assert!(block_on(hosts.password(gone)).unwrap().is_none());
     }
 
     #[test]

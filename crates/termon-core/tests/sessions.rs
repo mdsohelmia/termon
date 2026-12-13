@@ -10,19 +10,21 @@ use termon_hosts::{AuthMethod, HostDraft, HostId, HostOs};
 use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
 
 fn next(handle: &mut SessionHandle) -> SessionEvent {
-    block_on(async {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok(event) = handle.events.try_recv() {
-                return event;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no session event in time"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    })
+    thread_local! {
+        /// Times the wait; the events come from the core's runtime.
+        static TIMER: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+    }
+    let event = TIMER.with(|timer| {
+        timer.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), handle.events.recv()).await
+        })
+    });
+    event
+        .expect("no session event in time")
+        .expect("the session ended")
 }
 
 /// Events until one that isn't progress or output.
@@ -494,7 +496,8 @@ fn closing_a_session_closes_its_connection_promptly() {
     drop(first);
     for round in 0..10 {
         let mut s = core.sessions().open(host, PtySize::cells(80, 24));
-        assert!(matches!(next_quiet(&mut s), SessionEvent::Connected { .. }));
+        let e = next_quiet(&mut s);
+        assert!(matches!(e, SessionEvent::Connected { .. }), "{e:?}");
         drop(s);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while server.open_connections() != 0 {
@@ -503,6 +506,171 @@ fn closing_a_session_closes_its_connection_promptly() {
                 "round {round}: still open"
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn approved_commands_run_beside_the_shell_with_limits() {
+    use termon_core::CommandError;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(TestServer::start(&[MethodKind::Password], None));
+    let core = AppCore::start_in_memory().unwrap();
+    let host = add_host(&core, server.port);
+    let mut session = core.sessions().open(host, PtySize::cells(80, 24));
+    match next_significant(&mut session) {
+        SessionEvent::TrustHostKey { reply, .. } => reply.send(true).unwrap(),
+        other => panic!("{other:?}"),
+    }
+    let SessionEvent::Connected { shell, .. } = next_significant(&mut session) else {
+        panic!("not connected")
+    };
+    read_until(&mut session, b"$ ");
+    let run = |command: &str, timeout: Duration| {
+        block_on(session.input.run_command(command.to_owned(), 1024, timeout))
+    };
+
+    let out = run("echo hello", Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        (out.status, out.stdout.as_slice()),
+        (Some(0), &b"hello\n"[..])
+    );
+    let failed = run("warn nope", Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        (failed.status, failed.stderr.as_slice()),
+        (Some(2), &b"nope"[..])
+    );
+
+    // A command that never ends times out, and the shell keeps working.
+    assert_eq!(
+        run("hang", Duration::from_millis(300)),
+        Err(CommandError::Timeout(0))
+    );
+    assert!(
+        server.seen().input.is_empty(),
+        "nothing typed into the shell"
+    );
+    assert!(session.input.write(shell, b"ok".to_vec()));
+    read_until(&mut session, b"ok");
+}
+
+#[test]
+fn agent_tools_run_on_the_tab_connection() {
+    use termon_agent::Backend;
+    use termon_core::ServerTools;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(TestServer::start(&[MethodKind::Password], None));
+    let root = std::env::temp_dir().join(format!("termon-core-agent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/motd"), b"old\n").unwrap();
+    server.serve_files(&root);
+    let core = AppCore::start_in_memory().unwrap();
+    let host = add_host(&core, server.port);
+    let mut session = core.sessions().open(host, PtySize::cells(80, 24));
+    match next_significant(&mut session) {
+        SessionEvent::TrustHostKey { reply, .. } => reply.send(true).unwrap(),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        next_significant(&mut session),
+        SessionEvent::Connected { .. }
+    ));
+    let opened = server.open_connections();
+    let tools = ServerTools::new(session.input.clone());
+
+    let out = block_on(tools.run_command("echo hi".into())).unwrap();
+    assert_eq!((out.status, out.stdout.as_str()), (Some(0), "hi\n"));
+    let failed = block_on(tools.run_command("warn bad".into())).unwrap();
+    assert_eq!((failed.status, failed.stderr.as_str()), (Some(2), "bad"));
+
+    let listing = block_on(tools.list_dir("/etc".into())).unwrap();
+    assert_eq!(listing.len(), 1);
+    assert_eq!(
+        (listing[0].name.as_str(), listing[0].is_dir, listing[0].size),
+        ("motd", false, Some(4))
+    );
+    assert_eq!(
+        block_on(tools.read_file("/etc/motd".into(), 1024)).unwrap(),
+        Some("old\n".into())
+    );
+    assert_eq!(
+        block_on(tools.read_file("/etc/none".into(), 1024)).unwrap(),
+        None
+    );
+    assert!(
+        block_on(tools.read_file("/etc/motd".into(), 2)).is_err(),
+        "too large"
+    );
+    assert!(
+        block_on(tools.read_file("etc/motd".into(), 1024)).is_err(),
+        "relative"
+    );
+
+    // Writes land only on the text the user approved.
+    block_on(tools.write_file("/etc/motd".into(), "new\n".into(), Some("old\n".into()))).unwrap();
+    assert_eq!(std::fs::read(root.join("etc/motd")).unwrap(), b"new\n");
+    let stale = block_on(tools.write_file("/etc/motd".into(), "x".into(), Some("old\n".into())));
+    assert!(stale.unwrap_err().contains("changed"));
+    let exists = block_on(tools.write_file("/etc/motd".into(), "x".into(), None));
+    assert!(exists.is_err(), "not a new file any more");
+    assert_eq!(std::fs::read(root.join("etc/motd")).unwrap(), b"new\n");
+    block_on(tools.write_file("/etc/issue".into(), "hello\n".into(), None)).unwrap();
+    assert_eq!(std::fs::read(root.join("etc/issue")).unwrap(), b"hello\n");
+
+    // All of it on the tab's connection, none of it in the shell.
+    assert_eq!(server.open_connections(), opened);
+    assert!(server.seen().input.is_empty());
+
+    // After a reconnection the same tools work, on a new SFTP channel.
+    server.drop_connections();
+    loop {
+        match next_significant(&mut session) {
+            SessionEvent::Connected { .. } => break,
+            SessionEvent::ConnectionLost { .. }
+            | SessionEvent::Reconnecting { .. }
+            | SessionEvent::OsDetected(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(
+        block_on(tools.read_file("/etc/motd".into(), 1024)).unwrap(),
+        Some("new\n".into())
+    );
+    let out = block_on(tools.run_command("echo back".into())).unwrap();
+    assert_eq!(out.stdout, "back\n");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_agent_that_cant_start_says_so_every_time() {
+    use termon_agent::{AgentConfig, AgentError, Policy, approvals};
+    use termon_core::CoreError;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(TestServer::start(&[MethodKind::Password], None));
+    let core = AppCore::start_in_memory().unwrap();
+    let host = add_host(&core, server.port);
+    let session = core.sessions().open(host, PtySize::cells(80, 24));
+    let missing = AgentConfig::installed("/nonexistent/termon-test-adapter");
+    // The second try starts it again rather than reusing the dead one.
+    for _ in 0..2 {
+        let (approver, _asks) = approvals();
+        let opening = core.agent().open_session(
+            missing.clone(),
+            host,
+            session.input.clone(),
+            termon_agent::ServerFacts::default(),
+            Policy::default(),
+            approver,
+        );
+        match block_on(opening) {
+            Err(CoreError::Agent(AgentError::Start(why))) => {
+                assert!(why.contains("termon-test-adapter"), "{why}")
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a session without an adapter"),
         }
     }
 }

@@ -1,12 +1,10 @@
-use termon_hosts::{GroupId, HostId};
+use termon_hosts::{GroupId, HostId, parse_tags};
 use thiserror::Error;
 
 use crate::placeholder;
 
 pub(crate) const MAX_NAME_CHARS: usize = 128;
 pub(crate) const MAX_BODY_BYTES: usize = 8192;
-const MAX_TAG_CHARS: usize = 32;
-const MAX_TAGS: usize = 16;
 const MAX_TARGETS: usize = 256;
 
 /// A field of the snippet form.
@@ -137,27 +135,6 @@ impl SnippetDraft {
             groups,
         })
     }
-}
-
-fn parse_tags(input: &str) -> Result<Vec<String>, String> {
-    let mut tags: Vec<String> = Vec::new();
-    for tag in input.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-        if tag.chars().count() > MAX_TAG_CHARS {
-            return Err(format!(
-                "Keep each tag to {MAX_TAG_CHARS} characters or fewer."
-            ));
-        }
-        if tag.chars().any(char::is_control) {
-            return Err("Remove control characters from tags.".into());
-        }
-        if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
-            tags.push(tag.to_owned());
-        }
-    }
-    if tags.len() > MAX_TAGS {
-        return Err(format!("Use {MAX_TAGS} tags or fewer."));
-    }
-    Ok(tags)
 }
 
 #[cfg(test)]

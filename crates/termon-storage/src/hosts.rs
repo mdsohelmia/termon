@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use sqlx::{FromRow, Sqlite, SqlitePool, Transaction, query::Query, sqlite::SqliteArguments};
 use termon_hosts::{
     AuthMethod, ConnectionSettings, GroupId, Host, HostGroup, HostId, HostOs, KeyId, ValidatedHost,
 };
@@ -95,6 +95,30 @@ macro_rules! select_hosts {
     };
 }
 
+/// Binds a host's editable columns, in this order: name, hostname, port,
+/// username, auth_method, key_id, os, group_id, notes, favorite,
+/// connect_timeout_secs, keepalive_interval_secs, forward_agent.
+pub(crate) fn bind_host<'q>(
+    query: Query<'q, Sqlite, SqliteArguments>,
+    input: &ValidatedHost,
+) -> Query<'q, Sqlite, SqliteArguments> {
+    let connection = input.connection();
+    query
+        .bind(input.name().to_owned())
+        .bind(input.hostname().to_owned())
+        .bind(i64::from(input.port()))
+        .bind(input.username().to_owned())
+        .bind(input.auth_method().as_key())
+        .bind(input.key_id().map(|id| id.to_string()))
+        .bind(input.os().as_key())
+        .bind(input.group_id().map(|id| id.to_string()))
+        .bind(input.notes().to_owned())
+        .bind(input.favorite())
+        .bind(i64::from(connection.connect_timeout_secs))
+        .bind(i64::from(connection.keepalive_interval_secs))
+        .bind(connection.forward_agent)
+}
+
 impl HostRepository {
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self { pool }
@@ -135,31 +159,19 @@ impl HostRepository {
         let id = HostId::new();
         let now = sql::format_time(sql::now())?;
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let query = sqlx::query(
             "INSERT INTO hosts (id, name, hostname, port, username, auth_method, key_id, os, \
              group_id, notes, favorite, connect_timeout_secs, keepalive_interval_secs, \
              forward_agent, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(id.to_string())
-        .bind(&input.name)
-        .bind(&input.hostname)
-        .bind(i64::from(input.port))
-        .bind(&input.username)
-        .bind(input.auth_method.as_key())
-        .bind(input.key_id.map(|id| id.to_string()))
-        .bind(input.os.as_key())
-        .bind(input.group_id.map(|id| id.to_string()))
-        .bind(&input.notes)
-        .bind(input.favorite)
-        .bind(i64::from(input.connection.connect_timeout_secs))
-        .bind(i64::from(input.connection.keepalive_interval_secs))
-        .bind(input.connection.forward_agent)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-        replace_tags(&mut tx, id, &input.tags).await?;
+        .bind(id.to_string());
+        bind_host(query, input)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        replace_tags(&mut tx, id, input.tags()).await?;
         let host = fetch_host(&mut tx, id).await?;
         tx.commit().await?;
         Ok(host)
@@ -167,32 +179,18 @@ impl HostRepository {
 
     pub async fn update_host(&self, id: HostId, input: &ValidatedHost) -> Result<Host> {
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             "UPDATE hosts SET name = ?, hostname = ?, port = ?, username = ?, auth_method = ?, \
              key_id = ?, os = ?, group_id = ?, notes = ?, favorite = ?, connect_timeout_secs = ?, \
              keepalive_interval_secs = ?, forward_agent = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(&input.name)
-        .bind(&input.hostname)
-        .bind(i64::from(input.port))
-        .bind(&input.username)
-        .bind(input.auth_method.as_key())
-        .bind(input.key_id.map(|id| id.to_string()))
-        .bind(input.os.as_key())
-        .bind(input.group_id.map(|id| id.to_string()))
-        .bind(&input.notes)
-        .bind(input.favorite)
-        .bind(i64::from(input.connection.connect_timeout_secs))
-        .bind(i64::from(input.connection.keepalive_interval_secs))
-        .bind(input.connection.forward_agent)
-        .bind(sql::format_time(sql::now())?)
-        .bind(id.to_string())
-        .execute(&mut *tx)
-        .await?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::NotFound("host"));
-        }
-        replace_tags(&mut tx, id, &input.tags).await?;
+        );
+        let result = bind_host(query, input)
+            .bind(sql::format_time(sql::now())?)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sql::affected(result, "host")?;
+        replace_tags(&mut tx, id, input.tags()).await?;
         delete_orphan_tags(&mut tx).await?;
         let host = fetch_host(&mut tx, id).await?;
         tx.commit().await?;
@@ -202,25 +200,7 @@ impl HostRepository {
     /// Copies a host (and its tags) under the name “<name> copy”.
     pub async fn duplicate_host(&self, id: HostId) -> Result<Host> {
         let source = self.get_host(id).await?;
-        let mut name = format!("{} copy", source.name);
-        if name.chars().count() > 128 {
-            name = name.chars().take(128).collect();
-        }
-        let input = ValidatedHost {
-            name,
-            hostname: source.hostname,
-            port: source.port,
-            username: source.username,
-            auth_method: source.auth_method,
-            key_id: source.key_id,
-            os: source.os,
-            group_id: source.group_id,
-            tags: source.tags,
-            notes: source.notes,
-            favorite: false,
-            connection: source.connection,
-        };
-        self.create_host(&input).await
+        self.create_host(&ValidatedHost::copy_of(&source)).await
     }
 
     pub async fn set_favorite(&self, id: HostId, favorite: bool) -> Result<()> {
@@ -230,14 +210,9 @@ impl HostRepository {
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::NotFound("host"));
-        }
-        Ok(())
+        sql::affected(result, "host")
     }
 
-    /// Records whether a password for this host is in the credential store.
-    /// The password itself is never written here.
     /// Records the detected operating system.
     pub async fn set_os(&self, id: HostId, os: HostOs) -> Result<()> {
         let result = sqlx::query("UPDATE hosts SET os = ? WHERE id = ?")
@@ -245,22 +220,18 @@ impl HostRepository {
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::NotFound("host"));
-        }
-        Ok(())
+        sql::affected(result, "host")
     }
 
+    /// Records whether a password for this host is in the credential store.
+    /// The password itself is never written here.
     pub async fn set_password_saved(&self, id: HostId, saved: bool) -> Result<()> {
         let result = sqlx::query("UPDATE hosts SET password_saved = ? WHERE id = ?")
             .bind(saved)
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::NotFound("host"));
-        }
-        Ok(())
+        sql::affected(result, "host")
     }
 
     pub async fn delete_host(&self, id: HostId) -> Result<()> {
@@ -269,9 +240,7 @@ impl HostRepository {
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::NotFound("host"));
-        }
+        sql::affected(result, "host")?;
         delete_orphan_tags(&mut tx).await?;
         tx.commit().await?;
         Ok(())
@@ -295,19 +264,12 @@ impl HostRepository {
     /// Creates a group. `name` must already be validated with
     /// [`HostGroup::validate_name`].
     pub async fn create_group(&self, name: &str) -> Result<HostGroup> {
-        let exists: Option<String> =
-            sqlx::query_scalar("SELECT id FROM host_groups WHERE name = ? COLLATE NOCASE")
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await?;
-        if exists.is_some() {
-            return Err(StorageError::DuplicateGroup(name.to_string()));
-        }
         let group = HostGroup {
             id: GroupId::new(),
             name: name.to_string(),
         };
         let now = sql::format_time(sql::now())?;
+        // The unique index on the name decides, so two at once can't both win.
         sqlx::query(
             "INSERT INTO host_groups (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
         )
@@ -316,7 +278,14 @@ impl HostRepository {
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|error| {
+            if sql::is_unique_violation(&error) {
+                StorageError::DuplicateGroup(name.to_string())
+            } else {
+                error.into()
+            }
+        })?;
         Ok(group)
     }
 
@@ -326,10 +295,7 @@ impl HostRepository {
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::NotFound("group"));
-        }
-        Ok(())
+        sql::affected(result, "group")
     }
 
     /// Records a successful connection, for the Recent list.

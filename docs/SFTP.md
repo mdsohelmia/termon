@@ -33,14 +33,19 @@ opens a new one and stays in the same folder.
   first free `name (n).ext` and removes the partial file (check-then-rename
   on file systems without hard links). Never replaces a file. Errors and
   cancellation remove the partial file.
-- `upload(file, into, replace, cancel, progress)`: `Exists` unless `replace`;
-  opens with `CREATE|EXCLUDE` (or `TRUNCATE` when replacing). A failed new
-  upload is removed from the server.
+- `upload(file, into, replace, cancel, progress)`: `Exists` unless `replace`.
+  A new file is opened with `CREATE|EXCLUDE` and removed if the upload fails.
+  A replacement is uploaded to a copy beside the file and swapped in like an
+  edited file (below), so a failed or cancelled upload leaves the old file
+  untouched. Where swapping can't be done (no `posix-rename`, the owner can't
+  be kept, a link), the file is then written in place; that last step isn't
+  cancelled, since stopping part way would leave the file cut short.
 - `rename` refuses an existing target; `delete` removes files and links, and
   folders only when empty.
 - Editing (`edit.rs`): `read_text(file, limit)` reads a regular file of at
-  most 2 MiB (`TEXT_LIMIT`) that is UTF-8 without NUL bytes (`TooLarge`,
-  `NotText`, `IsFolder` otherwise) and returns it with a `Stamp` (size and
+  most `limit` bytes (the editor uses 2 MiB, `TEXT_LIMIT`) that is UTF-8
+  without NUL bytes (`TooLarge { size, limit }`, `NotText`, `IsFolder`
+  otherwise) and returns it with a `Stamp` (size and
   modified time). `save_text(file, text, expected, force)` compares the
   file's stamp with `expected` first: a change made meanwhile (or the file
   deleted) is `Changed` and nothing is written, unless `force`. Otherwise it
@@ -51,6 +56,9 @@ opens a new one and stays in the same folder.
   can't be kept (another user's file), or the file is a link, the copy is
   removed and the file is written in place (`Saved::InPlace`), which keeps
   its permissions, owner and link.
+- `create_text(file, text)` makes a new file (`CREATE|EXCLUDE`) and never
+  replaces one: anything already there, even created a moment ago, is
+  `Exists`. The AI agent's new-file writes use it.
 - Transfers move 256 KiB per step (the library pipelines requests underneath)
   and check the `Cancel` flag between steps.
 
@@ -58,7 +66,8 @@ opens a new one and stays in the same folder.
 
 `RemoteFs::authorize_key` is the SFTP half of **Copy Public Key to Server…**.
 It accepts one OpenSSH public-key line (`ssh-*`, `ecdsa-*` or `sk-*`, a
-base64 blob, an optional comment; no control characters). From the home
+base64 blob, an optional comment; no control characters); anything else is
+`NotPublicKey`. From the home
 folder: a missing `.ssh` is made and set to 700, and a `.ssh` that isn't a
 folder stops it. A missing `authorized_keys` is created exclusively with mode
 600. An existing one is read (at most 1 MB); if any non-comment line holds
@@ -109,7 +118,8 @@ alone.
   them: `→` uploads the selected local files, `←` downloads the selected
   server files into the local folder shown. Dragging rows across does the
   same (several when several are selected); the local pane refreshes after a
-  download. Folders are skipped, with a note.
+  download. Folders are skipped, with a note. Local folders are read off the
+  UI thread; opening another before one is read shows the last one opened.
 - Switching views: **Terminal** (header) brings the shell back with the
   narrow panel beside it; the narrow panel's **Expand** button, or **Files
   Only** in the terminal's right-click menu, goes back to files only.
@@ -128,7 +138,8 @@ alone.
   "Saved (written in place)"). Closing the tab (`⌘W` or its ×) with unsaved
   changes asks **Discard Changes** / **Keep Editing**. Binary, non-UTF-8 and
   files over 2 MB say why and don't open. Saving refreshes the panel's
-  listing.
+  listing (the editor reports `FileEditorEvent::Saved`; the workspace that
+  opened it tells the panel).
 - Transfers: name, direction, progress bar and bytes, Cancel; then Show (in
   Finder) or the error; an upload onto an existing name offers Replace or
   Skip. The last five are shown; Clear removes finished ones.
@@ -146,12 +157,15 @@ shell on the server (hidden), since SFTP rides on the session's connection.
 - `termon-sftp`: name and path rules, local naming (never replaces), and an
   end-to-end run against the in-process server's SFTP (`TestServer::serve_files`):
   listing order, a 700 KB upload with progress, refusing then allowing
-  replacement, two downloads of one file, cancellation leaving nothing,
+  replacement, a cancelled replacement keeping the old file (and a finished
+  one keeping its mode), replacement in place without `posix-rename`, two
+  downloads of one file, cancellation leaving nothing,
   folders refused, new folder, rename refusal, delete (non-empty folder kept).
   A server without SFTP is reported. Editing: text read with its stamp,
   binary and oversized files refused, a swapped save keeping permissions
   with no temporary copy left, `Changed` on a server-side change then a
-  forced save, and in-place writes on a server without `posix-rename` and
+  forced save, `create_text` refusing an existing file, `TooLarge` naming the
+  limit asked for, and in-place writes on a server without `posix-rename` and
   through a link (`TestServer::serve_files_without_posix_rename`).
   Keys: a key added once into a new `.ssh` (700) and `authorized_keys`
   (600), not again under another comment; appended after existing lines

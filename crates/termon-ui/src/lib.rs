@@ -6,17 +6,22 @@
 //! [`termon_core`], never to storage directly.
 
 pub mod actions;
+mod agent;
 mod assets;
 mod editor;
+mod feedback;
 mod files;
+mod fleet;
 mod hosts;
 mod keys;
 mod os;
 mod panes;
+mod picker;
 mod sessions;
 mod settings;
 mod shell;
 mod snippets;
+mod store;
 mod sync;
 mod theme;
 
@@ -42,6 +47,7 @@ pub fn init(core: AppCore, cx: &mut App) -> Result<()> {
     snippets::init(cx);
     sync::init(cx);
     sessions::init(cx);
+    agent::init(cx);
     editor::init(cx);
     panes::init(cx);
     shell::init(cx);

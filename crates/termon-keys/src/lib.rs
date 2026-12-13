@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
 use thiserror::Error;
 use time::OffsetDateTime;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Longest accepted key name.
@@ -19,35 +18,82 @@ pub const MAX_NAME_CHARS: usize = 64;
 /// Largest accepted private key file; real OpenSSH keys are far smaller.
 pub const MAX_PRIVATE_KEY_BYTES: usize = 32 * 1024;
 
-/// Stable identity of an [`SshKey`]. UUIDv7.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct KeyId(Uuid);
+/// Declares a UUID-backed id newtype: `new` (UUIDv7, so ids sort by creation
+/// time), `from_uuid`, `as_uuid`, `Display`, and serde as the bare UUID
+/// string. Ids are stored and synced, so that format must never change.
+#[macro_export]
+macro_rules! uuid_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name($crate::__private::Uuid);
 
-impl KeyId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
+        impl $name {
+            pub fn new() -> Self {
+                Self($crate::__private::Uuid::now_v7())
+            }
 
-    pub fn from_uuid(uuid: Uuid) -> Self {
-        Self(uuid)
-    }
+            pub fn from_uuid(uuid: $crate::__private::Uuid) -> Self {
+                Self(uuid)
+            }
 
-    pub fn as_uuid(&self) -> Uuid {
-        self.0
-    }
+            pub fn as_uuid(&self) -> $crate::__private::Uuid {
+                self.0
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        // By hand rather than derived (`#[serde(transparent)]`), so callers
+        // don't need serde themselves.
+        impl $crate::__private::serde::Serialize for $name {
+            fn serialize<S: $crate::__private::serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> ::std::result::Result<S::Ok, S::Error> {
+                $crate::__private::serde::Serialize::serialize(&self.0, serializer)
+            }
+        }
+
+        impl<'de> $crate::__private::serde::Deserialize<'de> for $name {
+            fn deserialize<D: $crate::__private::serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> ::std::result::Result<Self, D::Error> {
+                <$crate::__private::Uuid as $crate::__private::serde::Deserialize>::deserialize(
+                    deserializer,
+                )
+                .map(Self)
+            }
+        }
+    };
 }
 
-impl Default for KeyId {
-    fn default() -> Self {
-        Self::new()
-    }
+/// What [`uuid_id!`] expands to needs; not part of the API.
+#[doc(hidden)]
+pub mod __private {
+    pub use serde;
+    pub use uuid::Uuid;
 }
 
-impl fmt::Display for KeyId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
+uuid_id!(
+    /// Stable identity of an [`SshKey`].
+    KeyId
+);
+
+/// A host name as trusted host keys are saved and matched: trimmed and
+/// lowercased, since DNS names are case-insensitive.
+pub fn normalize_host(host: &str) -> String {
+    host.trim().to_lowercase()
 }
 
 /// A saved key: public metadata only. The private key (and its passphrase,
@@ -227,6 +273,23 @@ fn material(key: &PrivateKey, private_key: Zeroizing<String>) -> Result<KeyMater
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_serialize_as_a_bare_uuid_string() {
+        use uuid::Uuid;
+        let uuid = Uuid::parse_str("0193a5b2-7c1e-7d4f-9a3b-2c1d0e9f8a7b").unwrap();
+        let id = KeyId::from_uuid(uuid);
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, "\"0193a5b2-7c1e-7d4f-9a3b-2c1d0e9f8a7b\"");
+        assert_eq!(json, serde_json::to_string(&uuid).unwrap());
+        assert_eq!(serde_json::from_str::<KeyId>(&json).unwrap(), id);
+        assert_eq!(id.to_string(), uuid.to_string());
+    }
+
+    #[test]
+    fn hosts_are_normalized_for_matching() {
+        assert_eq!(normalize_host("  Web.Example.COM "), "web.example.com");
+    }
 
     #[test]
     fn generated_keys_round_trip_through_the_parser() {

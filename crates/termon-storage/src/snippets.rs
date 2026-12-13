@@ -4,10 +4,7 @@ use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 use termon_hosts::{GroupId, HostId};
 use termon_snippets::{Snippet, SnippetId, ValidatedSnippet};
 
-use crate::{
-    error::{Result, StorageError},
-    sql,
-};
+use crate::{error::Result, sql};
 
 /// Persistence for saved commands.
 #[derive(Clone, Debug)]
@@ -119,7 +116,7 @@ impl SnippetRepository {
 
     pub async fn update(&self, id: SnippetId, input: &ValidatedSnippet) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query(
+        let result = sqlx::query(
             "UPDATE snippets SET name = ?, body = ?, run_immediately = ?, updated_at = ? \
              WHERE id = ?",
         )
@@ -129,40 +126,42 @@ impl SnippetRepository {
         .bind(sql::format_time(sql::now())?)
         .bind(id.to_string())
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if changed == 0 {
-            return Err(StorageError::NotFound("snippet"));
-        }
-        for query in [
-            "DELETE FROM snippet_tags WHERE snippet_id = ?",
-            "DELETE FROM snippet_hosts WHERE snippet_id = ?",
-            "DELETE FROM snippet_groups WHERE snippet_id = ?",
-        ] {
-            sqlx::query(query)
-                .bind(id.to_string())
-                .execute(&mut *tx)
-                .await?;
-        }
-        write_links(&mut tx, id, input).await?;
+        .await?;
+        sql::affected(result, "snippet")?;
+        replace_links(&mut tx, id, input).await?;
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn delete(&self, id: SnippetId) -> Result<()> {
-        let deleted = sqlx::query("DELETE FROM snippets WHERE id = ?")
+        let result = sqlx::query("DELETE FROM snippets WHERE id = ?")
             .bind(id.to_string())
             .execute(&self.pool)
-            .await?
-            .rows_affected();
-        if deleted == 0 {
-            return Err(StorageError::NotFound("snippet"));
-        }
-        Ok(())
+            .await?;
+        sql::affected(result, "snippet")
     }
 }
 
-pub(crate) async fn write_links(
+/// Replaces a snippet's tags, hosts and groups.
+pub(crate) async fn replace_links(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: SnippetId,
+    input: &ValidatedSnippet,
+) -> Result<()> {
+    for query in [
+        "DELETE FROM snippet_tags WHERE snippet_id = ?",
+        "DELETE FROM snippet_hosts WHERE snippet_id = ?",
+        "DELETE FROM snippet_groups WHERE snippet_id = ?",
+    ] {
+        sqlx::query(query)
+            .bind(id.to_string())
+            .execute(&mut **tx)
+            .await?;
+    }
+    write_links(tx, id, input).await
+}
+
+async fn write_links(
     tx: &mut Transaction<'_, Sqlite>,
     id: SnippetId,
     input: &ValidatedSnippet,

@@ -89,7 +89,9 @@ async fn saved_password_opens_an_interactive_shell() {
     let conn = connect(server.spec(auth), events).await.unwrap();
 
     let mut shell = conn.open_shell(PtySize::cells(100, 30)).await.unwrap();
-    read_until(&mut shell, b"$ ").await;
+    let greeting = read_until(&mut shell, b"$ ").await;
+    // Output sent before the shell request's reply isn't lost.
+    assert!(greeting.starts_with(b"welcome\r\n"), "{greeting:?}");
     assert_eq!(server.seen().pty, Some(("xterm-256color".into(), 100, 30)));
 
     shell
@@ -383,6 +385,50 @@ async fn commands_return_their_output_and_status() {
     assert_eq!(out.stdout, b"NAME=\"Ubuntu\"\nID=ubuntu\n");
     let capped = conn.run_command("cat /etc/os-release", 4).await.unwrap();
     assert_eq!(capped.stdout, b"NAME");
+    assert!(capped.truncated);
+    assert!(!out.truncated);
+
+    // stderr is kept apart, with the failing status.
+    let failed = conn.run_command("warn no such file", 1024).await.unwrap();
+    assert_eq!(failed.status, Some(2));
+    assert_eq!(failed.stderr, b"no such file");
+    assert!(failed.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn a_command_given_up_on_is_ended_on_the_server() {
+    let server = TestServer::start(&[MethodKind::Password], None).await;
+    let (events, _t) = answer(trusting());
+    let conn = connect(
+        server.spec(AuthPlan::Password {
+            saved: Some(Secret::new(PASSWORD)),
+        }),
+        events,
+    )
+    .await
+    .unwrap();
+    // A timeout drops the command's future.
+    let run = conn.run_command("hang", 1024);
+    assert!(timeout(Duration::from_millis(200), run).await.is_err());
+    let closed = async {
+        while !server.seen().closed.iter().any(|c| c == "hang") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(1), closed)
+        .await
+        .expect("the server saw the channel close");
+    // It was asked to end the command first: TERM, then KILL.
+    assert_eq!(
+        server.seen().signals,
+        [
+            ("hang".to_owned(), "TERM".to_owned()),
+            ("hang".to_owned(), "KILL".to_owned())
+        ]
+    );
+    // The connection is still usable.
+    let out = conn.run_command("echo ok", 1024).await.unwrap();
+    assert_eq!(out.stdout, b"ok\n");
 }
 
 #[tokio::test]
@@ -540,4 +586,84 @@ async fn the_agent_is_forwarded_only_when_asked() {
     assert_eq!(seen.agent_reply, None);
     drop(seen);
     let _ = std::fs::remove_file(&socket);
+}
+
+/// Shell output throughput over loopback, for comparing changes.
+/// `cargo test --release -p termon-ssh --test engine shell_throughput -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "timing harness"]
+async fn shell_throughput() {
+    let server = TestServer::start(&[MethodKind::Password], None).await;
+    let (events, _transcript) = answer(trusting());
+    let auth = AuthPlan::Password {
+        saved: Some(Secret::new(PASSWORD)),
+    };
+    let conn = connect(server.spec(auth), events).await.unwrap();
+    let mut shell = conn.open_shell(PtySize::cells(100, 30)).await.unwrap();
+    read_until(&mut shell, b"$ ").await;
+    let bytes = 50 * 1024 * 1024;
+    let start = std::time::Instant::now();
+    shell
+        .writer
+        .send(ShellInput::Data(format!("flood {bytes}\r").into_bytes()))
+        .await
+        .unwrap();
+    let mut got = 0usize;
+    let mut chunks = 0usize;
+    let mut tail = Vec::new();
+    loop {
+        match timeout(Duration::from_secs(30), shell.output.recv())
+            .await
+            .unwrap()
+        {
+            Some(ShellOutput::Data(data)) => {
+                got += data.len();
+                chunks += 1;
+                tail.extend_from_slice(&data);
+                if tail.len() > 64 {
+                    tail.drain(..tail.len() - 64);
+                }
+                if tail.windows(10).any(|w| w == b"flood done") {
+                    break;
+                }
+            }
+            other => panic!("shell ended early: {other:?}"),
+        }
+    }
+    let secs = start.elapsed().as_secs_f64();
+    println!(
+        "shell output: {:.0} MB/s ({got} bytes in {chunks} chunks, {:.0} ms)",
+        got as f64 / secs / 1e6,
+        secs * 1e3
+    );
+}
+
+#[tokio::test]
+async fn a_server_breaking_the_protocol_isnt_retried_as_a_lost_link() {
+    let server = TestServer::start(&[MethodKind::Password], None).await;
+    server.break_shells();
+    let (events, _transcript) = answer(trusting());
+    let spec = server.spec(AuthPlan::Password {
+        saved: Some(Secret::new(PASSWORD)),
+    });
+    let connection = connect(spec, events).await.unwrap();
+    let err = connection
+        .open_shell(PtySize::cells(80, 24))
+        .await
+        .err()
+        .unwrap();
+    assert!(!err.is_transient(), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_missing_username_says_so() {
+    let server = TestServer::start(&[MethodKind::Password], None).await;
+    let (events, _transcript) = answer(trusting());
+    let mut spec = server.spec(AuthPlan::Password {
+        saved: Some(Secret::new(PASSWORD)),
+    });
+    spec.user.clear();
+    let err = connect(spec, events).await.err().unwrap();
+    assert!(!matches!(err, SshError::AuthFailed { .. }), "{err:?}");
+    assert!(err.to_string().contains("username"), "{err}");
 }

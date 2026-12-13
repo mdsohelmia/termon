@@ -1,14 +1,13 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
+    menu::ContextMenuExt as _,
     notification::Notification,
-    spinner::Spinner,
     v_flex,
 };
-use gpui_kit::component::{Disableable as _, menu::ContextMenuExt as _};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -19,11 +18,11 @@ use gpui_kit::{
 use std::time::{Duration, Instant};
 
 use termon_core::{
-    ChallengeField, HistoryEntry, PtySize, Secret, SecretRequest, ServerKey, SessionEvent,
-    SessionFailure, SessionGroup, SessionHandle, SessionInput, ShellId, SshError, Stage, oneshot,
+    ChallengeField, PtySize, Secret, SecretRequest, ServerKey, SessionEvent, SessionFailure,
+    SessionGroup, SessionHandle, SessionInput, ShellId, Stage, oneshot,
 };
 use termon_hosts::{HostId, HostOs};
-use termon_suggest::{Kind as SuggestionKind, Suggestion};
+use termon_suggest::Kind as SuggestionKind;
 use termon_terminal::{
     Effect, GridSize, Key, Mods, MouseButton as TermButton, MouseEvent as TermMouse, SelectionKind,
     Terminal, encode_key, encode_mouse, encode_paste,
@@ -31,8 +30,11 @@ use termon_terminal::{
 
 use super::{
     Clear, Copy, DecreaseFontSize, Find, IncreaseFontSize, Paste, ResetFontSize, SelectAll,
-    ShowFilesOnly, TERMINAL_CONTEXT, TerminalBackTab, TerminalTab, ToggleFiles, element,
+    ShowCompletions, ShowFilesOnly, TERMINAL_CONTEXT, TerminalBackTab, TerminalTab, ToggleFiles,
+    element,
+    prompt::{MenuKey, Prompt},
 };
+use crate::agent::{AgentPanel, AgentPanelEvent, ExplainThis, FixThis, Question, ToggleAgent};
 use crate::files::{FilesPanel, FilesPanelEvent};
 use crate::hosts::HostStore;
 
@@ -47,11 +49,35 @@ const OUTPUT_BUDGET: usize = 1024 * 1024;
 const RECONNECTED_MARK: &[u8] =
     b"\x1b[?1049l\x1b[0m\x1b[?25h\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 Reconnected \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n";
 
+// Parts of `SessionView` in files of their own, beside this one.
+#[path = "completion.rs"]
+mod completion;
+#[path = "find.rs"]
+mod find;
+#[path = "overlay.rs"]
+mod overlay;
+
 pub(crate) enum SessionViewEvent {
     /// The user asked to close this tab.
     Close,
     /// A restored pane was asked to connect.
     Started,
+    /// Something its tab shows changed (see `TabState`). Output alone
+    /// doesn't: the tab strip and saved layout stay as they are.
+    TabChanged,
+}
+
+/// What a pane's tab shows of it: the title-bar entry, the saved layout and
+/// the lists of open sessions.
+#[derive(Clone, PartialEq)]
+struct TabState {
+    title: Option<SharedString>,
+    bell: bool,
+    busy: bool,
+    idle: bool,
+    connected: bool,
+    files_only: bool,
+    os: HostOs,
 }
 
 enum Phase {
@@ -88,27 +114,6 @@ enum Phase {
         exit_status: Option<u32>,
     },
     Failed(SessionFailure),
-}
-
-/// Where the command starts on the prompt line: the cursor's position when
-/// the user first pressed a key at this prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PromptAnchor {
-    col: u16,
-    row: u16,
-}
-
-/// The completion menu under the prompt.
-struct Menu {
-    /// The input the items were computed for.
-    input: String,
-    items: Vec<Suggestion>,
-    selected: usize,
-    /// The user moved the highlight, so Enter takes the item.
-    chosen: bool,
-    /// Where the current word starts, for placing the menu.
-    col: u16,
-    row: u16,
 }
 
 /// Where the grid was last painted, for mapping the pointer to cells.
@@ -149,21 +154,13 @@ pub(crate) struct SessionView {
     pub(super) layout: Option<GridLayout>,
     selecting: bool,
     scroll_remainder: f32,
-    /// Commands run before, from every host, for suggestions.
-    history: Vec<HistoryEntry>,
-    prompt: Option<PromptAnchor>,
-    /// Enter was pressed at this prompt; the command is read from the screen
-    /// once the shell has echoed all of it (at the line break that follows).
-    pending_command: Option<PromptAnchor>,
-    /// A command was submitted (or interrupted): the next prompt's position
-    /// comes from the shell drawing it, not from keys typed ahead meanwhile.
-    awaiting_prompt: bool,
-    /// A line break arrived since then.
-    prompt_break_seen: bool,
-    menu: Option<Menu>,
-    /// The input the user dismissed the menu at (Esc); it stays closed until
-    /// the input changes.
-    dismissed: Option<String>,
+    /// The shell's prompt, the completion menu and command history.
+    prompt: Prompt,
+    /// Fetches server data for completion.
+    fetcher: completion::Fetcher,
+    /// Shows a new completion list once typing pauses at this input;
+    /// replaced (and so cancelled) when the input changes.
+    reveal: Option<(String, Task<()>)>,
     /// Text being composed with an input method (dead keys, CJK), drawn at
     /// the cursor until it's committed.
     marked: Option<String>,
@@ -175,8 +172,11 @@ pub(crate) struct SessionView {
     title: Option<SharedString>,
     /// The bell rang while this tab wasn't being looked at.
     bell: bool,
-    /// Focus as of the last frame, for focus reports (mode 1004).
-    was_focused: bool,
+    /// The terminal has the keyboard, for focus reports (mode 1004) and
+    /// the bell.
+    focused: bool,
+    /// What the tab showed when `TabChanged` was last sent.
+    tab: TabState,
     /// The button a program with mouse reporting saw pressed.
     mouse_held: Option<TermButton>,
     last_mouse_cell: Option<(u16, u16)>,
@@ -190,6 +190,11 @@ pub(crate) struct SessionView {
     /// The tab was opened for its files: they fill it and the terminal is
     /// hidden until asked for.
     files_only: bool,
+    /// The agent panel, kept while hidden so the conversation carries on.
+    agent: Option<Entity<AgentPanel>>,
+    agent_shown: bool,
+    /// The agent panel fills the tab.
+    agent_wide: bool,
     _blink: Task<()>,
     _events: Option<Task<()>>,
     _countdown: Option<Task<()>>,
@@ -219,6 +224,7 @@ impl SessionView {
             .unwrap_or_else(|| ("Host".into(), (String::new(), 22), HostOs::Unknown));
         let palette = crate::theme::terminal_palette(cx);
         let scrollback = terminal_settings(cx).scrollback();
+        let focus = cx.focus_handle();
         let blink = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(BLINK).await;
@@ -238,25 +244,30 @@ impl SessionView {
             input: None,
             shell: None,
             connected_once: false,
-            focus: cx.focus_handle(),
+            focus: focus.clone(),
             prompt_focus: cx.focus_handle(),
             layout: None,
             selecting: false,
             scroll_remainder: 0.,
-            history: Vec::new(),
-            prompt: None,
-            pending_command: None,
-            awaiting_prompt: false,
-            prompt_break_seen: false,
-            menu: None,
-            dismissed: None,
+            prompt: Prompt::default(),
+            fetcher: Default::default(),
+            reveal: None,
             marked: None,
             scrollback,
             blink_on: true,
             last_typed: Instant::now(),
             title: None,
             bell: false,
-            was_focused: false,
+            focused: false,
+            tab: TabState {
+                title: None,
+                bell: false,
+                busy: false,
+                idle: false,
+                connected: false,
+                files_only: false,
+                os,
+            },
             mouse_held: None,
             last_mouse_cell: None,
             find: None,
@@ -264,6 +275,9 @@ impl SessionView {
             files: None,
             files_shown: false,
             files_only: false,
+            agent: None,
+            agent_shown: false,
+            agent_wide: false,
             stats: Default::default(),
             stats_shown: true,
             stats_open: false,
@@ -290,6 +304,11 @@ impl SessionView {
                         cx.notify();
                     },
                 ),
+                cx.on_focus(&focus, window, |this, _, cx| this.focus_changed(true, cx)),
+                cx.on_blur(&focus, window, |this, _, cx| this.focus_changed(false, cx)),
+                // Every redraw passes here; the tab hears only of its own
+                // changes.
+                cx.observe_self(|this, cx| this.sync_tab(cx)),
             ],
         };
         // The host list stops showing this pane's figures when it goes.
@@ -305,35 +324,158 @@ impl SessionView {
             view.phase = Phase::Idle;
         }
         view.load_history(window, cx);
+        view.tab = view.tab_state();
         view
     }
 
-    /// What the status bar shows: CPU, disk and traffic figures as text.
-    #[cfg(test)]
-    pub(crate) fn stats_text(&self) -> Option<[String; 4]> {
-        match &self.stats {
-            super::stats::StatsState::Shown(stats) => Some([
-                stats.cpu.map(super::stats::percent).unwrap_or_default(),
-                stats
-                    .disk
-                    .map(|d| super::stats::percent(d.percent()))
-                    .unwrap_or_default(),
-                stats
-                    .traffic
-                    .map(|t| super::stats::rate(t.received))
-                    .unwrap_or_default(),
-                stats
-                    .traffic
-                    .map(|t| super::stats::rate(t.sent))
-                    .unwrap_or_default(),
-            ]),
-            _ => None,
+    fn tab_state(&self) -> TabState {
+        TabState {
+            title: self.title.clone(),
+            bell: self.bell,
+            busy: self.is_busy(),
+            idle: self.is_idle(),
+            connected: self.is_connected(),
+            files_only: self.files_only(),
+            os: self.os,
+        }
+    }
+
+    /// Tells the tab when something it shows changed.
+    fn sync_tab(&mut self, cx: &mut Context<Self>) {
+        let tab = self.tab_state();
+        if tab != self.tab {
+            self.tab = tab;
+            cx.emit(SessionViewEvent::TabChanged);
+        }
+    }
+
+    /// The terminal gained or lost the keyboard: a program that asked is
+    /// told (mode 1004), and a bell rung meanwhile has been seen.
+    fn focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if focused == self.focused {
+            return;
+        }
+        self.focused = focused;
+        if let Some(report) = self.terminal.focus_report(focused) {
+            self.write_raw(report.to_vec());
+        }
+        if focused {
+            self.clear_bell(cx);
         }
     }
 
     fn files_offline(&self, cx: &mut Context<Self>) {
         if let Some(panel) = &self.files {
             panel.update(cx, |panel, cx| panel.disconnected(cx));
+        }
+        if let Some(panel) = &self.agent {
+            panel.update(cx, |panel, cx| panel.disconnected(cx));
+        }
+    }
+
+    /// The side panel kept in `slot`: made by `new` the first time (on this
+    /// pane's session, if a shell is open), with its events going to
+    /// `on_event`. Kept while hidden, so its work carries on.
+    fn side_panel<P, E>(
+        &mut self,
+        slot: impl Fn(&mut Self) -> &mut Option<Entity<P>>,
+        new: impl FnOnce(Option<SessionInput>, &mut Window, &mut Context<P>) -> P,
+        on_event: impl FnMut(&mut Self, &Entity<P>, &E, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<P>
+    where
+        P: EventEmitter<E>,
+        E: 'static,
+    {
+        if let Some(panel) = slot(self) {
+            return panel.clone();
+        }
+        let input = self.shell.and(self.input.clone());
+        let panel = cx.new(|cx| new(input, window, cx));
+        self._subscriptions
+            .push(cx.subscribe_in(&panel, window, on_event));
+        *slot(self) = Some(panel.clone());
+        panel
+    }
+
+    /// Shows the agent panel (creating it the first time) and focuses its
+    /// message field.
+    pub(crate) fn show_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.host;
+        let panel = self.side_panel(
+            |this| &mut this.agent,
+            |input, window, cx| AgentPanel::new(host, input, window, cx),
+            |this, _, event: &AgentPanelEvent, window, cx| match event {
+                AgentPanelEvent::Close => this.hide_agent(window, cx),
+                AgentPanelEvent::Wide(wide) => this.set_agent_wide(*wide, cx),
+                AgentPanelEvent::TypeCommand(command) => this.type_suggestion(command, window, cx),
+                // A tab's thread is no fleet job.
+                AgentPanelEvent::JobChanged => {}
+            },
+            window,
+            cx,
+        );
+        self.agent_shown = true;
+        panel.update(cx, |panel, cx| panel.warm(cx));
+        window.focus(&panel.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Asks the agent about the selection, or the screen without one.
+    fn ask_agent(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .terminal
+            .selection_text()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| self.terminal.visible_text());
+        if text.trim().is_empty() {
+            return;
+        }
+        let message = crate::agent::question_message(question, &text);
+        self.show_agent(window, cx);
+        if let Some(panel) = &self.agent {
+            panel.update(cx, |panel, cx| panel.ask_about(message, window, cx));
+        }
+    }
+
+    fn explain_this(&mut self, _: &ExplainThis, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_agent(Question::Explain, window, cx);
+    }
+
+    fn fix_this(&mut self, _: &FixThis, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_agent(Question::Fix, window, cx);
+    }
+
+    /// Types a command the agent suggested at the prompt, without Enter,
+    /// and hands the keyboard to the terminal so the user decides.
+    fn type_suggestion(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.type_text(command, false, cx) {
+            self.set_agent_wide(false, cx);
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    fn set_agent_wide(&mut self, wide: bool, cx: &mut Context<Self>) {
+        self.agent_wide = wide;
+        if let Some(panel) = &self.agent {
+            panel.update(cx, |panel, cx| panel.set_wide(wide, cx));
+        }
+        cx.notify();
+    }
+
+    fn hide_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_agent_wide(false, cx);
+        self.agent_shown = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn toggle_agent(&mut self, _: &ToggleAgent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_shown {
+            self.hide_agent(window, cx);
+        } else {
+            self.show_agent(window, cx);
         }
     }
 
@@ -361,25 +503,18 @@ impl SessionView {
 
     /// Shows the Files panel (creating it the first time) and focuses it.
     pub(crate) fn show_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = match &self.files {
-            Some(panel) => panel.clone(),
-            None => {
-                let input = self.shell.and(self.input.clone());
-                let panel = cx.new(|cx| FilesPanel::new(input, cx));
-                self._subscriptions.push(cx.subscribe_in(
-                    &panel,
-                    window,
-                    |this, panel, event: &FilesPanelEvent, window, cx| match event {
-                        FilesPanelEvent::Close => this.hide_files(window, cx),
-                        FilesPanelEvent::ShowTerminal => this.show_terminal(window, cx),
-                        FilesPanelEvent::Expand => this.show_files_only(window, cx),
-                        FilesPanelEvent::Edit(path) => this.edit_file(panel, path, window, cx),
-                    },
-                ));
-                self.files = Some(panel.clone());
-                panel
-            }
-        };
+        let panel = self.side_panel(
+            |this| &mut this.files,
+            |input, _, cx| FilesPanel::new(input, cx),
+            |this, panel, event: &FilesPanelEvent, window, cx| match event {
+                FilesPanelEvent::Close => this.hide_files(window, cx),
+                FilesPanelEvent::ShowTerminal => this.show_terminal(window, cx),
+                FilesPanelEvent::Expand => this.show_files_only(window, cx),
+                FilesPanelEvent::Edit(path) => this.edit_file(panel, path, window, cx),
+            },
+            window,
+            cx,
+        );
         self.files_shown = true;
         window.focus(&panel.focus_handle(cx), cx);
         cx.notify();
@@ -438,7 +573,7 @@ impl SessionView {
         let task = crate::core(cx).history().load(self.host);
         cx.spawn_in(window, async move |this, cx| match task.await {
             Ok(history) => {
-                let _ = this.update(cx, |this, _| this.history = history);
+                let _ = this.update(cx, |this, _| this.prompt.set_history(history));
             }
             Err(error) => tracing::warn!(%error, "couldn't load command history"),
         })
@@ -460,12 +595,6 @@ impl SessionView {
             .cloned();
         let (host, pane) = (self.host, cx.entity_id());
         super::stats::LiveStats::global(cx).update(cx, |live, cx| live.set(host, pane, stats, cx));
-    }
-
-    /// The detail panel under the stats bar is open.
-    #[cfg(test)]
-    pub(crate) fn stats_open(&self) -> bool {
-        self.stats_open
     }
 
     /// Whether this pane shows (and so reads) server stats.
@@ -543,12 +672,6 @@ impl SessionView {
         )
     }
 
-    /// The visible terminal text, for tests.
-    #[cfg(test)]
-    pub(crate) fn visible_text(&self) -> String {
-        self.terminal.visible_text()
-    }
-
     /// Starts (or restarts) the connection. Earlier output stays on screen;
     /// nothing typed before is sent again.
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -582,7 +705,7 @@ impl SessionView {
                     for event in batch {
                         this.handle(event, window, cx);
                     }
-                    this.refresh_menu(cx);
+                    this.refresh_completion(cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -632,16 +755,22 @@ impl SessionView {
                 }
             }
             SessionEvent::TrustHostKey { key, reply } => {
+                let take_keyboard = self.has_keyboard(window, cx);
                 self.phase = Phase::TrustKey {
                     key,
                     reply: Some(reply),
                 };
                 // Enter cancels; trusting takes a deliberate Tab first.
-                window.focus(&self.prompt_focus, cx);
+                if take_keyboard {
+                    window.focus(&self.prompt_focus, cx);
+                }
             }
             SessionEvent::Secret { request, reply } => {
+                let take_keyboard = self.has_keyboard(window, cx);
                 let input = self.secret_input(true, window, cx);
-                input.update(cx, |state, cx| state.focus(window, cx));
+                if take_keyboard {
+                    input.update(cx, |state, cx| state.focus(window, cx));
+                }
                 self.phase = Phase::Secret {
                     request,
                     input,
@@ -654,6 +783,7 @@ impl SessionView {
                 fields,
                 reply,
             } => {
+                let take_keyboard = self.has_keyboard(window, cx);
                 let fields: Vec<_> = fields
                     .into_iter()
                     .map(|field| {
@@ -661,7 +791,7 @@ impl SessionView {
                         (field, input)
                     })
                     .collect();
-                if let Some((_, first)) = fields.first() {
+                if let (true, Some((_, first))) = (take_keyboard, fields.first()) {
                     first.update(cx, |state, cx| state.focus(window, cx));
                 }
                 self.phase = Phase::Challenge {
@@ -675,6 +805,9 @@ impl SessionView {
             SessionEvent::Connected { shell } => {
                 if self.connected_once {
                     self.terminal.advance(RECONNECTED_MARK);
+                } else if !self.has_keyboard(window, cx) {
+                    // A tab connecting in the background leaves the keyboard
+                    // where it is.
                 } else if let (true, Some(panel)) = (self.files_only, &self.files) {
                     window.focus(&panel.focus_handle(cx), cx);
                 } else {
@@ -683,16 +816,23 @@ impl SessionView {
                     window.focus(&self.focus, cx);
                 }
                 self.connected_once = true;
-                self.prompt = None;
-                self.pending_command = None;
-                self.awaiting_prompt = false;
-                self.menu = None;
+                self.prompt.reset();
                 self.shell = Some(shell);
                 self.phase = Phase::Running;
                 self._countdown = None;
+                self.completion_connected(cx);
                 if let (Some(panel), Some(input)) = (&self.files, &self.input) {
                     let input = input.clone();
                     panel.update(cx, |panel, cx| panel.connected(input, cx));
+                }
+                if let (Some(panel), Some(input)) = (&self.agent, &self.input) {
+                    let (input, shown) = (input.clone(), self.agent_shown);
+                    panel.update(cx, |panel, cx| {
+                        panel.connected(input, cx);
+                        if shown {
+                            panel.warm(cx);
+                        }
+                    });
                 }
             }
             SessionEvent::ConnectionLost { reason } => {
@@ -732,31 +872,15 @@ impl SessionView {
             }
             SessionEvent::OsDetected(os) => {
                 self.os = os;
-                HostStore::global(cx).update(cx, |store, cx| store.refresh(cx));
+                HostStore::global(cx).update(cx, |store, cx| store.reload(cx));
             }
             SessionEvent::Output(bytes) => {
-                let mut rest = &bytes[..];
-                if let Some(anchor) = self.pending_command
-                    && let Some(newline) = rest.iter().position(|&b| b == b'\n')
-                {
-                    // Up to the line break the cursor is still on the
-                    // command's line, with the echo complete.
-                    self.feed(&rest[..newline]);
-                    self.pending_command = None;
-                    if let Some(command) = self.command_on(anchor) {
-                        self.remember(command, cx);
-                    }
-                    rest = &rest[newline..];
+                let output = self.prompt.output(&mut self.terminal, &bytes);
+                for effect in output.effects {
+                    self.apply(effect);
                 }
-                if self.awaiting_prompt && rest.contains(&b'\n') {
-                    self.prompt_break_seen = true;
-                }
-                self.feed(rest);
-                if self.awaiting_prompt && self.prompt_break_seen && self.terminal.at_prompt() {
-                    // The shell has drawn its next prompt: input starts here.
-                    let (col, row) = self.terminal.cursor_position();
-                    self.prompt = Some(PromptAnchor { col, row });
-                    self.awaiting_prompt = false;
+                if let Some(command) = output.command {
+                    self.remember(command, cx);
                 }
             }
             SessionEvent::Closed { exit_status } => {
@@ -778,24 +902,25 @@ impl SessionView {
         }
     }
 
-    /// Runs output through the terminal, answering its queries.
-    fn feed(&mut self, bytes: &[u8]) {
-        for effect in self.terminal.advance(bytes) {
-            match effect {
-                Effect::Reply(reply) => {
-                    if let (Some(input), Some(shell)) = (&self.input, self.shell) {
-                        input.write(shell, reply);
-                    }
+    /// Acts on what output asked of the terminal: answers its queries,
+    /// takes a title, notes the bell.
+    fn apply(&mut self, effect: Effect) {
+        match effect {
+            Effect::Reply(reply) => {
+                if let (Some(input), Some(shell)) = (&self.input, self.shell) {
+                    input.write(shell, reply);
                 }
-                Effect::Title(title) => {
-                    self.title = title
-                        .map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect())
-                        .filter(|t: &String| !t.trim().is_empty())
-                        .map(SharedString::from);
-                }
-                // Only worth showing for a tab that isn't being looked at.
-                Effect::Bell => self.bell = !self.was_focused,
             }
+            Effect::Title(title) => {
+                self.title = title
+                    .map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect())
+                    .filter(|t: &String| !t.trim().is_empty())
+                    .map(SharedString::from);
+            }
+            // Only worth showing for a tab that isn't being looked at.
+            Effect::Bell => self.bell = !self.focused,
+            // The prompt reads shell-integration marks as output passes.
+            Effect::Shell { .. } => {}
         }
     }
 
@@ -824,8 +949,26 @@ impl SessionView {
         self.marked.as_deref()
     }
 
-    pub(super) fn focus_handle_ref(&self) -> &FocusHandle {
+    pub(crate) fn focus_handle_ref(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// Whether the keyboard is in this pane (or nowhere), so a new question
+    /// may take it. A pane in another tab mustn't: keys meant for the tab
+    /// in use would answer it unseen.
+    fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return true;
+        };
+        let panel = |focus: Option<FocusHandle>| {
+            focus.is_some_and(|focus| focus.contains_focused(window, cx))
+        };
+        focused == self.focus
+            || focused == self.prompt_focus
+            || focused == Focusable::focus_handle(self, cx)
+            || self.focus.contains_focused(window, cx)
+            || panel(self.files.as_ref().map(|p| p.focus_handle(cx)))
+            || panel(self.agent.as_ref().map(|p| p.focus_handle(cx)))
     }
 
     fn secret_input(
@@ -1020,12 +1163,22 @@ impl SessionView {
         if m.platform {
             return;
         }
+        // Ctrl+Space opens the completion list at a prompt.
+        if keystroke.key == "space"
+            && m.control
+            && !m.alt
+            && !m.shift
+            && self.request_completions(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         let plain = !m.control && !m.alt && !m.shift && !m.function;
         if plain && self.menu_key(&keystroke.key, cx) {
             cx.stop_propagation();
             return;
         }
-        self.track_prompt(&keystroke.key, m.control, cx);
+        self.track_prompt(&keystroke.key, m.control);
         let mods = Mods {
             ctrl: m.control,
             alt: m.alt,
@@ -1079,90 +1232,21 @@ impl SessionView {
     }
 
     /// Notes where the command starts before the first key at a prompt, and
-    /// records the command when Enter runs it.
-    fn track_prompt(&mut self, key: &str, ctrl: bool, _: &mut Context<Self>) {
-        if !matches!(self.phase, Phase::Running) || !self.terminal.at_prompt() {
-            self.prompt = None;
-            return;
-        }
-        if self.prompt.is_none() && !self.awaiting_prompt {
-            let (col, row) = self.terminal.cursor_position();
-            self.prompt = Some(PromptAnchor { col, row });
-        }
-        match (key, ctrl) {
-            ("enter", false) => {
-                if self.prompt.is_some() {
-                    self.pending_command = self.prompt;
-                }
-                self.await_next_prompt();
-            }
-            ("c" | "d", true) => self.await_next_prompt(),
-            _ => {}
-        }
-    }
-
-    fn await_next_prompt(&mut self) {
-        self.prompt = None;
-        self.menu = None;
-        self.dismissed = None;
-        self.awaiting_prompt = true;
-        self.prompt_break_seen = false;
-    }
-
-    /// The whole command on the prompt line at `anchor`, if it's still where
-    /// the cursor is and fits on one line.
-    fn command_on(&self, anchor: PromptAnchor) -> Option<String> {
-        let (_, row) = self.terminal.cursor_position();
-        if row != anchor.row {
-            return None;
-        }
-        let line = self
-            .terminal
-            .row_text(anchor.row, anchor.col, self.terminal.size().cols);
-        let command = termon_suggest::command_at_prompt(&line);
-        (!command.is_empty()).then(|| command.to_owned())
-    }
-
-    /// What's typed between the prompt and the cursor, when the cursor is at
-    /// the end of it.
-    fn prompt_input(&self) -> Option<String> {
-        let anchor = self.prompt?;
-        if !self.terminal.at_prompt() || self.terminal.display_offset() != 0 {
-            return None;
-        }
-        let (col, row) = self.terminal.cursor_position();
-        if row != anchor.row || col < anchor.col {
-            return None;
-        }
-        let after = self.terminal.row_text(row, col, col.saturating_add(1));
-        if !after.trim().is_empty() {
-            return None;
-        }
-        Some(self.terminal.row_text(row, anchor.col, col))
+    /// that a command runs when Enter is pressed.
+    fn track_prompt(&mut self, key: &str, ctrl: bool) {
+        let running = matches!(self.phase, Phase::Running);
+        self.prompt.key(&self.terminal, running, key, ctrl);
     }
 
     fn remember(&mut self, command: String, cx: &mut Context<Self>) {
-        if !self.suggestions_enabled(cx) || !termon_suggest::should_record(&command) {
+        if !self.suggestions_enabled(cx) {
             return;
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        match self
-            .history
-            .iter_mut()
-            .find(|e| e.this_host && e.command == command)
-        {
-            Some(entry) => {
-                entry.uses = entry.uses.saturating_add(1);
-                entry.last_used = now;
-            }
-            None => self.history.push(HistoryEntry {
-                command: command.clone(),
-                uses: 1,
-                last_used: now,
-                this_host: true,
-            }),
+        if !self.prompt.remember(&command, now) {
+            return;
         }
         let task = crate::core(cx).history().record(self.host, &command);
         cx.background_spawn(async move {
@@ -1173,106 +1257,71 @@ impl SessionView {
         .detach();
     }
 
-    /// Recomputes the menu for what's on the prompt line now.
-    fn refresh_menu(&mut self, cx: &App) {
-        if !matches!(self.phase, Phase::Running) || !self.suggestions_enabled(cx) {
-            self.menu = None;
-            return;
+    /// Recomputes the menu for what's on the prompt line now, fetches what
+    /// it needs from the server, and types the integration hook if it's
+    /// waiting for a prompt.
+    fn refresh_completion(&mut self, cx: &mut Context<Self>) {
+        let enabled = matches!(self.phase, Phase::Running) && self.suggestions_enabled(cx);
+        let on_demand = terminal_settings(cx).suggestions_on_demand;
+        self.prompt.set_on_demand(on_demand);
+        let engine = super::completion_engine(cx);
+        let fetch = self.prompt.refresh(&self.terminal, enabled, &engine);
+        if !fetch.is_empty() {
+            self.fetch(fetch, cx);
         }
-        if !self.terminal.at_prompt() {
-            // A command is running: its prompt is gone.
-            self.prompt = None;
+        // A new list shows once typing pauses, so it doesn't flicker while
+        // you type quickly.
+        match self.prompt.menu() {
+            Some(menu) if !menu.open && !on_demand => {
+                let pending = self.reveal.as_ref().map(|(input, _)| input);
+                if pending != Some(&menu.input) {
+                    let input = menu.input.clone();
+                    let task = cx.spawn({
+                        let input = input.clone();
+                        async move |this, cx| {
+                            cx.background_executor().timer(MENU_DELAY).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.prompt.reveal(&input);
+                                this.reveal = None;
+                                cx.notify();
+                            });
+                        }
+                    });
+                    self.reveal = Some((input, task));
+                }
+            }
+            _ => self.reveal = None,
         }
-        let Some(input) = self.prompt_input() else {
-            self.menu = None;
-            return;
-        };
-        if self.dismissed.as_deref() == Some(input.as_str()) {
-            self.menu = None;
-            return;
+        if enabled {
+            self.type_hook(cx);
         }
-        self.dismissed = None;
-        if self.menu.as_ref().is_some_and(|menu| menu.input == input) {
-            return;
-        }
-        let screen = self.terminal.visible_text();
-        let items = termon_suggest::suggest(&input, &self.history, &screen);
-        if items.is_empty() {
-            self.menu = None;
-            return;
-        }
-        let anchor = self.prompt.unwrap_or(PromptAnchor { col: 0, row: 0 });
-        let word_start = input
-            .rfind(char::is_whitespace)
-            .map_or(0, |i| input[..=i].chars().count());
-        let col = if items[0].kind == SuggestionKind::History {
-            anchor.col
-        } else {
-            anchor.col + word_start as u16
-        };
-        self.menu = Some(Menu {
-            input,
-            items,
-            selected: 0,
-            chosen: false,
-            col,
-            row: anchor.row,
-        });
+        cx.notify();
+    }
+
+    /// The grey hint after the cursor.
+    pub(super) fn ghost(&self) -> Option<&str> {
+        self.prompt.ghost()
     }
 
     /// Handles a key aimed at the open menu. `false` lets it go to the shell.
     fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        let Some(menu) = &mut self.menu else {
-            return false;
-        };
-        let count = menu.items.len();
-        match key {
-            "tab" | "right" => {
-                let selected = menu.selected;
-                self.accept(selected, false, cx);
-            }
-            "enter" if menu.chosen => {
-                let selected = menu.selected;
-                self.accept(selected, true, cx);
-            }
-            "down" => {
-                menu.selected = (menu.selected + 1) % count;
-                menu.chosen = true;
-            }
-            "up" => {
-                menu.selected = (menu.selected + count - 1) % count;
-                menu.chosen = true;
-            }
-            "escape" => {
-                self.dismissed = Some(menu.input.clone());
-                self.menu = None;
-            }
-            _ => return false,
+        let action = self.prompt.menu_key(key);
+        self.menu_action(action, cx)
+    }
+
+    /// Carries out what the menu made of a key or click; `false` if nothing.
+    fn menu_action(&mut self, action: MenuKey, cx: &mut Context<Self>) -> bool {
+        match action {
+            MenuKey::Pass => return false,
+            MenuKey::Changed => {}
+            MenuKey::Type(bytes) => self.send(bytes, cx),
         }
         cx.notify();
         true
     }
 
-    /// Types the rest of item `index`, and runs the line if `run`.
-    fn accept(&mut self, index: usize, run: bool, cx: &mut Context<Self>) {
-        let Some(menu) = self.menu.take() else {
-            return;
-        };
-        let Some(item) = menu.items.get(index) else {
-            return;
-        };
-        let mut bytes = item.insert.clone().into_bytes();
-        if run {
-            // Read back from the screen like a typed command.
-            self.pending_command = self.prompt;
-            self.await_next_prompt();
-            bytes.push(b'\r');
-        }
-        self.send(bytes, cx);
-    }
-
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.menu.as_ref()?;
+        let menu = self.prompt.menu().filter(|m| m.open)?;
         let layout = self.layout?;
         let design = crate::theme::colors::colors(cx);
         let theme = cx.theme();
@@ -1290,25 +1339,37 @@ impl SessionView {
                 gpui_kit::Anchor::BottomLeft,
             )
         };
-        let typed = menu.input.len();
         let mono = theme.mono_font_family.clone();
-        let items = menu.items.iter().enumerate().map(|(i, item)| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let items = menu.shown().map(|(i, item)| {
             let selected = i == menu.selected;
-            // History lines show what was typed dimmed; words show whole.
-            let (head, tail) = match item.kind {
-                SuggestionKind::History => (
-                    item.label[..typed.min(item.label.len())].to_owned(),
-                    item.insert.clone(),
-                ),
-                _ => (
-                    item.label[..item.label.len() - item.insert.len()].to_owned(),
-                    item.insert.clone(),
-                ),
+            let line = item.kind == SuggestionKind::History && item.label.contains(' ');
+            // Matched letters stand out on a word; on a history line, what
+            // was typed is dimmed so the rest stands out.
+            let emphasis = if line {
+                gpui_kit::HighlightStyle {
+                    color: Some(theme.muted_foreground),
+                    ..Default::default()
+                }
+            } else {
+                gpui_kit::HighlightStyle {
+                    color: Some(design.fg),
+                    font_weight: Some(gpui_kit::FontWeight::MEDIUM),
+                    ..Default::default()
+                }
             };
-            let kind = match item.kind {
-                SuggestionKind::History => "history",
-                SuggestionKind::Command => "command",
-                SuggestionKind::Screen => "on screen",
+            let label = gpui_kit::StyledText::new(item.label.clone())
+                .with_highlights(char_ranges(&item.label, &item.matched).map(|r| (r, emphasis)));
+            let detail = item_detail(item, now);
+            // A line that's hard to undo is marked, and says why.
+            let (icon, tint) = match item.risk {
+                Some(_) => (
+                    Icon::new(gpui_kit::assets::IconName::TriangleAlert),
+                    design.danger,
+                ),
+                None => (Icon::new(kind_icon(item.kind)), theme.muted_foreground),
             };
             h_flex()
                 .id(("completion-item", i))
@@ -1322,24 +1383,48 @@ impl SessionView {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.accept(i, false, cx);
+                        let action = this.prompt.accept(i, false);
+                        this.menu_action(action, cx);
                     }),
                 )
                 .child(
                     h_flex()
                         .min_w_0()
+                        .flex_none()
+                        .gap_2()
                         .overflow_hidden()
-                        .child(div().text_color(theme.muted_foreground).child(head))
-                        .child(div().child(tail)),
+                        .child(icon.xsmall().text_color(tint))
+                        .child(label),
                 )
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(kind),
+                        .text_color(tint)
+                        .child(detail),
                 )
         });
+        // The highlighted item's whole description, when the row cuts it.
+        let preview = menu
+            .items
+            .get(menu.selected)
+            .filter(|item| row_cut_off(item, now))
+            .and_then(|item| item.description.clone());
+        let count = menu.items.len();
+        let mut hint = String::from("Tab to complete · ↑↓ to choose");
+        if menu.ghost.is_some() {
+            hint.push_str(" · → takes the hint");
+        }
+        hint.push_str(" · Esc to close");
+        if let Some(risk) = menu.items.get(menu.selected).and_then(|i| i.risk) {
+            hint = format!("{risk}: Enter only types it · Tab to complete · Esc to close");
+        }
+        if count > super::prompt::VISIBLE {
+            hint = format!("{} of {count} · {hint}", menu.selected + 1);
+        }
         let list = crate::theme::components::menu_surface(cx)
             .id("completion-menu")
             .test_support()
@@ -1353,13 +1438,28 @@ impl SessionView {
             .font_family(mono)
             .text_sm()
             .children(items)
+            .when_some(preview, |this, preview| {
+                this.child(
+                    div()
+                        .id("completion-preview")
+                        .px_2()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(design.fg_2)
+                        .child(preview),
+                )
+            })
             .child(
                 div()
                     .px_2()
                     .pt_1()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Tab to complete · ↑↓ to choose · Esc to close"),
+                    // One line: it widens the menu, and is cut at its widest.
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(hint),
             );
         Some(
             gpui_kit::deferred(
@@ -1374,15 +1474,30 @@ impl SessionView {
         )
     }
 
+    /// Opens the completion list, if at a prompt with suggestions on.
+    fn request_completions(&mut self, cx: &mut Context<Self>) -> bool {
+        let asked = matches!(self.phase, Phase::Running)
+            && self.suggestions_enabled(cx)
+            && self.prompt.request(&self.terminal);
+        if asked {
+            self.refresh_completion(cx);
+        }
+        asked
+    }
+
+    fn show_completions(&mut self, _: &ShowCompletions, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_completions(cx);
+    }
+
     fn tab(&mut self, _: &TerminalTab, _: &mut Window, cx: &mut Context<Self>) {
         if !self.menu_key("tab", cx) {
-            self.track_prompt("tab", false, cx);
+            self.track_prompt("tab", false);
             self.send(b"\t".to_vec(), cx);
         }
     }
 
     fn back_tab(&mut self, _: &TerminalBackTab, _: &mut Window, cx: &mut Context<Self>) {
-        self.track_prompt("tab", false, cx);
+        self.track_prompt("tab", false);
         self.send(b"\x1b[Z".to_vec(), cx);
     }
 
@@ -1611,133 +1726,6 @@ impl SessionView {
         self.zoom(0, window, cx);
     }
 
-    fn open_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        let input = match &self.find {
-            Some(input) => input.clone(),
-            None => {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
-                self._subscriptions.push(cx.subscribe_in(
-                    &input,
-                    window,
-                    |this, input, event: &InputEvent, _, cx| match event {
-                        // Typing searches again from the newest output.
-                        InputEvent::Change => {
-                            let query = input.read(cx).value().to_string();
-                            this.find_step(&query, true, cx);
-                        }
-                        InputEvent::PressEnter { shift, .. } => {
-                            let query = input.read(cx).value().to_string();
-                            this.find_step(&query, !shift, cx);
-                        }
-                        _ => {}
-                    },
-                ));
-                self.find = Some(input.clone());
-                input
-            }
-        };
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
-        cx.notify();
-    }
-
-    /// Enter: the next older match; Shift+Enter: the next newer one.
-    fn find_step(&mut self, query: &str, older: bool, cx: &mut Context<Self>) {
-        let found = self.terminal.find(query, older);
-        self.find_missed = !query.is_empty() && !found;
-        cx.notify();
-    }
-
-    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find = None;
-        self.find_missed = false;
-        self.terminal.end_find();
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    fn render_find(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let input = self.find.as_ref()?;
-        let c = crate::theme::colors::colors(cx);
-        let query_empty = input.read(cx).value().is_empty();
-        let step =
-            |id: &'static str, icon: gpui_kit::assets::IconName, older: bool, tip: &'static str| {
-                let input = input.clone();
-                Button::new(id)
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(icon))
-                    .tooltip(tip)
-                    .disabled(query_empty)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let query = input.read(cx).value().to_string();
-                        this.find_step(&query, older, cx);
-                    }))
-            };
-        Some(
-            crate::theme::components::menu_surface(cx)
-                .id("find-bar")
-                .test_support()
-                .absolute()
-                .top(px(8.))
-                .right(px(16.))
-                .flex()
-                .items_center()
-                .gap_1()
-                .p_1()
-                .w(px(340.))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.close_find(window, cx);
-                    }
-                }))
-                .child(
-                    div().flex_1().min_w_0().child(
-                        crate::theme::components::text_input(input, cx)
-                            .small()
-                            .prefix(
-                                Icon::new(gpui_kit::assets::IconName::Search).text_color(c.muted),
-                            ),
-                    ),
-                )
-                .when(self.find_missed, |this| {
-                    this.child(
-                        div()
-                            .id("find-missed")
-                            .test_support()
-                            .flex_none()
-                            .text_size(crate::theme::tokens::TEXT_MICRO)
-                            .text_color(c.muted)
-                            .child("No matches"),
-                    )
-                })
-                .child(step(
-                    "find-older",
-                    gpui_kit::assets::IconName::ChevronUp,
-                    true,
-                    "Older match (Enter)",
-                ))
-                .child(step(
-                    "find-newer",
-                    gpui_kit::assets::IconName::ChevronDown,
-                    false,
-                    "Newer match (Shift+Enter)",
-                ))
-                .child(
-                    Button::new("find-close")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(gpui_kit::assets::IconName::X))
-                        .tooltip("Close (Esc)")
-                        .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.terminal.select_all();
         cx.notify();
@@ -1776,17 +1764,8 @@ impl SessionView {
 
     // ---- rendering ------------------------------------------------------
 
-    fn render_terminal(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_terminal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        if focused != self.was_focused {
-            self.was_focused = focused;
-            if let Some(report) = self.terminal.focus_report(focused) {
-                self.write_raw(report.to_vec());
-            }
-            if focused {
-                self.bell = false;
-            }
-        }
         div()
             .id("terminal")
             .test_support()
@@ -1799,6 +1778,7 @@ impl SessionView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::tab))
+            .on_action(cx.listener(Self::show_completions))
             .on_action(cx.listener(Self::back_tab))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))
@@ -1824,6 +1804,11 @@ impl SessionView {
                 } else {
                     "Show Files"
                 };
+                let agent = if self.agent_shown {
+                    "Hide AI"
+                } else {
+                    "Ask AI…"
+                };
                 move |menu, _, _| {
                     menu.action_context(focus.clone())
                         .menu_with_disabled("Copy", Box::new(Copy), !has_selection)
@@ -1833,6 +1818,23 @@ impl SessionView {
                         .menu("Find…", Box::new(Find))
                         .menu(files, Box::new(ToggleFiles))
                         .menu("Files Only", Box::new(ShowFilesOnly))
+                        .menu(agent, Box::new(ToggleAgent))
+                        .menu(
+                            if has_selection {
+                                "Explain This"
+                            } else {
+                                "Explain the Screen"
+                            },
+                            Box::new(ExplainThis),
+                        )
+                        .menu(
+                            if has_selection {
+                                "Fix This Error"
+                            } else {
+                                "Fix the Error on Screen"
+                            },
+                            Box::new(FixThis),
+                        )
                         .separator()
                         .menu("Split Right", Box::new(crate::panes::SplitRight))
                         .menu("Split Down", Box::new(crate::panes::SplitDown))
@@ -1851,481 +1853,62 @@ impl SessionView {
                 }
             })
     }
+}
 
-    fn card(&self, cx: &App) -> gpui_kit::Div {
-        let theme = cx.theme();
-        v_flex()
-            .w(px(440.))
-            .max_w_full()
-            .gap_4()
-            .p_6()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .shadow_lg()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(crate::os::host_tile(self.os, false, true, cx))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .child(div().font_medium().child(self.name.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.target_label()),
-                            ),
-                    ),
-            )
-    }
-
-    fn target_label(&self) -> String {
-        let (host, port) = &self.address;
-        if *port == 22 {
-            host.clone()
-        } else {
-            format!("{host}:{port}")
+/// What tests read of a pane.
+#[cfg(test)]
+impl SessionView {
+    /// What the status bar shows: CPU, disk and traffic figures as text.
+    pub(crate) fn stats_text(&self) -> Option<[String; 4]> {
+        match &self.stats {
+            super::stats::StatsState::Shown(stats) => Some([
+                stats.cpu.map(super::stats::percent).unwrap_or_default(),
+                stats
+                    .disk
+                    .map(|d| super::stats::percent(d.percent()))
+                    .unwrap_or_default(),
+                stats
+                    .traffic
+                    .map(|t| super::stats::rate(t.received))
+                    .unwrap_or_default(),
+                stats
+                    .traffic
+                    .map(|t| super::stats::rate(t.sent))
+                    .unwrap_or_default(),
+            ]),
+            _ => None,
         }
     }
 
-    fn render_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
-        let mono = theme.mono_font_family.clone();
-        let card = match &self.phase {
-            Phase::Idle | Phase::Running | Phase::Reconnecting { .. } | Phase::Closed { .. } => {
-                return None;
-            }
-            Phase::Connecting(stage) => self
-                .card(cx)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(Spinner::new().small())
-                        .child(stage_label(*stage)),
-                )
-                .child(
-                    h_flex().justify_end().child(
-                        Button::new("session-cancel")
-                            .outline()
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                    ),
-                ),
-            Phase::TrustKey { key, .. } => {
-                // `SHA256:abc…` shows its algorithm on the label line, so the
-                // digest itself fits on one line.
-                let hash = key.fingerprint.split_once(':');
-                self.card(cx)
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(div().font_medium().child("Is this the right server?"))
-                            .child(div().text_sm().text_color(muted).child(
-                                "This is the first connection to this address, so its identity \
-                             can’t be checked automatically. Compare the fingerprint with the \
-                             one your server administrator gave you.",
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .p_3()
-                            .rounded(theme.radius)
-                            .bg(theme.muted)
-                            .child(div().text_xs().text_color(muted).child(match &hash {
-                                Some((alg, _)) => format!("{} · {alg}", key.algorithm),
-                                None => key.algorithm.clone(),
-                            }))
-                            .child(
-                                div()
-                                    .id("session-fingerprint")
-                                    .test_support()
-                                    .text_sm()
-                                    .font_family(mono)
-                                    .child(match &hash {
-                                        Some((_, digest)) => digest.to_string(),
-                                        None => key.fingerprint.clone(),
-                                    }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("session-reject")
-                                    .outline()
-                                    .small()
-                                    .label("Cancel")
-                                    .track_focus(&self.prompt_focus)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.answer_host_key(false, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("session-trust")
-                                    .primary()
-                                    .small()
-                                    .label("Trust and connect")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.answer_host_key(true, window, cx)
-                                    })),
-                            ),
-                    )
-            }
-            Phase::Secret { request, input, .. } => {
-                let (title, label) = match request {
-                    SecretRequest::Password { user, retry, .. } => {
-                        if *retry {
-                            (
-                                "Wrong password. Try again.".to_owned(),
-                                format!("Password for {user}"),
-                            )
-                        } else {
-                            (format!("Sign in as {user}"), "Password".to_owned())
-                        }
-                    }
-                    SecretRequest::Passphrase { key_name, retry } => (
-                        if *retry {
-                            "Wrong passphrase. Try again."
-                        } else {
-                            "Key passphrase"
-                        }
-                        .to_owned(),
-                        format!("Passphrase for “{key_name}”"),
-                    ),
-                };
-                self.card(cx)
-                    .child(div().font_medium().child(title))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_sm().text_color(muted).child(label))
-                            .child(Input::new(input).id("session-secret").mask_toggle()),
-                    )
-                    .child(self.prompt_buttons(cx))
-            }
-            Phase::Challenge {
-                name,
-                instructions,
-                fields,
-                ..
-            } => {
-                let mut card = self
-                    .card(cx)
-                    .child(div().font_medium().child(if name.is_empty() {
-                        "The server asks:".to_owned()
-                    } else {
-                        name.clone()
-                    }));
-                if !instructions.is_empty() {
-                    card = card.child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(instructions.clone()),
-                    );
-                }
-                for (i, (field, input)) in fields.iter().enumerate() {
-                    card = card.child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(field.label.trim().to_owned()),
-                            )
-                            .child(Input::new(input).id(("session-challenge", i))),
-                    );
-                }
-                card.child(self.prompt_buttons(cx))
-            }
-            Phase::Failed(failure) => self.render_failure(failure, window, cx),
-        };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.background.opacity(0.72))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        if matches!(this.phase, Phase::TrustKey { .. }) {
-                            this.answer_host_key(false, window, cx);
-                        } else {
-                            this.cancel_prompt(cx);
-                        }
-                    }
-                }))
-                .child(card)
-                .into_any_element(),
-        )
+    pub(crate) fn agent_transcript(&self, cx: &App) -> Vec<String> {
+        self.agent
+            .as_ref()
+            .map(|panel| panel.read(cx).transcript())
+            .unwrap_or_default()
     }
 
-    fn prompt_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .justify_end()
-            .gap_2()
-            .child(
-                Button::new("session-prompt-cancel")
-                    .outline()
-                    .small()
-                    .label("Cancel")
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_prompt(cx))),
-            )
-            .child(
-                Button::new("session-prompt-submit")
-                    .primary()
-                    .small()
-                    .label("Continue")
-                    .on_click(cx.listener(|this, _, window, cx| this.submit_prompt(window, cx))),
-            )
+    pub(crate) fn agent_panel(&self) -> Option<Entity<AgentPanel>> {
+        self.agent.clone()
     }
 
-    fn render_failure(
-        &self,
-        failure: &SessionFailure,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Div {
-        let theme = cx.theme();
-        let (muted, danger, mono) = (
-            theme.muted_foreground,
-            theme.danger,
-            theme.mono_font_family.clone(),
-        );
-        let mismatch = matches!(
-            failure,
-            SessionFailure::Ssh(SshError::HostKeyMismatch { .. })
-        );
-        let title = match failure {
-            SessionFailure::Ssh(SshError::HostKeyMismatch { .. }) => "The host key has changed",
-            SessionFailure::Ssh(SshError::HostKeyRejected) => "Host key not trusted",
-            SessionFailure::Ssh(SshError::AuthFailed { .. }) => "Couldn’t sign in",
-            SessionFailure::Ssh(SshError::Cancelled) => "Connection cancelled",
-            _ => "Couldn’t connect",
-        };
-        let mut card = self.card(cx).child(
-            h_flex()
-                .gap_2()
-                .text_color(if mismatch { danger } else { theme.foreground })
-                .child(Icon::new(gpui_kit::assets::IconName::TriangleAlert).small())
-                .child(div().font_medium().child(title)),
-        );
-        if let SessionFailure::Ssh(SshError::HostKeyMismatch { expected, actual }) = failure {
-            card = card
-                .child(div().text_sm().text_color(muted).child(
-                    "The server presented a different key than the one you trusted. This \
-                     happens when a server is reinstalled, but it can also mean someone is \
-                     intercepting the connection. Termon won’t connect until the saved key \
-                     is removed.",
-                ))
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .text_xs()
-                        .font_family(mono)
-                        .child(div().text_color(muted).child(format!("Saved  {expected}")))
-                        .child(
-                            div()
-                                .id("session-new-fingerprint")
-                                .child(format!("Now    {actual}")),
-                        ),
-                );
-        } else {
-            card = card.child(
-                div()
-                    .id("session-error")
-                    .test_support()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(failure.to_string()),
-            );
-        }
-        let can_retry = failure.can_retry();
-        card.child(
-            h_flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("session-close")
-                        .outline()
-                        .small()
-                        .label("Close")
-                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                )
-                .when(mismatch, |this| {
-                    this.child(
-                        Button::new("session-forget-key")
-                            .danger()
-                            .small()
-                            .label("Remove saved key…")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.forget_host_key(window, cx)),
-                            ),
-                    )
-                })
-                .when(
-                    can_retry
-                        || matches!(
-                            failure,
-                            SessionFailure::Ssh(SshError::Cancelled | SshError::HostKeyRejected)
-                        ),
-                    |this| {
-                        this.child(
-                            Button::new("session-retry")
-                                .primary()
-                                .small()
-                                .label("Try again")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.reconnect(window, cx)),
-                                ),
-                        )
-                    },
-                ),
-        )
+    /// The thread's title and settings, and whether the panel fills the tab.
+    pub(crate) fn agent_header(&self, cx: &App) -> (String, Vec<(String, String)>, bool) {
+        let (title, options) = self
+            .agent
+            .as_ref()
+            .map(|panel| panel.read(cx).header_state())
+            .unwrap_or_default();
+        (title, options, self.agent_wide)
     }
 
-    fn render_reconnect_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let Phase::Reconnecting {
-            reason,
-            attempt,
-            retry_at,
-            stage,
-        } = &self.phase
-        else {
-            return None;
-        };
-        let theme = cx.theme();
-        let lost = if reason.is_empty() {
-            "Connection lost".to_owned()
-        } else {
-            format!("Connection lost: {reason}")
-        };
-        let status = match (retry_at, stage) {
-            (Some(at), _) => {
-                let secs = at
-                    .saturating_duration_since(Instant::now())
-                    .as_secs_f32()
-                    .ceil();
-                format!("{lost}. Retrying in {secs:.0}s (attempt {})", attempt + 1)
-            }
-            (None, Some(stage)) => format!("Reconnecting. {}", stage_label(*stage)),
-            (None, None) => format!("{lost}. Reconnecting…"),
-        };
-        Some(
-            h_flex()
-                .id("session-reconnecting")
-                .test_support()
-                .flex_none()
-                .justify_between()
-                .gap_3()
-                .px_3()
-                .py_1p5()
-                .border_t_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .min_w_0()
-                        .child(Spinner::new().small())
-                        .child(div().truncate().child(status)),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_2()
-                        .when(retry_at.is_some(), |this| {
-                            this.child(
-                                Button::new("session-reconnect-now")
-                                    .small()
-                                    .primary()
-                                    .label("Reconnect now")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reconnect_now(cx))),
-                            )
-                        })
-                        .child(
-                            Button::new("session-reconnect-close")
-                                .small()
-                                .ghost()
-                                .label("Close")
-                                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                        ),
-                ),
-        )
+    /// The detail panel under the stats bar is open.
+    pub(crate) fn stats_open(&self) -> bool {
+        self.stats_open
     }
 
-    fn render_ended_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (text, action) = match self.phase {
-            Phase::Idle => ("Not connected".to_owned(), "Connect"),
-            Phase::Closed {
-                exit_status: Some(0) | None,
-            } => ("Session ended".to_owned(), "Reconnect"),
-            Phase::Closed {
-                exit_status: Some(code),
-            } => (format!("Session ended (exit status {code})"), "Reconnect"),
-            _ => return None,
-        };
-        let theme = cx.theme();
-        Some(
-            h_flex()
-                .id("session-ended")
-                .flex_none()
-                .justify_between()
-                .px_3()
-                .py_1p5()
-                .border_t_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(text)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new(if self.is_idle() {
-                                "session-connect"
-                            } else {
-                                "session-reconnect"
-                            })
-                            .small()
-                            .primary()
-                            .label(action)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    if this.is_idle() {
-                                        this.start(window, cx)
-                                    } else {
-                                        this.reconnect(window, cx)
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            Button::new("session-close-tab")
-                                .small()
-                                .ghost()
-                                .label("Close")
-                                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                        ),
-                ),
-        )
+    /// The visible terminal text.
+    pub(crate) fn visible_text(&self) -> String {
+        self.terminal.visible_text()
     }
 }
 
@@ -2336,19 +1919,19 @@ fn output_len(event: &SessionEvent) -> usize {
     }
 }
 
-fn stage_label(stage: Stage) -> &'static str {
-    match stage {
-        Stage::Resolving => "Looking up the address…",
-        Stage::Connecting => "Connecting…",
-        Stage::Handshake => "Securing the connection…",
-        Stage::Authenticating => "Signing in…",
-        Stage::OpeningShell => "Starting the shell…",
-    }
-}
-
 impl Focusable for SessionView {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    /// Where the keyboard goes when the tab is shown: the open question,
+    /// if there is one, or the terminal.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.phase {
+            Phase::TrustKey { .. } => self.prompt_focus.clone(),
+            Phase::Secret { input, .. } => input.read(cx).focus_handle(cx),
+            Phase::Challenge { fields, .. } => match fields.first() {
+                Some((_, input)) => input.read(cx).focus_handle(cx),
+                None => self.focus.clone(),
+            },
+            _ => self.focus.clone(),
+        }
     }
 }
 
@@ -2367,6 +1950,12 @@ impl Render for SessionView {
         let menu = self.render_menu(cx);
         let find = self.render_find(cx);
         let files = self.files.clone().filter(|_| self.files_shown);
+        let agent = self
+            .agent
+            .clone()
+            .filter(|_| self.agent_shown && !self.files_only());
+        let agent_wide = agent.is_some() && self.agent_wide;
+        let files = files.filter(|_| !agent_wide);
         let stats_visible =
             self.stats_shown && self.shell.is_some() && !self.files_only() && ended.is_none();
         let toggle = cx.listener(|this, _: &gpui_kit::ClickEvent, _, cx| {
@@ -2383,24 +1972,71 @@ impl Render for SessionView {
             });
             super::stats::render_detail(self.stats.shown(), &self.stats_history, close, cx)
         });
+        // The bottom bar: the server's stats, and Ask AI.
+        let bottom = (!self.files_only() && ended.is_none()).then(|| {
+            let theme = cx.theme();
+            let (border, bar_bg) = (theme.border, theme.background);
+            let shown = self.agent_shown;
+            h_flex()
+                .id("session-bottom-bar")
+                .flex_none()
+                .w_full()
+                .child(div().flex_1().min_w_0().children(stats))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .h(px(24.))
+                        .px_1()
+                        .border_t_1()
+                        .border_color(border)
+                        .bg(bar_bg)
+                        .child(
+                            Button::new("session-ask-ai")
+                                .ghost()
+                                .xsmall()
+                                .selected(shown)
+                                .icon(Icon::new(gpui_kit::assets::IconName::Sparkles))
+                                .label("Ask AI")
+                                .tooltip(crate::actions::with_keys(
+                                    "Ask AI about this server",
+                                    "⌘⇧I",
+                                    "Ctrl+Shift+I",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_agent(&ToggleAgent, window, cx)
+                                })),
+                        ),
+                )
+        });
         v_flex()
             .size_full()
             .relative()
             .bg(background)
             .on_action(cx.listener(Self::toggle_files))
+            .on_action(cx.listener(Self::toggle_agent))
+            .on_action(cx.listener(Self::explain_this))
+            .on_action(cx.listener(Self::fix_this))
             .on_action(cx.listener(Self::files_only_action))
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(!self.files_only(), |this| {
+                    .when(!self.files_only() && !agent_wide, |this| {
                         this.child(div().flex_1().min_w_0().h_full().flex().child(terminal))
                     })
-                    .children(files),
+                    // Cached: output in the terminal leaves them as drawn.
+                    .children(files.map(|panel| {
+                        let style = panel.read(cx).cached_style();
+                        panel.cached(style)
+                    }))
+                    .children(agent.map(|panel| {
+                        let style = panel.read(cx).cached_style();
+                        panel.cached(style)
+                    })),
             )
             .children(stats_detail)
-            .children(stats)
+            .children(bottom)
             .children(ended)
             .children(overlay)
             .children(menu)
@@ -2410,6 +2046,9 @@ impl Render for SessionView {
 
 /// Half a blink cycle, as in Terminal.app.
 const BLINK: Duration = Duration::from_millis(530);
+
+/// How long typing must pause before a new completion list shows.
+const MENU_DELAY: Duration = Duration::from_millis(80);
 
 fn terminal_settings(cx: &App) -> termon_settings::TerminalSettings {
     crate::settings::SettingsModel::global(cx)
@@ -2480,7 +2119,7 @@ impl gpui_kit::EntityInputHandler for SessionView {
             cx.notify();
             return;
         }
-        self.track_prompt(text, false, cx);
+        self.track_prompt(text, false);
         let bytes = encode_key(Key::Text(text), Mods::default(), self.terminal.app_cursor())
             .unwrap_or_else(|| text.as_bytes().to_vec());
         self.send(bytes, cx);
@@ -2527,5 +2166,183 @@ impl gpui_kit::EntityInputHandler for SessionView {
 
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
         matches!(self.phase, Phase::Running) && self.input.is_some()
+    }
+}
+
+/// What a completion is, when it has no description.
+fn kind_name(kind: SuggestionKind) -> &'static str {
+    match kind {
+        SuggestionKind::History => "history",
+        SuggestionKind::Command => "command",
+        SuggestionKind::Subcommand => "subcommand",
+        SuggestionKind::Option => "option",
+        SuggestionKind::Value => "value",
+        SuggestionKind::Folder => "folder",
+        SuggestionKind::File => "file",
+        SuggestionKind::Screen => "on screen",
+    }
+}
+
+fn kind_icon(kind: SuggestionKind) -> gpui_kit::assets::IconName {
+    use gpui_kit::assets::IconName as Lucide;
+    match kind {
+        SuggestionKind::History => Lucide::Clock,
+        SuggestionKind::Command => Lucide::SquareTerminal,
+        SuggestionKind::Subcommand => Lucide::CornerDownRight,
+        SuggestionKind::Option => Lucide::Flag,
+        SuggestionKind::Value => Lucide::Tag,
+        SuggestionKind::Folder => Lucide::Folder,
+        SuggestionKind::File => Lucide::File,
+        SuggestionKind::Screen => Lucide::Monitor,
+    }
+}
+
+/// The right-hand text: what it is, and how often and when it was used
+/// here before (`nginx.service  web server · 3×`, `git push  5× · 2h ago`).
+fn item_detail(item: &termon_suggest::Item, now: i64) -> String {
+    let about = item
+        .description
+        .clone()
+        .unwrap_or_else(|| kind_name(item.kind).to_owned());
+    match item.used {
+        Some(used) if item.kind == SuggestionKind::History && item.label.contains(' ') => {
+            let when = format!("{}× · {}", used.uses, ago(now - used.last_used));
+            match item.risk {
+                Some(risk) => format!("{risk} · {when}"),
+                None => when,
+            }
+        }
+        Some(used) => format!("{about} · {}×", used.uses),
+        None => about,
+    }
+}
+
+/// Characters a menu row shows at the menu's widest (560 px of small
+/// mono text, less the icon and gaps), a little under, so a row near the
+/// edge still gets its preview.
+const ROW_CHARS: usize = 58;
+
+/// Whether the row for `item` is too long to show its whole detail.
+fn row_cut_off(item: &termon_suggest::Item, now: i64) -> bool {
+    item.label.chars().count() + item_detail(item, now).chars().count() > ROW_CHARS
+}
+
+/// `5m ago`, `3h ago`, `2d ago`.
+fn ago(seconds: i64) -> String {
+    match seconds.max(0) {
+        s if s < 60 => "just now".into(),
+        s if s < 3_600 => format!("{}m ago", s / 60),
+        s if s < 86_400 => format!("{}h ago", s / 3_600),
+        s => format!("{}d ago", s / 86_400),
+    }
+}
+
+/// Byte ranges of `text` covering the characters at `chars` (indices).
+fn char_ranges<'a>(
+    text: &'a str,
+    chars: &'a [usize],
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    text.char_indices()
+        .enumerate()
+        .filter(|(i, _)| chars.contains(i))
+        .map(|(_, (at, c))| at..at + c.len_utf8())
+}
+
+#[cfg(test)]
+mod menu_text_tests {
+    use super::*;
+
+    #[test]
+    fn matched_letters_become_byte_ranges() {
+        let ranges: Vec<_> = char_ranges("cherry-pick", &[0, 1, 7]).collect();
+        assert_eq!(ranges, [0..1, 1..2, 7..8]);
+        // Multi-byte characters keep their whole bytes.
+        let ranges: Vec<_> = char_ranges("é-ö", &[2]).collect();
+        assert_eq!(ranges.first(), Some(&(3..5)));
+    }
+
+    #[test]
+    fn details_say_how_often_and_when() {
+        assert_eq!(ago(30), "just now");
+        assert_eq!(ago(300), "5m ago");
+        assert_eq!(ago(7_200), "2h ago");
+        assert_eq!(ago(3 * 86_400), "3d ago");
+        let engine = termon_suggest::Engine::default();
+        let history = [termon_core::HistoryEntry {
+            command: "systemctl restart nginx".into(),
+            uses: 4,
+            last_used: 1_000,
+            this_host: true,
+        }];
+        let got = engine.complete(&termon_suggest::Request {
+            input: "systemctl res",
+            after: "",
+            dialect: termon_suggest::Dialect::Bash,
+            cwd: None,
+            home: None,
+            history: &history,
+            screen: "",
+            data: &termon_suggest::NoData,
+        });
+        assert_eq!(item_detail(&got.items[0], 1_000 + 7_200), "4× · 2h ago");
+        let word = got.items.iter().find(|i| i.label == "restart").unwrap();
+        assert_eq!(item_detail(word, 0), "Restart units · 4×");
+    }
+
+    #[test]
+    fn a_risky_line_says_why_first() {
+        let engine = termon_suggest::Engine::default();
+        let history = [termon_core::HistoryEntry {
+            command: "rm -rf build".into(),
+            uses: 2,
+            last_used: 0,
+            this_host: true,
+        }];
+        let got = engine.complete(&termon_suggest::Request {
+            input: "rm -",
+            after: "",
+            dialect: termon_suggest::Dialect::Bash,
+            cwd: None,
+            home: None,
+            history: &history,
+            screen: "",
+            data: &termon_suggest::NoData,
+        });
+        assert_eq!(
+            item_detail(&got.items[0], 60),
+            "deletes recursively · 2× · 1m ago"
+        );
+    }
+
+    #[test]
+    fn only_cut_off_rows_get_a_preview() {
+        let engine = termon_suggest::Engine::default();
+        let got = engine.complete(&termon_suggest::Request {
+            input: "git chec",
+            after: "",
+            dialect: termon_suggest::Dialect::Bash,
+            cwd: None,
+            home: None,
+            history: &[],
+            screen: "",
+            data: &termon_suggest::NoData,
+        });
+        let item = |label: &str, description: &str| {
+            let mut item = got.items[0].clone();
+            item.label = label.into();
+            item.description = Some(description.into());
+            item
+        };
+        assert!(!row_cut_off(
+            &item("ssh.socket", "OpenBSD Secure Shell server socket"),
+            0
+        ));
+        assert!(row_cut_off(
+            &item(
+                "snapd.snap-repair.service",
+                "Automatically fetch and run repair assertions"
+            ),
+            0
+        ));
     }
 }

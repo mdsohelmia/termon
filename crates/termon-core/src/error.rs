@@ -47,6 +47,18 @@ pub enum CoreError {
     /// An OpenSSH file couldn't be read.
     #[error("{0}")]
     Import(String),
+    /// Claude couldn't draft a snippet.
+    #[error("{0}")]
+    Draft(String),
+    /// `npx` isn't on the tool `PATH`, so the adapter can't be fetched.
+    #[error(
+        "Node.js wasn’t found (npx is missing). Install Node.js 22 or later, or set the \
+         adapter path in Settings → AI agent."
+    )]
+    NodeMissing,
+    /// The AI agent couldn't start or open a session.
+    #[error("{0}")]
+    Agent(#[from] termon_agent::AgentError),
 }
 
 impl From<StorageError> for CoreError {

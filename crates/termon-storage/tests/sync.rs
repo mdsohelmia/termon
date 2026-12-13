@@ -2,7 +2,7 @@
 
 use termon_hosts::{AuthMethod, HostDraft, HostGroup};
 use termon_storage::{
-    Database, DeletedRecord, GroupRecord, KnownHost, SyncApply, SyncState, SyncedHost,
+    Database, DeletedRecord, KnownHost, RecordKind, StoredGroup, SyncApply, SyncState, SyncedHost,
 };
 use time::macros::datetime;
 use uuid::Uuid;
@@ -33,15 +33,15 @@ async fn deletions_are_remembered_and_cleared_when_a_record_returns() {
     db.hosts().delete_host(host.id).await.unwrap();
     db.hosts().delete_group(group.id).await.unwrap();
     let mut gone = db.sync().deletions().await.unwrap();
-    gone.sort_by(|a, b| a.kind.cmp(&b.kind));
+    gone.sort_by_key(|d| d.kind.as_key());
     assert_eq!(gone.len(), 2);
     assert_eq!(
-        (gone[0].kind.as_str(), gone[0].id),
-        ("group", group.id.as_uuid())
+        (gone[0].kind, gone[0].id),
+        (RecordKind::Group, group.id.as_uuid())
     );
     assert_eq!(
-        (gone[1].kind.as_str(), gone[1].id),
-        ("host", host.id.as_uuid())
+        (gone[1].kind, gone[1].id),
+        (RecordKind::Host, host.id.as_uuid())
     );
 
     // A newer edit from another device brings the host back: no tombstone.
@@ -59,7 +59,7 @@ async fn deletions_are_remembered_and_cleared_when_a_record_returns() {
         .unwrap();
     let gone = db.sync().deletions().await.unwrap();
     assert_eq!(gone.len(), 1);
-    assert_eq!(gone[0].kind, "group");
+    assert_eq!(gone[0].kind, RecordKind::Group);
 }
 
 #[tokio::test]
@@ -78,15 +78,21 @@ async fn a_merge_keeps_local_fields_times_and_saved_host_keys() {
         .await
         .unwrap();
 
-    let group = GroupRecord {
+    let group = StoredGroup {
         id: termon_hosts::GroupId::from_uuid(Uuid::now_v7()),
         name: "staging".into(),
         created_at: datetime!(2026-12-11 07:00 UTC),
         updated_at: datetime!(2026-12-11 07:00 UTC),
     };
-    let mut edited = draft("web (renamed)");
-    edited.group_id = Some(group.id);
-    edited.tags = vec!["edge".into()];
+    let edited = HostDraft {
+        name: "web (renamed)".into(),
+        hostname: "10.0.0.1".into(),
+        group_id: Some(group.id),
+        tags: "edge".into(),
+        ..HostDraft::default()
+    }
+    .validate()
+    .unwrap();
     let key = |host: &str, public_key: &str| KnownHost {
         host: host.into(),
         port: 22,
@@ -98,7 +104,7 @@ async fn a_merge_keeps_local_fields_times_and_saved_host_keys() {
     db.sync()
         .apply(&SyncApply {
             deletions: vec![DeletedRecord {
-                kind: "host".into(),
+                kind: RecordKind::Host,
                 id: doomed.id.as_uuid(),
                 deleted_at: datetime!(2026-12-11 10:00 UTC),
             }],

@@ -2,10 +2,18 @@
 
 use std::collections::HashSet;
 
-use termon_snippets::{Snippet, SnippetDraft, SnippetId, ValidatedSnippet};
+use termon_snippets::{Pack, Snippet, SnippetDraft, SnippetId, ValidatedSnippet};
 use termon_storage::SnippetRepository;
 
 use crate::{AppCore, CoreError, HostService};
+
+/// What adding a library pack did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackAdded {
+    pub added: usize,
+    /// Already saved under the same name (any case): left as they are.
+    pub skipped: usize,
+}
 
 #[derive(Clone)]
 pub struct SnippetService {
@@ -47,6 +55,38 @@ impl SnippetService {
                 }
                 None => Ok(repo.create(&input).await?),
             }
+        })
+    }
+
+    /// Saves the pack's snippets that aren't saved yet (by name, any
+    /// case); the user's own versions are never replaced.
+    pub fn add_pack(
+        &self,
+        pack: &Pack,
+    ) -> impl Future<Output = Result<PackAdded, CoreError>> + use<> {
+        let repo = self.repo.clone();
+        let drafts: Vec<SnippetDraft> = pack.drafts().collect();
+        self.core.run(async move {
+            let mut names: HashSet<String> = repo
+                .list()
+                .await?
+                .into_iter()
+                .map(|s| s.name.to_lowercase())
+                .collect();
+            let mut added = PackAdded {
+                added: 0,
+                skipped: 0,
+            };
+            for draft in drafts {
+                if !names.insert(draft.name.to_lowercase()) {
+                    added.skipped += 1;
+                    continue;
+                }
+                let input = draft.validate().map_err(CoreError::InvalidSnippet)?;
+                repo.create(&input).await?;
+                added.added += 1;
+            }
+            Ok(added)
         })
     }
 

@@ -94,10 +94,9 @@ impl KeyRepository {
     /// Saves key metadata. Fails with [`StorageError::DuplicateKey`] if the
     /// same key (by fingerprint) is already saved.
     pub async fn create_key(&self, key: &NewKey) -> Result<SshKey> {
-        if let Some(existing) = self.find_by_fingerprint(&key.fingerprint).await? {
-            return Err(StorageError::DuplicateKey(existing.name));
-        }
-        sqlx::query(
+        // The unique index on the fingerprint decides, so two at once can't
+        // both win.
+        let inserted = sqlx::query(
             "INSERT INTO ssh_keys (id, name, algorithm, fingerprint, public_key, encrypted, \
              passphrase_saved, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
@@ -110,7 +109,15 @@ impl KeyRepository {
         .bind(key.passphrase_saved)
         .bind(sql::format_time(sql::now())?)
         .execute(&self.pool)
-        .await?;
+        .await;
+        if let Err(error) = inserted {
+            if sql::is_unique_violation(&error)
+                && let Some(existing) = self.find_by_fingerprint(&key.fingerprint).await?
+            {
+                return Err(StorageError::DuplicateKey(existing.name));
+            }
+            return Err(error.into());
+        }
         self.get_key(key.id).await
     }
 
@@ -120,9 +127,7 @@ impl KeyRepository {
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::NotFound("key"));
-        }
+        sql::affected(result, "key")?;
         self.get_key(id).await
     }
 
@@ -133,9 +138,6 @@ impl KeyRepository {
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::NotFound("key"));
-        }
-        Ok(())
+        sql::affected(result, "key")
     }
 }

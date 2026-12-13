@@ -10,9 +10,11 @@ mod import;
 mod page;
 pub(crate) mod store;
 
-use gpui_kit::component::{WindowExt as _, button::ButtonVariant, notification::Notification};
+use gpui_kit::component::{WindowExt as _, button::ButtonVariant};
 use gpui_kit::{App, SharedString, Window};
 use termon_hosts::{GroupId, HostId};
+
+use crate::feedback::report_err;
 
 pub(crate) use form::{HostFormMode, open_host_sheet, open_host_sheet_with};
 pub(crate) use group_form::open_group_dialog;
@@ -20,7 +22,7 @@ pub(crate) use import::open_openssh_import;
 #[cfg(test)]
 pub(crate) use import::open_openssh_import_from;
 pub(crate) use page::HostsPage;
-pub(crate) use store::{HostStore, LoadState};
+pub(crate) use store::{HostStore, HostStoreEvent};
 
 /// Which hosts a page shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,26 +78,13 @@ pub(crate) fn init(cx: &mut App) {
     }
 }
 
-fn notify_error(window: &mut Window, cx: &mut App, message: String) {
-    window.push_notification(Notification::error(message), cx);
-}
-
 pub(crate) fn edit_host(id: HostId, window: &mut Window, cx: &mut App) {
     open_host_sheet(HostFormMode::Edit(id), window, cx);
 }
 
 pub(crate) fn duplicate_host(id: HostId, window: &mut Window, cx: &mut App) {
     let task = HostStore::global(cx).update(cx, |store, cx| store.duplicate(id, cx));
-    window
-        .spawn(cx, async move |cx| {
-            if let Err(error) = task.await {
-                cx.update(|window, cx| {
-                    notify_error(window, cx, format!("Couldn’t duplicate the host. {error}"))
-                })
-                .ok();
-            }
-        })
-        .detach();
+    report_err(task, "duplicate the host", window, cx);
 }
 
 pub(crate) fn toggle_favorite(id: HostId, window: &mut Window, cx: &mut App) {
@@ -104,16 +93,7 @@ pub(crate) fn toggle_favorite(id: HostId, window: &mut Window, cx: &mut App) {
         return;
     };
     let task = store.update(cx, |store, cx| store.set_favorite(id, favorite, cx));
-    window
-        .spawn(cx, async move |cx| {
-            if let Err(error) = task.await {
-                cx.update(|window, cx| {
-                    notify_error(window, cx, format!("Couldn’t update the host. {error}"))
-                })
-                .ok();
-            }
-        })
-        .detach();
+    report_err(task, "update the host", window, cx);
 }
 
 /// Asks for confirmation, then deletes. Deleting is irreversible, so it uses
@@ -139,16 +119,7 @@ pub(crate) fn confirm_delete_host(id: HostId, window: &mut Window, cx: &mut App)
                     window.close_sheet(cx);
                 }
                 let task = HostStore::global(cx).update(cx, |store, cx| store.delete(id, cx));
-                window
-                    .spawn(cx, async move |cx| {
-                        if let Err(error) = task.await {
-                            cx.update(|window, cx| {
-                                notify_error(window, cx, format!("Couldn’t delete the host. {error}"))
-                            })
-                            .ok();
-                        }
-                    })
-                    .detach();
+                report_err(task, "delete the host", window, cx);
                 true
             })
     });
@@ -171,20 +142,7 @@ pub(crate) fn confirm_delete_group(
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, window, cx| {
                 let task = HostStore::global(cx).update(cx, |store, cx| store.delete_group(id, cx));
-                window
-                    .spawn(cx, async move |cx| {
-                        if let Err(error) = task.await {
-                            cx.update(|window, cx| {
-                                notify_error(
-                                    window,
-                                    cx,
-                                    format!("Couldn’t delete the group. {error}"),
-                                )
-                            })
-                            .ok();
-                        }
-                    })
-                    .detach();
+                report_err(task, "delete the group", window, cx);
                 true
             })
     });

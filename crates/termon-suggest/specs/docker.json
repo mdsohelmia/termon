@@ -1,0 +1,154 @@
+[
+  {
+    "name": "docker",
+    "description": "Containers",
+    "options": [
+      { "name": ["-H", "--host"], "description": "The daemon socket", "args": { "name": "host" }, "persistent": false },
+      { "name": "--context", "description": "The context to use", "args": { "name": "context" } },
+      { "name": ["-v", "--version"], "description": "Print the version" }
+    ],
+    "subcommands": [
+      { "name": "build", "description": "Build an image",
+        "options": [
+          { "name": ["-t", "--tag"], "description": "Name and tag", "args": { "name": "name:tag" } },
+          { "name": ["-f", "--file"], "description": "The Dockerfile", "args": { "name": "file", "template": "files" } },
+          { "name": "--no-cache", "description": "Don't use the cache" },
+          { "name": "--build-arg", "description": "A build-time variable", "args": { "name": "name=value" }, "repeatable": true },
+          { "name": "--target", "description": "The stage to build", "args": { "name": "stage" } },
+          { "name": "--platform", "description": "Target platform", "args": { "name": "platform", "suggestions": ["linux/amd64", "linux/arm64"] } }
+        ],
+        "args": { "name": "context", "template": "folders" } },
+      { "name": "compose", "description": "Multi-container apps",
+        "options": [
+          { "name": ["-f", "--file"], "description": "The compose file", "args": { "name": "file", "template": "files" }, "persistent": true, "repeatable": true },
+          { "name": ["-p", "--project-name"], "description": "The project name", "args": { "name": "name" }, "persistent": true },
+          { "name": "--profile", "description": "Enable a profile", "args": { "name": "profile" }, "persistent": true, "repeatable": true }
+        ],
+        "subcommands": [
+          { "name": "build", "description": "Build services", "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+          { "name": "config", "description": "Show the resolved config", "options": [{ "name": "--services", "description": "Only service names" }], "args": [] },
+          { "name": "down", "description": "Stop and remove", "options": [{ "name": ["-v", "--volumes"], "description": "Remove volumes too" }, { "name": "--remove-orphans", "description": "Remove undeclared containers" }], "args": [] },
+          { "name": "exec", "description": "Run a command in a service", "options": [{ "name": "-T", "description": "No TTY" }, { "name": ["-u", "--user"], "description": "As this user", "args": { "name": "user" } }], "args": [{ "name": "service", "generators": ["compose-services"] }, { "name": "command", "command": true }] },
+          { "name": "logs", "description": "Show output", "options": [{ "name": ["-f", "--follow"], "description": "Follow" }, { "name": ["-n", "--tail"], "description": "Lines from the end", "args": { "name": "lines" } }], "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+          { "name": "ps", "description": "List containers", "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+          { "name": "pull", "description": "Pull images", "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+          { "name": "restart", "description": "Restart services", "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+          { "name": "run", "description": "Run a one-off command", "options": [{ "name": "--rm", "description": "Remove it after" }], "args": [{ "name": "service", "generators": ["compose-services"] }, { "name": "command", "command": true, "optional": true }] },
+          { "name": "start", "description": "Start services", "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+          { "name": "stop", "description": "Stop services", "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+          { "name": "up", "description": "Create and start", "options": [{ "name": ["-d", "--detach"], "description": "In the background" }, { "name": "--build", "description": "Build first" }, { "name": "--force-recreate", "description": "Recreate containers" }, { "name": "--remove-orphans", "description": "Remove undeclared containers" }], "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } }
+        ],
+        "args": [] },
+      { "name": "container", "description": "Manage containers",
+        "subcommands": [
+          { "name": "ls", "description": "List containers", "options": [{ "name": ["-a", "--all"], "description": "Stopped ones too" }], "args": [] },
+          { "name": "prune", "description": "Remove stopped containers", "args": [] },
+          { "name": "inspect", "description": "Details", "args": { "name": "container", "generators": ["docker-containers"], "variadic": true } },
+          { "name": "rm", "description": "Remove", "args": { "name": "container", "generators": ["docker-containers"], "variadic": true } }
+        ],
+        "args": [] },
+      { "name": "cp", "description": "Copy files to or from a container", "args": [{ "name": "source", "template": "files", "generators": ["docker-containers"] }, { "name": "destination", "template": "files", "generators": ["docker-containers"] }] },
+      { "name": "exec", "description": "Run a command in a container",
+        "options": [
+          { "name": ["-i", "--interactive"], "description": "Keep stdin open" },
+          { "name": ["-t", "--tty"], "description": "Allocate a TTY" },
+          { "name": ["-u", "--user"], "description": "As this user", "args": { "name": "user" } },
+          { "name": ["-w", "--workdir"], "description": "In this folder", "args": { "name": "dir" } },
+          { "name": ["-e", "--env"], "description": "Set a variable", "args": { "name": "name=value" }, "repeatable": true }
+        ],
+        "args": [{ "name": "container", "generators": ["docker-containers"] }, { "name": "command", "command": true }] },
+      { "name": "image", "description": "Manage images",
+        "subcommands": [
+          { "name": "ls", "description": "List images", "args": [] },
+          { "name": "prune", "description": "Remove unused images", "options": [{ "name": ["-a", "--all"], "description": "Not just dangling ones" }], "args": [] },
+          { "name": "rm", "description": "Remove images", "args": { "name": "image", "generators": ["docker-images"], "variadic": true } },
+          { "name": "inspect", "description": "Details", "args": { "name": "image", "generators": ["docker-images"], "variadic": true } }
+        ],
+        "args": [] },
+      { "name": "images", "description": "List images", "options": [{ "name": ["-a", "--all"], "description": "Intermediate ones too" }], "args": [] },
+      { "name": "inspect", "description": "Low-level details", "args": { "name": "object", "generators": ["docker-containers", "docker-images"], "variadic": true } },
+      { "name": "kill", "description": "Kill containers", "args": { "name": "container", "generators": ["docker-containers"], "variadic": true } },
+      { "name": "logs", "description": "Show a container's output",
+        "options": [
+          { "name": ["-f", "--follow"], "description": "Follow" },
+          { "name": ["-n", "--tail"], "description": "Lines from the end", "args": { "name": "lines" } },
+          { "name": ["-t", "--timestamps"], "description": "Show timestamps" },
+          { "name": "--since", "description": "Since a time", "args": { "name": "time" } }
+        ],
+        "args": { "name": "container", "generators": ["docker-containers"] } },
+      { "name": "network", "description": "Manage networks",
+        "subcommands": [
+          { "name": "ls", "description": "List networks", "args": [] },
+          { "name": "create", "description": "Create a network", "args": { "name": "name" } },
+          { "name": "inspect", "description": "Details", "args": { "name": "network", "generators": ["docker-networks"], "variadic": true } },
+          { "name": "rm", "description": "Remove networks", "args": { "name": "network", "generators": ["docker-networks"], "variadic": true } },
+          { "name": "connect", "description": "Connect a container", "args": [{ "name": "network", "generators": ["docker-networks"] }, { "name": "container", "generators": ["docker-containers"] }] },
+          { "name": "disconnect", "description": "Disconnect a container", "args": [{ "name": "network", "generators": ["docker-networks"] }, { "name": "container", "generators": ["docker-containers"] }] }
+        ],
+        "args": [] },
+      { "name": "ps", "description": "List containers",
+        "options": [
+          { "name": ["-a", "--all"], "description": "Stopped ones too" },
+          { "name": ["-q", "--quiet"], "description": "Only ids" },
+          { "name": "--format", "description": "Output template", "args": { "name": "template" } }
+        ],
+        "args": [] },
+      { "name": "pull", "description": "Download an image", "args": { "name": "image", "generators": ["docker-images"] } },
+      { "name": "push", "description": "Upload an image", "args": { "name": "image", "generators": ["docker-images"] } },
+      { "name": "restart", "description": "Restart containers", "args": { "name": "container", "generators": ["docker-containers"], "variadic": true } },
+      { "name": "rm", "description": "Remove containers", "options": [{ "name": ["-f", "--force"], "description": "Even running ones" }, { "name": ["-v", "--volumes"], "description": "Their volumes too" }], "args": { "name": "container", "generators": ["docker-containers"], "variadic": true } },
+      { "name": "rmi", "description": "Remove images", "options": [{ "name": ["-f", "--force"], "description": "Force" }], "args": { "name": "image", "generators": ["docker-images"], "variadic": true } },
+      { "name": "run", "description": "Run a new container",
+        "options": [
+          { "name": ["-d", "--detach"], "description": "In the background" },
+          { "name": ["-i", "--interactive"], "description": "Keep stdin open" },
+          { "name": ["-t", "--tty"], "description": "Allocate a TTY" },
+          { "name": "--rm", "description": "Remove it when it exits" },
+          { "name": "--name", "description": "Name it", "args": { "name": "name" } },
+          { "name": ["-p", "--publish"], "description": "Publish a port", "args": { "name": "host:container" }, "repeatable": true },
+          { "name": ["-v", "--volume"], "description": "Mount a volume", "args": { "name": "source:target", "generators": ["docker-volumes"] }, "repeatable": true },
+          { "name": ["-e", "--env"], "description": "Set a variable", "args": { "name": "name=value" }, "repeatable": true },
+          { "name": "--env-file", "description": "Read variables from a file", "args": { "name": "file", "template": "files" } },
+          { "name": "--network", "description": "Connect to a network", "args": { "name": "network", "generators": ["docker-networks"] } },
+          { "name": "--restart", "description": "Restart policy", "args": { "name": "policy", "suggestions": ["no", "always", "unless-stopped", "on-failure"] } },
+          { "name": ["-w", "--workdir"], "description": "Working folder", "args": { "name": "dir" } },
+          { "name": "--entrypoint", "description": "Override the entrypoint", "args": { "name": "command" } }
+        ],
+        "args": [{ "name": "image", "generators": ["docker-images"] }, { "name": "command", "command": true, "optional": true }] },
+      { "name": "start", "description": "Start containers", "options": [{ "name": ["-a", "--attach"], "description": "Attach output" }], "args": { "name": "container", "generators": ["docker-containers"], "variadic": true } },
+      { "name": "stats", "description": "Live resource use", "options": [{ "name": "--no-stream", "description": "Print once" }], "args": { "name": "container", "generators": ["docker-containers"], "variadic": true, "optional": true } },
+      { "name": "stop", "description": "Stop containers", "args": { "name": "container", "generators": ["docker-containers"], "variadic": true } },
+      { "name": "system", "description": "Docker itself",
+        "subcommands": [
+          { "name": "df", "description": "Disk use", "args": [] },
+          { "name": "info", "description": "System-wide information", "args": [] },
+          { "name": "prune", "description": "Remove unused data", "options": [{ "name": ["-a", "--all"], "description": "Unused images too" }, { "name": "--volumes", "description": "Volumes too" }], "args": [] }
+        ],
+        "args": [] },
+      { "name": "tag", "description": "Tag an image", "args": [{ "name": "source", "generators": ["docker-images"] }, { "name": "target" }] },
+      { "name": "volume", "description": "Manage volumes",
+        "subcommands": [
+          { "name": "ls", "description": "List volumes", "args": [] },
+          { "name": "create", "description": "Create a volume", "args": { "name": "name" } },
+          { "name": "inspect", "description": "Details", "args": { "name": "volume", "generators": ["docker-volumes"], "variadic": true } },
+          { "name": "rm", "description": "Remove volumes", "args": { "name": "volume", "generators": ["docker-volumes"], "variadic": true } },
+          { "name": "prune", "description": "Remove unused volumes", "args": [] }
+        ],
+        "args": [] }
+    ],
+    "args": []
+  },
+  {
+    "name": "docker-compose",
+    "description": "Multi-container apps (v1)",
+    "subcommands": [
+      { "name": "up", "description": "Create and start", "options": [{ "name": ["-d", "--detach"], "description": "In the background" }], "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+      { "name": "down", "description": "Stop and remove", "args": [] },
+      { "name": "logs", "description": "Show output", "options": [{ "name": ["-f", "--follow"], "description": "Follow" }], "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+      { "name": "ps", "description": "List containers", "args": [] },
+      { "name": "restart", "description": "Restart services", "args": { "name": "service", "generators": ["compose-services"], "variadic": true, "optional": true } },
+      { "name": "exec", "description": "Run a command in a service", "args": [{ "name": "service", "generators": ["compose-services"] }, { "name": "command", "command": true }] }
+    ],
+    "args": []
+  }
+]

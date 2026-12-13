@@ -92,6 +92,9 @@ pub struct TerminalSettings {
     /// Show the completion menu at shell prompts, and keep command history
     /// for it.
     pub suggestions: bool,
+    /// Open the completion menu only on Ctrl+Space (the grey hint still
+    /// shows as you type).
+    pub suggestions_on_demand: bool,
     /// Font family; `None` uses the theme's monospace font.
     pub font_family: Option<String>,
     /// Font size in points; `None` uses the theme's. See [`Self::font_size`].
@@ -105,6 +108,10 @@ pub struct TerminalSettings {
     /// Show the server's CPU, disk and network under the terminal (read by
     /// a fixed command on its own channel).
     pub server_stats: bool,
+    /// Type a short hook at the first prompt of Bash, Zsh and Fish so they
+    /// report their folder and where prompts start (OSC 7 and 133), for
+    /// exact completion. Off by default: it adds a line to the shell.
+    pub shell_integration: bool,
 }
 
 impl TerminalSettings {
@@ -129,12 +136,14 @@ impl Default for TerminalSettings {
     fn default() -> Self {
         Self {
             suggestions: true,
+            suggestions_on_demand: false,
             font_family: None,
             font_size: None,
             scrollback: Self::DEFAULT_SCROLLBACK,
             option_as_meta: false,
             copy_on_select: false,
             server_stats: true,
+            shell_integration: false,
         }
     }
 }
@@ -147,12 +156,111 @@ pub struct Settings {
     pub hosts: HostsSettings,
     pub terminal: TerminalSettings,
     pub layout: LayoutSettings,
+    pub agent: AgentSettings,
+}
+
+/// The AI agent (Claude Code over ACP; docs/AI_AGENT.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSettings {
+    /// Off until the user turns it on.
+    pub enabled: bool,
+    /// An installed `claude-agent-acp`; `None` runs the tested version
+    /// with `npx`.
+    pub adapter_path: Option<String>,
+    /// The user's own `claude` (`CLAUDE_CODE_EXECUTABLE`); `None` uses the
+    /// adapter's bundled one.
+    pub claude_path: Option<String>,
+    /// How a new thread starts.
+    pub mode: AgentMode,
+    /// Hosts with less than full access, by host id.
+    pub hosts: std::collections::BTreeMap<String, HostAccess>,
+    /// Fleet levels by lower-cased tag; a host's own entry wins.
+    pub tags: std::collections::BTreeMap<String, HostAccess>,
+    /// The user's own forbidden patterns for the fleet agent.
+    pub fleet_forbidden: Vec<String>,
+    /// The largest batch a fleet plan may change at once (after the canary).
+    pub fleet_max_batch: usize,
+    /// Seconds a plan waits after the canary before checking it again,
+    /// unless the plan sets its own.
+    pub fleet_canary_wait_secs: u64,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            adapter_path: None,
+            claude_path: None,
+            mode: AgentMode::AutoRead,
+            hosts: std::collections::BTreeMap::new(),
+            tags: std::collections::BTreeMap::new(),
+            fleet_forbidden: Vec::new(),
+            fleet_max_batch: 5,
+            fleet_canary_wait_secs: 60,
+        }
+    }
+}
+
+impl AgentSettings {
+    /// What the agent may do on the host with this id.
+    pub fn access(&self, host: &str) -> HostAccess {
+        self.hosts.get(host).copied().unwrap_or_default()
+    }
+
+    pub fn set_access(&mut self, host: &str, access: HostAccess) {
+        if access == HostAccess::Full {
+            self.hosts.remove(host);
+        } else {
+            self.hosts.insert(host.to_owned(), access);
+        }
+    }
+
+    pub fn tag_access(&self, tag: &str) -> HostAccess {
+        self.tags
+            .get(&tag.to_lowercase())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn set_tag_access(&mut self, tag: &str, access: HostAccess) {
+        let tag = tag.trim().to_lowercase();
+        if access == HostAccess::Full {
+            self.tags.remove(&tag);
+        } else {
+            self.tags.insert(tag, access);
+        }
+    }
+}
+
+/// How a new agent thread asks before acting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    /// Reads are allowed after the first approval; commands and writes ask.
+    #[default]
+    AutoRead,
+    /// Everything asks.
+    AskAll,
+}
+
+/// What the agent may do on one host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAccess {
+    /// Read, run and write, each as the thread's mode allows.
+    #[default]
+    Full,
+    /// Read files and folders only: no commands, no writes.
+    ReadOnly,
+    /// No agent on this host.
+    Off,
+    /// The fleet agent may act here without asking, inside the fleet's
+    /// limits. The per-tab agent treats it like `Full`.
+    Autonomous,
 }
 
 impl Settings {
-    /// Storage key of the settings document.
-    pub const STORAGE_KEY: &str = "app";
-
     pub fn to_json(&self) -> serde_json::Result<String> {
         serde_json::to_string(self)
     }
@@ -174,6 +282,20 @@ mod tests {
         assert_eq!(settings.terminal.scrollback(), 10_000);
         assert_eq!(settings.terminal.font_size(), None);
         assert!(!settings.terminal.option_as_meta);
+        assert!(!settings.terminal.shell_integration, "off unless turned on");
+        assert!(
+            !settings.terminal.suggestions_on_demand,
+            "the menu opens as you type"
+        );
+        assert!(
+            !settings.agent.enabled,
+            "the AI agent is off until turned on"
+        );
+        assert_eq!(settings.agent.mode, AgentMode::AutoRead);
+        assert!(
+            !settings.terminal.suggestions_on_demand,
+            "the menu opens as you type"
+        );
         let terminal = TerminalSettings {
             font_size: Some(200),
             scrollback: 5_000_000,
@@ -210,5 +332,51 @@ mod tests {
         );
         assert_eq!(settings.hosts.layout, HostLayout::Grid);
         assert_eq!(Settings::from_json("{}").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn fleet_levels_round_trip_and_old_settings_still_load() {
+        let mut settings = Settings::default();
+        settings.agent.set_tag_access("Web", HostAccess::Autonomous);
+        settings.agent.set_tag_access("db", HostAccess::Full);
+        settings.agent.fleet_forbidden = vec!["helm uninstall".into()];
+        settings.agent.fleet_max_batch = 3;
+        settings.agent.fleet_canary_wait_secs = 120;
+        assert_eq!(
+            settings.agent.tags.get("web"),
+            Some(&HostAccess::Autonomous)
+        );
+        assert!(
+            !settings.agent.tags.contains_key("db"),
+            "Full is the default"
+        );
+        let back = Settings::from_json(&settings.to_json().unwrap()).unwrap();
+        assert_eq!(back, settings);
+        let old = r#"{"agent":{"enabled":true,"hosts":{"x":"read_only"}}}"#;
+        let old = Settings::from_json(old).unwrap();
+        assert!(old.agent.tags.is_empty() && old.agent.fleet_forbidden.is_empty());
+        assert_eq!(old.agent.fleet_max_batch, 5);
+        assert_eq!(old.agent.fleet_canary_wait_secs, 60);
+    }
+
+    #[test]
+    fn host_access_is_kept_only_when_limited() {
+        let mut agent = AgentSettings::default();
+        assert_eq!(agent.access("h1"), HostAccess::Full);
+        agent.set_access("h1", HostAccess::ReadOnly);
+        agent.set_access("h2", HostAccess::Off);
+        let json = Settings {
+            agent: agent.clone(),
+            ..Settings::default()
+        }
+        .to_json()
+        .unwrap();
+        assert!(json.contains(r#""h1":"read_only""#) && json.contains(r#""h2":"off""#));
+        agent.set_access("h1", HostAccess::Full);
+        assert_eq!(
+            agent.hosts.len(),
+            1,
+            "full access is the default, not stored"
+        );
     }
 }

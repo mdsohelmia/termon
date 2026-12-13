@@ -11,6 +11,52 @@ use tracing::debug;
 
 use crate::{client::Client, error::SshError};
 
+/// A channel's write half that ends the command when dropped before
+/// [`CloseOnDrop::finished`]: russh's `Channel` doesn't, so a command given
+/// up on would otherwise keep running on the server. It asks the server to
+/// signal the command (TERM, then KILL) and closes the channel. Best
+/// effort: many servers ignore signal requests, and closing the channel
+/// doesn't always end what the command started.
+struct CloseOnDrop(Option<russh::ChannelWriteHalf<Msg>>);
+
+impl CloseOnDrop {
+    fn new(channel: Channel<Msg>) -> (russh::ChannelReadHalf, Self) {
+        let (read, write) = channel.split();
+        (read, Self(Some(write)))
+    }
+
+    fn writer(&mut self) -> &russh::ChannelWriteHalf<Msg> {
+        self.0.as_ref().expect("present until finished")
+    }
+
+    /// The server closed the channel: nothing to do on drop.
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+/// How long a command given up on gets between TERM and KILL.
+const SIGNAL_GRACE: Duration = Duration::from_millis(100);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let Some(write) = self.0.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    let _ = write.signal(russh::Sig::TERM).await;
+                    tokio::time::sleep(SIGNAL_GRACE).await;
+                    let _ = write.signal(russh::Sig::KILL).await;
+                    let _ = write.close().await;
+                });
+            }
+            Err(_) => debug!("command channel dropped outside a runtime"),
+        }
+    }
+}
+
 /// Requested terminal type. The Termon terminal implements it.
 pub const TERM: &str = "xterm-256color";
 
@@ -113,17 +159,22 @@ impl Connection {
                 &modes,
             )
             .await?;
-        await_reply(&mut channel).await?;
+        if self.forward_agent {
+            channel.agent_forward(true).await?;
+        }
+        // Sent without waiting, as OpenSSH does: the replies come back in
+        // order, one round trip for all of them.
+        channel.request_shell(true).await?;
+        let mut early = Vec::new();
+        await_reply_keeping(&mut channel, &mut early).await?;
         if self.forward_agent {
             // A server that doesn't allow it says no; the shell opens anyway.
-            channel.agent_forward(true).await?;
-            if let Err(error) = await_reply(&mut channel).await {
+            if let Err(error) = await_reply_keeping(&mut channel, &mut early).await {
                 debug!(%error, "the server declined agent forwarding");
             }
         }
-        channel.request_shell(true).await?;
-        await_reply(&mut channel).await?;
-        Ok(Shell::spawn(channel))
+        await_reply_keeping(&mut channel, &mut early).await?;
+        Ok(Shell::spawn(channel, early))
     }
 
     /// Opens the server's SFTP subsystem and returns its byte stream, for
@@ -147,24 +198,34 @@ impl Connection {
         Ok(channel.into_stream())
     }
 
-    /// Runs a fixed `command` without a terminal and collects at most `limit`
-    /// bytes of stdout. Never pass user input here. Callers bound the time
-    /// with their own timeout.
+    /// Runs `command` without a terminal on a channel of its own and
+    /// collects at most `limit` bytes of stdout and stderr together. Only
+    /// fixed commands, or ones the user approved, belong here: the server's
+    /// shell interprets it. Callers bound the time with their own timeout:
+    /// dropping the future asks the server to end the command and closes
+    /// its channel.
     pub async fn run_command(
         &self,
         command: &str,
         limit: usize,
     ) -> Result<CommandOutput, SshError> {
-        let mut channel = self.handle().channel_open_session().await?;
-        channel.exec(true, command).await?;
+        let channel = self.handle().channel_open_session().await?;
+        let (mut channel, mut closer) = CloseOnDrop::new(channel);
+        closer.writer().exec(true, command).await?;
         let mut output = CommandOutput::default();
+        let keep = |into: &mut Vec<u8>, data: &[u8], used: usize, truncated: &mut bool| {
+            let room = limit.saturating_sub(used);
+            *truncated |= data.len() > room;
+            into.extend_from_slice(&data[..data.len().min(room)]);
+        };
         while let Some(msg) = channel.wait().await {
+            let used = output.stdout.len() + output.stderr.len();
             match msg {
                 ChannelMsg::Data { data } => {
-                    let room = limit.saturating_sub(output.stdout.len());
-                    output
-                        .stdout
-                        .extend_from_slice(&data[..data.len().min(room)]);
+                    keep(&mut output.stdout, &data, used, &mut output.truncated)
+                }
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    keep(&mut output.stderr, &data, used, &mut output.truncated)
                 }
                 ChannelMsg::ExitStatus { exit_status } => output.status = Some(exit_status),
                 ChannelMsg::Failure => return Err(SshError::ChannelRefused),
@@ -172,6 +233,7 @@ impl Connection {
                 _ => {}
             }
         }
+        closer.finished();
         Ok(output)
     }
 
@@ -201,17 +263,48 @@ impl Connection {
 pub struct CommandOutput {
     pub status: Option<u32>,
     pub stdout: Vec<u8>,
+    /// What the command wrote to stderr, within the same limit as stdout.
+    pub stderr: Vec<u8>,
+    /// Output was dropped because stdout and stderr together passed the limit.
+    pub truncated: bool,
 }
 
 /// Waits for the server's answer to a request sent with `want_reply`.
 async fn await_reply(channel: &mut Channel<Msg>) -> Result<(), SshError> {
+    await_reply_keeping(channel, &mut Vec::new()).await
+}
+
+/// Output kept while a shell's requests are answered. A server that
+/// sends more before saying yes isn't behaving like a shell.
+const EARLY_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+/// [`await_reply`], keeping output that arrives before the reply (at most
+/// [`EARLY_OUTPUT_LIMIT`] in all).
+async fn await_reply_keeping(
+    channel: &mut Channel<Msg>,
+    early: &mut Vec<Vec<u8>>,
+) -> Result<(), SshError> {
+    let mut kept: usize = early.iter().map(Vec::len).sum();
     loop {
         match channel.wait().await {
+            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                kept += data.len();
+                if kept > EARLY_OUTPUT_LIMIT {
+                    return Err(SshError::Misbehaved(
+                        "too much output before the shell started",
+                    ));
+                }
+                early.push(data.to_vec());
+            }
             Some(ChannelMsg::Success) => return Ok(()),
             Some(ChannelMsg::Failure) => return Err(SshError::ChannelRefused),
-            Some(ChannelMsg::Close) | None => {
-                return Err(SshError::Disconnected("the channel closed".into()));
+            Some(ChannelMsg::Close) => {
+                return Err(SshError::Misbehaved(
+                    "it closed the channel without answering",
+                ));
             }
+            // The session ended: the connection itself is gone.
+            None => return Err(SshError::Disconnected("the connection closed".into())),
             Some(_) => {}
         }
     }
@@ -271,9 +364,14 @@ pub struct Shell {
 }
 
 impl Shell {
-    fn spawn(channel: Channel<Msg>) -> Self {
+    /// Starts pumping `channel`, after the output that came with its
+    /// replies.
+    fn spawn(channel: Channel<Msg>, early: Vec<Vec<u8>>) -> Self {
         let (in_tx, in_rx) = mpsc::channel(INPUT_QUEUE);
-        let (out_tx, out_rx) = mpsc::channel(OUTPUT_QUEUE);
+        let (out_tx, out_rx) = mpsc::channel(OUTPUT_QUEUE.max(early.len()));
+        for data in early {
+            let _ = out_tx.try_send(ShellOutput::Data(data));
+        }
         tokio::spawn(pump(channel, in_rx, out_tx));
         Self {
             writer: ShellWriter(in_tx),

@@ -1,8 +1,14 @@
 //! `{{name}}` and `{{name:default}}` in a snippet's body.
 //!
-//! Names are `[A-Za-z_][A-Za-z0-9_-]{0,31}`. The same name used twice is
+//! Names are `[A-Za-z_][A-Za-z0-9_-]{0,31}`; spaces around the name and the
+//! default are ignored (`{{ host }}`, `{{ port : 22 }}`). The same name used twice is
 //! asked for once. Text between `{{` and `}}` that isn't a valid placeholder
 //! is refused when saving, so a filled body never has surprises left in it.
+//!
+//! Go templates (`docker ps --format '{{.Names}}'`, `kubectl -o
+//! go-template`) are typed as they are: `{{` followed by `.` is never a
+//! placeholder, and `\{{` is a literal `{{` for any other template
+//! (`\{{range .items}}`); the backslash isn't typed.
 
 use thiserror::Error;
 
@@ -41,13 +47,28 @@ fn parse(body: &str) -> Result<Vec<Part<'_>>, String> {
     let mut parts = Vec::new();
     let mut rest = body;
     while let Some(start) = rest.find("{{") {
+        // `\{{`: a literal `{{`, without the backslash.
+        if rest[..start].ends_with('\\') {
+            parts.push(Part::Text(&rest[..start - 1]));
+            parts.push(Part::Text("{{"));
+            rest = &rest[start + 2..];
+            continue;
+        }
         parts.push(Part::Text(&rest[..start]));
         let after = &rest[start + 2..];
+        // `{{.Names}}`, `{{ .Status }}`: a Go template, typed as it is.
+        if after.trim_start().starts_with('.') {
+            let end = after.find("}}").map_or(after.len(), |end| end + 2);
+            parts.push(Part::Text(&rest[start..start + 2 + end]));
+            rest = &after[end..];
+            continue;
+        }
         let Some(end) = after.find("}}") else {
             return Err("Close each {{placeholder}} with }}.".into());
         };
         let inner = &after[..end];
         let (name, default) = inner.split_once(':').unwrap_or((inner, ""));
+        let (name, default) = (name.trim(), default.trim());
         if !valid_name(name) {
             return Err(format!(
                 "\"{{{{{inner}}}}}\" isn't a placeholder: use letters, digits, _ or -, starting with a letter."
@@ -75,6 +96,12 @@ fn valid_name(name: &str) -> bool {
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         && name.len() <= MAX_NAME_CHARS
+}
+
+/// What's wrong with `body`'s placeholders, said for the form; `None` when
+/// they're fine. The same check runs when saving.
+pub fn problem(body: &str) -> Option<String> {
+    check(body).err()
 }
 
 /// Whether `body`'s placeholders are well formed; the message is for the form.
@@ -135,8 +162,7 @@ mod tests {
 
     #[test]
     fn placeholders_are_found_once_with_their_first_default() {
-        let body = "tail -n {{lines:50}} {{path}} | grep {{ pattern }} {{lines:9}}";
-        assert!(check(body).is_err(), "spaces aren't allowed in names");
+        assert!(check("grep {{two words}}").is_err(), "spaces inside a name");
         let body = "tail -n {{lines:50}} {{path}} && echo {{lines}}";
         assert_eq!(
             placeholders(body),
@@ -155,6 +181,67 @@ mod tests {
         assert!(check("echo {{unclosed").is_err());
         assert!(check("echo {{1abc}}").is_err());
         assert!(check("echo '}}' {{ok_name-2:a b}}").is_ok());
+    }
+
+    #[test]
+    fn spaces_around_names_and_defaults_are_allowed() {
+        let body = "ssh {{ user : root }}@{{ host }} -p {{port: 22}}";
+        assert_eq!(check(body), Ok(()));
+        assert_eq!(
+            placeholders(body),
+            [
+                Placeholder {
+                    name: "user".into(),
+                    default: "root".into()
+                },
+                Placeholder {
+                    name: "host".into(),
+                    default: String::new()
+                },
+                Placeholder {
+                    name: "port".into(),
+                    default: "22".into()
+                },
+            ]
+        );
+        let filled = fill(body, |name| Some(format!("<{name}>"))).unwrap();
+        assert_eq!(filled, "ssh <user>@<host> -p <port>");
+    }
+
+    #[test]
+    fn problems_are_named_for_the_form() {
+        assert_eq!(problem("tail -n {{lines:100}} {{ path }}"), None);
+        assert_eq!(problem("ls"), None);
+        assert_eq!(
+            problem("echo {{unclosed").as_deref(),
+            Some("Close each {{placeholder}} with }}.")
+        );
+        assert!(problem("echo {{1abc}}").is_some());
+    }
+
+    #[test]
+    fn go_templates_are_typed_as_they_are() {
+        let body = "docker ps --format 'table {{.Names}}\t{{ .Status }}' -f name={{name}}";
+        assert_eq!(
+            placeholders(body),
+            [Placeholder {
+                name: "name".into(),
+                default: String::new()
+            }]
+        );
+        assert_eq!(
+            fill(body, |_| Some("web".into())).unwrap(),
+            "docker ps --format 'table {{.Names}}\t{{ .Status }}' -f name=web"
+        );
+        // Any other template: `\{{`, typed without the backslash.
+        let body =
+            r"kubectl get pods -o go-template='\{{range .items}}\{{.metadata.name}} \{{end}}'";
+        assert!(check(body).is_ok());
+        assert!(placeholders(body).is_empty());
+        assert_eq!(
+            fill(body, |_| None).unwrap(),
+            "kubectl get pods -o go-template='{{range .items}}{{.metadata.name}} {{end}}'"
+        );
     }
 
     #[test]

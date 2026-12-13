@@ -13,9 +13,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+termon-agent.workspace = true
+termon-fleet.workspace = true
 termon-hosts.workspace = true
 termon-keys.workspace = true
 termon-platform.workspace = true
+termon-rollout.workspace = true
 termon-secrets.workspace = true
 termon-settings.workspace = true
 termon-sftp.workspace = true
@@ -29,6 +32,7 @@ time.workspace = true
 
 [dev-dependencies]
 futures-lite = "2"
+termon-agent = { workspace = true, features = ["testing"] }
 termon-ssh = { workspace = true, features = ["testing"] }
 
 [lints]

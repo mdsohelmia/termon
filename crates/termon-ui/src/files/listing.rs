@@ -182,6 +182,22 @@ impl Listing {
         self.shown.is_empty()
     }
 
+    /// How many items are shown.
+    pub(crate) fn len(&self) -> usize {
+        self.shown.len()
+    }
+
+    /// The shown items in `range` (clamped), in order: the rows a list has
+    /// in view.
+    pub(crate) fn visible_in(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = &Item> + '_ {
+        let end = range.end.min(self.shown.len());
+        let start = range.start.min(end);
+        self.shown[start..end].iter().map(|&i| &self.items[i])
+    }
+
     /// Any item by name, shown or not.
     pub(crate) fn item(&self, name: &str) -> Option<&Item> {
         self.items.iter().find(|i| i.name == name)

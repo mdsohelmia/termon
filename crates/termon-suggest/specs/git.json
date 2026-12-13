@@ -1,0 +1,202 @@
+{
+  "name": "git",
+  "description": "Version control",
+  "options": [
+    { "name": "-C", "description": "Run as if started in this folder", "args": { "name": "path", "template": "folders" }, "persistent": false },
+    { "name": "-c", "description": "Set a config value for this command", "args": { "name": "name=value" } },
+    { "name": "--no-pager", "description": "Don't page output" },
+    { "name": "--version", "description": "Print the version" },
+    { "name": "--help", "description": "Show help" }
+  ],
+  "subcommands": [
+    { "name": "add", "description": "Stage changes",
+      "options": [
+        { "name": ["-A", "--all"], "description": "Stage every change" },
+        { "name": ["-p", "--patch"], "description": "Choose hunks interactively" },
+        { "name": ["-u", "--update"], "description": "Stage tracked files only" },
+        { "name": ["-n", "--dry-run"], "description": "Show what would be staged" },
+        { "name": ["-f", "--force"], "description": "Allow ignored files" }
+      ],
+      "args": { "name": "pathspec", "generators": ["git-changed"], "template": "files", "variadic": true } },
+    { "name": "branch", "description": "List, create or delete branches",
+      "options": [
+        { "name": ["-a", "--all"], "description": "List local and remote branches" },
+        { "name": ["-r", "--remotes"], "description": "List remote branches" },
+        { "name": ["-d", "--delete"], "description": "Delete a merged branch", "args": { "name": "branch", "generators": ["git-branches"] } },
+        { "name": "-D", "description": "Delete a branch, even unmerged", "args": { "name": "branch", "generators": ["git-branches"] } },
+        { "name": ["-m", "--move"], "description": "Rename a branch", "args": { "name": "branch", "generators": ["git-branches"] } },
+        { "name": ["-v", "--verbose"], "description": "Show the last commit", "repeatable": true },
+        { "name": ["-u", "--set-upstream-to"], "description": "Set the upstream", "args": { "name": "upstream", "generators": ["git-branches"] } },
+        { "name": "--merged", "description": "Only branches merged into HEAD" },
+        { "name": "--no-merged", "description": "Only branches not merged" }
+      ],
+      "args": { "name": "branch", "generators": ["git-branches"], "optional": true } },
+    { "name": ["checkout", "co"], "description": "Switch branches or restore files",
+      "options": [
+        { "name": "-b", "description": "Create a branch and switch to it", "args": { "name": "new-branch" } },
+        { "name": "-B", "description": "Create or reset a branch and switch to it", "args": { "name": "new-branch" } },
+        { "name": "--track", "description": "Track the remote branch" },
+        { "name": ["-f", "--force"], "description": "Throw away local changes" },
+        { "name": "--", "description": "Paths follow" }
+      ],
+      "args": { "name": "branch or path", "generators": ["git-branches", "git-changed"], "template": "files", "variadic": true } },
+    { "name": "cherry-pick", "description": "Apply the changes of commits",
+      "options": [
+        { "name": "--continue", "description": "Continue after resolving conflicts" },
+        { "name": "--abort", "description": "Cancel and go back" },
+        { "name": ["-n", "--no-commit"], "description": "Apply without committing" }
+      ],
+      "args": { "name": "commit", "generators": ["git-branches"], "variadic": true } },
+    { "name": "clone", "description": "Copy a repository",
+      "options": [
+        { "name": "--depth", "description": "Only the most recent commits", "args": { "name": "depth" } },
+        { "name": ["-b", "--branch"], "description": "Check out this branch", "args": { "name": "branch" } },
+        { "name": "--recurse-submodules", "description": "Clone submodules too" }
+      ],
+      "args": [{ "name": "repository" }, { "name": "directory", "template": "folders", "optional": true }] },
+    { "name": "commit", "description": "Record staged changes",
+      "options": [
+        { "name": ["-m", "--message"], "description": "The commit message", "args": { "name": "message" } },
+        { "name": ["-a", "--all"], "description": "Stage tracked changes first" },
+        { "name": "--amend", "description": "Replace the last commit" },
+        { "name": "--no-edit", "description": "Keep the message" },
+        { "name": "--fixup", "description": "Make a fixup commit", "args": { "name": "commit", "generators": ["git-branches"] } },
+        { "name": ["-s", "--signoff"], "description": "Add a Signed-off-by line" },
+        { "name": "--no-verify", "description": "Skip the hooks" }
+      ],
+      "args": { "name": "pathspec", "generators": ["git-changed"], "template": "files", "variadic": true, "optional": true } },
+    { "name": "diff", "description": "Show changes",
+      "options": [
+        { "name": ["--staged", "--cached"], "description": "Staged changes" },
+        { "name": "--stat", "description": "Only a summary" },
+        { "name": "--name-only", "description": "Only file names" },
+        { "name": "--word-diff", "description": "Changes word by word" }
+      ],
+      "args": { "name": "commit or path", "generators": ["git-branches", "git-changed"], "template": "files", "variadic": true, "optional": true } },
+    { "name": "fetch", "description": "Download from a remote",
+      "options": [
+        { "name": "--all", "description": "Every remote" },
+        { "name": ["-p", "--prune"], "description": "Drop deleted remote branches" },
+        { "name": "--tags", "description": "Every tag" }
+      ],
+      "args": [{ "name": "remote", "generators": ["git-remotes"], "optional": true }, { "name": "refspec", "generators": ["git-branches"], "optional": true, "variadic": true }] },
+    { "name": "init", "description": "Create a repository", "args": { "name": "directory", "template": "folders", "optional": true } },
+    { "name": "log", "description": "Show commits",
+      "options": [
+        { "name": "--oneline", "description": "One line per commit" },
+        { "name": "--graph", "description": "Draw the history" },
+        { "name": ["-n", "--max-count"], "description": "Limit the number of commits", "args": { "name": "number" } },
+        { "name": ["-p", "--patch"], "description": "Show each change" },
+        { "name": "--stat", "description": "Files changed" },
+        { "name": "--author", "description": "By this author", "args": { "name": "pattern" } },
+        { "name": "--since", "description": "After a date", "args": { "name": "date" } },
+        { "name": "--all", "description": "Every branch" }
+      ],
+      "args": { "name": "revision", "generators": ["git-branches"], "template": "files", "variadic": true, "optional": true } },
+    { "name": "merge", "description": "Join histories",
+      "options": [
+        { "name": "--no-ff", "description": "Always make a merge commit", "exclusiveOn": ["--ff-only"] },
+        { "name": "--ff-only", "description": "Only fast-forward" },
+        { "name": "--squash", "description": "Squash into one change" },
+        { "name": "--abort", "description": "Cancel the merge" },
+        { "name": "--continue", "description": "Continue after resolving conflicts" }
+      ],
+      "args": { "name": "branch", "generators": ["git-branches"], "variadic": true } },
+    { "name": "mv", "description": "Move or rename a file", "args": [{ "name": "source", "template": "files", "variadic": true }] },
+    { "name": "pull", "description": "Fetch and merge",
+      "options": [
+        { "name": ["-r", "--rebase"], "description": "Rebase instead of merging", "exclusiveOn": ["--ff-only"] },
+        { "name": "--ff-only", "description": "Only fast-forward" },
+        { "name": "--no-rebase", "description": "Merge" }
+      ],
+      "args": [{ "name": "remote", "generators": ["git-remotes"], "optional": true }, { "name": "branch", "generators": ["git-branches"], "optional": true }] },
+    { "name": "push", "description": "Upload to a remote",
+      "options": [
+        { "name": ["-u", "--set-upstream"], "description": "Track the remote branch" },
+        { "name": ["-f", "--force"], "description": "Overwrite the remote" },
+        { "name": "--force-with-lease", "description": "Overwrite only if unchanged" },
+        { "name": "--tags", "description": "Push tags" },
+        { "name": ["-d", "--delete"], "description": "Delete remote branches" }
+      ],
+      "args": [{ "name": "remote", "generators": ["git-remotes"], "optional": true }, { "name": "branch", "generators": ["git-branches"], "optional": true, "variadic": true }] },
+    { "name": "rebase", "description": "Reapply commits on another base",
+      "options": [
+        { "name": ["-i", "--interactive"], "description": "Edit the list of commits" },
+        { "name": "--continue", "description": "Continue after resolving conflicts" },
+        { "name": "--abort", "description": "Cancel and go back" },
+        { "name": "--skip", "description": "Skip this commit" },
+        { "name": "--onto", "description": "The new base", "args": { "name": "newbase", "generators": ["git-branches"] } },
+        { "name": "--autosquash", "description": "Apply fixup commits" }
+      ],
+      "args": { "name": "upstream", "generators": ["git-branches"], "optional": true } },
+    { "name": "remote", "description": "Manage remotes",
+      "options": [{ "name": ["-v", "--verbose"], "description": "Show URLs" }],
+      "subcommands": [
+        { "name": "add", "description": "Add a remote", "args": [{ "name": "name" }, { "name": "url" }] },
+        { "name": ["remove", "rm"], "description": "Remove a remote", "args": { "name": "remote", "generators": ["git-remotes"] } },
+        { "name": "rename", "description": "Rename a remote", "args": [{ "name": "old", "generators": ["git-remotes"] }, { "name": "new" }] },
+        { "name": "set-url", "description": "Change a remote's URL", "args": [{ "name": "remote", "generators": ["git-remotes"] }, { "name": "url" }] },
+        { "name": "show", "description": "Describe a remote", "args": { "name": "remote", "generators": ["git-remotes"] } },
+        { "name": "prune", "description": "Drop deleted remote branches", "args": { "name": "remote", "generators": ["git-remotes"] } }
+      ],
+      "args": [] },
+    { "name": "reset", "description": "Move HEAD, unstage changes",
+      "options": [
+        { "name": "--soft", "description": "Keep changes staged", "exclusiveOn": ["--mixed", "--hard"] },
+        { "name": "--mixed", "description": "Keep changes, unstaged", "exclusiveOn": ["--hard"] },
+        { "name": "--hard", "description": "Throw away changes" }
+      ],
+      "args": { "name": "commit or path", "generators": ["git-branches", "git-changed"], "template": "files", "variadic": true, "optional": true } },
+    { "name": "restore", "description": "Restore files",
+      "options": [
+        { "name": ["-S", "--staged"], "description": "Unstage" },
+        { "name": ["-s", "--source"], "description": "From this commit", "args": { "name": "tree", "generators": ["git-branches"] } }
+      ],
+      "args": { "name": "pathspec", "generators": ["git-changed"], "template": "files", "variadic": true } },
+    { "name": "revert", "description": "Undo commits with new commits",
+      "options": [{ "name": "--no-edit", "description": "Keep the message" }, { "name": "--abort", "description": "Cancel" }],
+      "args": { "name": "commit", "generators": ["git-branches"], "variadic": true } },
+    { "name": "rm", "description": "Remove files",
+      "options": [{ "name": "--cached", "description": "Only from the index" }, { "name": "-r", "description": "Recursively" }],
+      "args": { "name": "pathspec", "template": "files", "variadic": true } },
+    { "name": "show", "description": "Show an object", "args": { "name": "object", "generators": ["git-branches", "git-tags"], "variadic": true, "optional": true } },
+    { "name": "stash", "description": "Set changes aside",
+      "subcommands": [
+        { "name": "push", "description": "Save changes", "options": [{ "name": ["-m", "--message"], "description": "Describe the stash", "args": { "name": "message" } }, { "name": ["-u", "--include-untracked"], "description": "Include untracked files" }] },
+        { "name": "pop", "description": "Apply and drop the latest stash", "args": [] },
+        { "name": "apply", "description": "Apply a stash", "args": [] },
+        { "name": "list", "description": "List stashes", "args": [] },
+        { "name": "show", "description": "Show a stash", "args": [] },
+        { "name": "drop", "description": "Drop a stash", "args": [] },
+        { "name": "clear", "description": "Drop every stash", "args": [] }
+      ],
+      "args": [] },
+    { "name": "status", "description": "Show the working tree's state",
+      "options": [{ "name": ["-s", "--short"], "description": "Short format" }, { "name": ["-b", "--branch"], "description": "Show the branch" }],
+      "args": { "name": "pathspec", "template": "files", "variadic": true, "optional": true } },
+    { "name": "switch", "description": "Switch branches",
+      "options": [
+        { "name": ["-c", "--create"], "description": "Create a branch", "args": { "name": "new-branch" } },
+        { "name": ["-C", "--force-create"], "description": "Create or reset a branch", "args": { "name": "new-branch" } },
+        { "name": ["-d", "--detach"], "description": "Detach HEAD" }
+      ],
+      "args": { "name": "branch", "generators": ["git-branches"] } },
+    { "name": "tag", "description": "Create, list or delete tags",
+      "options": [
+        { "name": ["-a", "--annotate"], "description": "An annotated tag" },
+        { "name": ["-d", "--delete"], "description": "Delete tags", "args": { "name": "tag", "generators": ["git-tags"] } },
+        { "name": ["-m", "--message"], "description": "The tag message", "args": { "name": "message" } },
+        { "name": ["-l", "--list"], "description": "List tags" }
+      ],
+      "args": { "name": "tag", "generators": ["git-tags"], "optional": true } },
+    { "name": "worktree", "description": "Manage working trees",
+      "subcommands": [
+        { "name": "add", "description": "Add a working tree", "args": [{ "name": "path", "template": "folders" }, { "name": "branch", "generators": ["git-branches"], "optional": true }] },
+        { "name": "list", "description": "List working trees", "args": [] },
+        { "name": "remove", "description": "Remove a working tree", "args": { "name": "worktree", "template": "folders" } },
+        { "name": "prune", "description": "Prune stale records", "args": [] }
+      ],
+      "args": [] }
+  ],
+  "args": []
+}

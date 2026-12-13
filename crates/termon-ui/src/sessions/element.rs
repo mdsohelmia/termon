@@ -77,12 +77,13 @@ pub(super) fn terminal_canvas(view: Entity<SessionView>, focused: bool) -> impl 
             }
         },
         move |bounds, (metrics, layout), window, cx| {
-            let (screen, cursor_shown, marked, focus) = {
+            let (screen, cursor_shown, marked, ghost, focus) = {
                 let view = view.read(cx);
                 (
                     view.terminal.screen(),
                     view.cursor_shown(),
                     view.marked_text().map(str::to_owned),
+                    view.ghost().map(str::to_owned),
                     view.focus_handle_ref().clone(),
                 )
             };
@@ -95,6 +96,8 @@ pub(super) fn terminal_canvas(view: Entity<SessionView>, focused: bool) -> impl 
             paint(&screen, &metrics, layout, focused, cursor_shown, window, cx);
             if let Some(marked) = marked {
                 paint_marked(&screen, &marked, &metrics, layout, window, cx);
+            } else if let Some(ghost) = ghost {
+                paint_ghost(&screen, &ghost, &metrics, layout, window, cx);
             }
         },
     )
@@ -285,5 +288,52 @@ fn paint_marked(
         Bounds::new(origin, size(width, m.cell.height)),
         hsla(screen.background),
     ));
+    let _ = shaped.paint(origin, m.cell.height, TextAlign::Left, None, window, cx);
+}
+
+/// The completion hint: grey text from the cursor to the end of the row,
+/// what → would type.
+fn paint_ghost(
+    screen: &Screen,
+    ghost: &str,
+    m: &Metrics,
+    layout: GridLayout,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(cursor) = screen.cursor else {
+        return;
+    };
+    let room = usize::from(screen.size.cols.saturating_sub(cursor.col));
+    // One cell per character; wide characters would misplace the rest.
+    let text: String = ghost
+        .chars()
+        .take_while(|c| !c.is_control())
+        .take(room)
+        .collect();
+    if text.is_empty() {
+        return;
+    }
+    let origin = layout.origin
+        + point(
+            m.cell.width * f32::from(cursor.col),
+            m.cell.height * f32::from(cursor.row),
+        );
+    let mut color = hsla(cursor.color);
+    color.a *= 0.4;
+    let run = TextRun {
+        len: text.len(),
+        font: m.font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window.text_system().shape_line(
+        SharedString::from(text),
+        m.font_size,
+        std::slice::from_ref(&run),
+        Some(m.cell.width),
+    );
     let _ = shaped.paint(origin, m.cell.height, TextAlign::Left, None, window, cx);
 }

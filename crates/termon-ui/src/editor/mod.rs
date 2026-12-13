@@ -47,6 +47,8 @@ pub(crate) fn init(cx: &mut App) {
 pub(crate) enum FileEditorEvent {
     /// The tab can go (saved, or the user discarded the changes).
     Close,
+    /// The file was saved into this server folder.
+    Saved(RemotePath),
 }
 
 enum Status {
@@ -233,9 +235,9 @@ impl FileEditor {
                     }
                     Err(error) => {
                         let reason = match error {
-                            SftpError::TooLarge(_) | SftpError::NotText | SftpError::IsFolder => {
-                                error.to_string()
-                            }
+                            SftpError::TooLarge { .. }
+                            | SftpError::NotText
+                            | SftpError::IsFolder => error.to_string(),
                             other => format!("Couldn’t open the file. {other}"),
                         };
                         if this.stamp.is_some() {
@@ -315,10 +317,7 @@ impl FileEditor {
                             Saved::Swapped(_) => "Saved".into(),
                             Saved::InPlace(_) => "Saved (written in place)".into(),
                         });
-                        if let Some(panel) = this.source.upgrade() {
-                            let dir = this.path.parent();
-                            panel.update(cx, |panel, cx| panel.saved_in(&dir, cx));
-                        }
+                        cx.emit(FileEditorEvent::Saved(this.path.parent()));
                     }
                     Err(SftpError::Changed) => this.confirm_overwrite(window, cx),
                     Err(error) => window.push_notification(

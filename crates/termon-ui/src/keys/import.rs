@@ -33,15 +33,15 @@ pub(crate) struct ImportForm {
 
 impl ImportForm {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. Work laptop"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Work laptop"));
         let private_key = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Paste a private key: -----BEGIN OPENSSH PRIVATE KEY-----…")
+                .placeholder("Paste it here: -----BEGIN OPENSSH PRIVATE KEY-----…")
         });
         let passphrase = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Passphrase, if the key has one")
+                .placeholder("Only if the key has one")
         });
         let subscriptions = [&name, &passphrase]
             .into_iter()
@@ -188,6 +188,7 @@ impl Render for ImportForm {
             })
             .child(
                 card()
+                    .child(heading("Name"))
                     .child(
                         Input::new(&self.name)
                             .id("key-name")
@@ -225,6 +226,7 @@ impl Render for ImportForm {
                             .font_family(theme.mono_font_family.clone())
                             .text_xs(),
                     )
+                    .child(heading("Passphrase"))
                     .child(
                         Input::new(&self.passphrase)
                             .id("key-passphrase")

@@ -1,0 +1,22 @@
+[
+  {
+    "name": ["apt", "apt-get"],
+    "description": "Debian packages",
+    "options": [{ "name": ["-y", "--yes"], "description": "Answer yes", "persistent": true }, { "name": ["-q", "--quiet"], "description": "Less output", "persistent": true }],
+    "subcommands": [
+      { "name": "update", "description": "Refresh package lists", "args": [] },
+      { "name": "upgrade", "description": "Upgrade packages", "args": [] },
+      { "name": "full-upgrade", "description": "Upgrade, removing if needed", "args": [] },
+      { "name": "dist-upgrade", "description": "Upgrade, removing if needed", "args": [] },
+      { "name": "install", "description": "Install packages", "options": [{ "name": "--no-install-recommends", "description": "Skip recommended packages" }, { "name": "--reinstall", "description": "Install again" }], "args": { "name": "package", "variadic": true } },
+      { "name": "remove", "description": "Remove packages", "args": { "name": "package", "variadic": true } },
+      { "name": "purge", "description": "Remove packages and their config", "args": { "name": "package", "variadic": true } },
+      { "name": "autoremove", "description": "Remove unneeded packages", "args": [] },
+      { "name": "search", "description": "Search packages", "args": { "name": "query" } },
+      { "name": "show", "description": "Package details", "args": { "name": "package", "variadic": true } },
+      { "name": "list", "description": "List packages", "options": [{ "name": "--installed", "description": "Installed ones" }, { "name": "--upgradable", "description": "With updates" }], "args": [] },
+      { "name": "clean", "description": "Empty the package cache", "args": [] }
+    ],
+    "args": []
+  }
+]

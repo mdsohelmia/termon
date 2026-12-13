@@ -1,4 +1,5 @@
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{Executor, FromRow, Sqlite, SqlitePool};
+use termon_keys::normalize_host;
 use time::OffsetDateTime;
 
 use crate::{
@@ -53,8 +54,25 @@ macro_rules! select_known {
     };
 }
 
-fn normalize(host: &str) -> String {
-    host.trim().to_lowercase()
+/// Saves `key` unless a key is already saved for its host and port.
+/// Returns whether it was saved.
+pub(crate) async fn insert_if_absent<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
+    key: &KnownHost,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO known_hosts (host, port, algorithm, public_key, fingerprint, added_at) \
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (host, port) DO NOTHING",
+    )
+    .bind(normalize_host(&key.host))
+    .bind(i64::from(key.port))
+    .bind(&key.algorithm)
+    .bind(&key.public_key)
+    .bind(&key.fingerprint)
+    .bind(sql::format_time(key.added_at)?)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 impl KnownHostRepository {
@@ -72,7 +90,7 @@ impl KnownHostRepository {
     pub async fn get(&self, host: &str, port: u16) -> Result<Option<KnownHost>> {
         let row: Option<Row> =
             sqlx::query_as(concat!(select_known!(), " WHERE host = ? AND port = ?"))
-                .bind(normalize(host))
+                .bind(normalize_host(host))
                 .bind(i64::from(port))
                 .fetch_optional(&self.pool)
                 .await?;
@@ -90,23 +108,20 @@ impl KnownHostRepository {
         public_key: &str,
         fingerprint: &str,
     ) -> Result<KnownHost> {
-        let result = sqlx::query(
-            "INSERT INTO known_hosts (host, port, algorithm, public_key, fingerprint, added_at) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (host, port) DO NOTHING",
-        )
-        .bind(normalize(host))
-        .bind(i64::from(port))
-        .bind(algorithm)
-        .bind(public_key)
-        .bind(fingerprint)
-        .bind(sql::format_time(sql::now())?)
-        .execute(&self.pool)
-        .await?;
+        let key = KnownHost {
+            host: host.to_owned(),
+            port,
+            algorithm: algorithm.to_owned(),
+            public_key: public_key.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            added_at: sql::now(),
+        };
+        let added = insert_if_absent(&self.pool, &key).await?;
         let saved = self
             .get(host, port)
             .await?
             .ok_or(StorageError::NotFound("known host"))?;
-        if result.rows_affected() == 0 && saved.fingerprint != fingerprint {
+        if !added && saved.fingerprint != fingerprint {
             return Err(StorageError::HostKeyExists);
         }
         Ok(saved)
@@ -115,7 +130,7 @@ impl KnownHostRepository {
     /// Forgets the key saved for a host. Returns whether one was saved.
     pub async fn remove(&self, host: &str, port: u16) -> Result<bool> {
         let result = sqlx::query("DELETE FROM known_hosts WHERE host = ? AND port = ?")
-            .bind(normalize(host))
+            .bind(normalize_host(host))
             .bind(i64::from(port))
             .execute(&self.pool)
             .await?;

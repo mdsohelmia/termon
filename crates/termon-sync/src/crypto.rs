@@ -44,11 +44,18 @@ impl VaultKey {
                 .decode(text.trim())
                 .map_err(|_| SyncError::Corrupt("saved sync key".into()))?,
         );
-        let array: [u8; KEY_LEN] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| SyncError::Corrupt("saved sync key".into()))?;
-        Ok(Self(Zeroizing::new(array)))
+        Self::from_slice(&bytes).ok_or_else(|| SyncError::Corrupt("saved sync key".into()))
+    }
+
+    /// A key from its raw bytes; `None` unless exactly 256 bits. The caller
+    /// zeroizes `bytes`.
+    pub(crate) fn from_slice(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != KEY_LEN {
+            return None;
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        key.copy_from_slice(bytes);
+        Some(Self(key))
     }
 
     fn cipher(&self) -> Result<XChaCha20Poly1305, SyncError> {

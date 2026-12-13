@@ -1,6 +1,6 @@
 [package]
 name = "termon-platform"
-description = "Operating system integration for Termon: data locations and file permissions."
+description = "Operating system integration for Termon: data locations, file permissions and the tool PATH."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

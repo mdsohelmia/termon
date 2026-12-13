@@ -53,5 +53,11 @@ pub(crate) const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 /// Sidebar widths.
 pub(crate) const SIDEBAR_WIDTH: Pixels = px(220.);
 pub(crate) const SIDEBAR_COMPACT_WIDTH: Pixels = px(64.);
+/// Sidebar rows: height with labels, the square of a compact row, the icon
+/// and its gap to the label.
+pub(crate) const SIDEBAR_ROW_HEIGHT: Pixels = px(32.);
+pub(crate) const SIDEBAR_COMPACT_ROW: Pixels = px(40.);
+pub(crate) const SIDEBAR_ICON: Pixels = px(16.);
+pub(crate) const SIDEBAR_ICON_GAP: Pixels = px(10.);
 /// Below this window width the sidebar is compact automatically.
 pub(crate) const COMPACT_BELOW: Pixels = px(1100.);

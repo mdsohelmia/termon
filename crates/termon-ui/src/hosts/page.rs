@@ -32,18 +32,23 @@ use termon_settings::HostLayout;
 
 use super::{
     BackToSearch, DeleteSelected, EditSelected, HOST_LIST_CONTEXT, HostFormMode, HostScope,
-    LoadState, OpenSelected, SelectDown, SelectLeft, SelectRight, SelectUp, confirm_delete_group,
+    OpenSelected, SelectDown, SelectLeft, SelectRight, SelectUp, confirm_delete_group,
     confirm_delete_host, duplicate_host, edit_host, open_host_sheet, open_host_sheet_with,
     store::{HostStore, HostStoreEvent},
     toggle_favorite,
 };
 use crate::actions::NewGroup;
 use crate::settings::SettingsModel;
+use crate::store::LoadState;
+use crate::theme::colors::colors;
+use crate::theme::components::status_dot;
 
 /// Narrowest a card may get before the grid drops a column.
 const CARD_MIN_WIDTH_REMS: f32 = 16.;
 /// Gap between cards, matching `gap_3`.
 const CARD_GAP_REMS: f32 = 0.75;
+/// Left and right padding of the host list; its measured width leaves both out.
+const LIST_PADDING_X_REMS: f32 = 1.5;
 
 pub(crate) fn host_element_id(prefix: &'static str, id: HostId) -> ElementId {
     ElementId::Name(SharedString::from(format!("{prefix}-{id}")))
@@ -121,7 +126,9 @@ impl HostsPage {
                     HostStoreEvent::Deleted(id) if this.selected == Some(*id) => {
                         this.selected = None
                     }
-                    HostStoreEvent::Deleted(_) => {}
+                    HostStoreEvent::Deleted(_)
+                    | HostStoreEvent::GroupDeleted(_)
+                    | HostStoreEvent::Reloaded => {}
                 }
                 cx.notify();
             }),
@@ -448,7 +455,7 @@ impl HostsPage {
             .py_3()
             .gap_2()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(colors(cx).border)
             .child(
                 div()
                     .flex_1()
@@ -615,13 +622,9 @@ impl HostsPage {
         };
         div().when(connected, move |this| {
             this.child(
-                div()
+                status_dot(color)
                     .id(host_element_id("connected", id))
                     .test_support()
-                    .flex_none()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(color)
                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
             )
         })
@@ -674,9 +677,9 @@ impl HostsPage {
                 .gap_3()
                 // Selection: the active fill plus the ring shadow, no extra border width.
                 .when(selected, |this| {
-                    this.bg(active).border_color(active_border).shadow(
-                        crate::theme::components::shadow_ring(&crate::theme::colors::colors(cx)),
-                    )
+                    this.bg(active)
+                        .border_color(active_border)
+                        .shadow(crate::theme::components::shadow_ring(&colors(cx)))
                 })
                 .cursor_pointer()
                 .when(selected, |this| this.on_prepaint(self.reveal_on_paint()))
@@ -853,7 +856,7 @@ impl HostsPage {
                 )
             }
         };
-        let c = crate::theme::colors::colors(cx);
+        let c = colors(cx);
         let chip = h_flex()
             .id(group_element_id("group-card", id))
             .h(px(32.))
@@ -1074,11 +1077,12 @@ impl HostsPage {
                 v_flex()
                     .relative()
                     .w_full()
-                    .px_6()
+                    .px(rems(LIST_PADDING_X_REMS))
                     .py_5()
                     .gap_6()
                     .on_prepaint(move |bounds, window, _| {
-                        let content = bounds.size.width - rems(3.).to_pixels(window.rem_size());
+                        let content = bounds.size.width
+                            - rems(2. * LIST_PADDING_X_REMS).to_pixels(window.rem_size());
                         if (width.get() - content).abs() > px(1.) {
                             width.set(content);
                             window.on_next_frame(move |_, cx| {

@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use termon_secrets::Secret;
-use termon_sftp::{Authorized, RemoteFs};
+use termon_sftp::{Authorized, RemoteFs, SftpError};
 use termon_ssh::{
     AuthPlan, Connection, Event, HostKeyVerdict,
     testing::{MethodKind, PASSWORD, TestServer},
@@ -80,10 +80,11 @@ async fn a_key_is_added_once_with_private_permissions() {
             .await
             .is_err()
     );
-    assert!(
+    assert_eq!(
         fs.authorize_key("-----BEGIN OPENSSH PRIVATE KEY-----")
-            .await
-            .is_err()
+            .await,
+        Err(SftpError::NotPublicKey),
+        "a bad local key isn't the server refusing"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{KEY}\n"));
 }

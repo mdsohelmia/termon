@@ -45,7 +45,7 @@ temporary files) are ignored.
 - **No echoes:** applying a record copies its timestamps, so the next export matches and nothing bounces back. Tests check that a second sync changes nothing.
 - **Groups:** names are unique. When two devices each make a group with the same name, every device moves its hosts and snippets to the group with the smaller id.
 - **Host keys:** a key is added only where none is saved for that host and port, and only when every device offering one agrees.
-- **Validation:** everything from another device is validated as if typed into a form (`HostDraft`, `SnippetDraft`, group names, public keys whose fingerprints are recomputed). What fails is skipped, counted, and logged by id only.
+- **Validation:** everything from another device is validated as if typed into a form (`HostDraft`, `SnippetDraft`, group names, public keys whose fingerprints are recomputed). What fails is skipped, counted, and logged by id only. Connection timeouts out of range fall back to their defaults instead.
 
 The merge relies on clocks being roughly right; a computer whose clock is far
 ahead wins ties it shouldn't.
@@ -62,7 +62,7 @@ ahead wins ties it shouldn't.
 - `termon-core/src/sync.rs` (`SyncService`): blocking file and Argon2 work runs off the async threads, and there is one sync at a time per app.
 - `termon-ui/src/sync` (`SyncModel`): syncs at launch, every minute and on **Sync now**, and reloads hosts and snippets when a sync changed something.
 - **Settings → Sync:** turn on, devices, remove, turn off.
-- **Status bar:** shows Local only, Synced, Syncing… or Sync paused/failed.
+- **Status bar:** shows Local only, Synced, Syncing… or Sync paused/failed; clicking it opens Settings → Sync.
 
 ## Tests
 

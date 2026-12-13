@@ -1,0 +1,20 @@
+[
+  {
+    "name": "kill",
+    "description": "Signal processes",
+    "options": [
+      { "name": "-s", "description": "The signal", "args": { "name": "signal", "suggestions": ["TERM", "KILL", "HUP", "INT", "USR1", "USR2", "STOP", "CONT"] } },
+      { "name": "-l", "description": "List signals" },
+      { "name": "-9", "description": "KILL: can't be caught" },
+      { "name": "-HUP", "description": "Hang up: often reloads config" },
+      { "name": "-TERM", "description": "Ask to exit" }
+    ],
+    "args": { "name": "pid", "generators": ["pids"], "variadic": true }
+  },
+  {
+    "name": ["pkill", "killall", "pgrep", "pidof"],
+    "description": "Signal or find processes by name",
+    "options": [{ "name": "-u", "description": "Of this user", "args": { "name": "user", "generators": ["users"] } }, { "name": "-f", "description": "Match the whole command line" }],
+    "args": { "name": "name", "generators": ["process-names"], "variadic": true }
+  }
+]

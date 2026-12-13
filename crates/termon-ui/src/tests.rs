@@ -45,7 +45,7 @@ async fn open_workspace_sized(
         .await
         .expect("open window");
     settle(cx, |cx| {
-        HostStore::global(cx).read(cx).state() == &crate::hosts::LoadState::Ready
+        HostStore::global(cx).read(cx).state() == &crate::store::LoadState::Ready
     });
     (handle, workspace)
 }
@@ -748,7 +748,7 @@ async fn a_typed_password_is_saved_to_the_keychain_not_the_host(cx: &mut TestApp
 async fn generating_a_key_from_the_palette_saves_it_to_the_library(cx: &mut TestAppContext) {
     let (handle, _) = open_workspace(cx).await;
     settle(cx, |cx| {
-        crate::keys::KeyStore::global(cx).read(cx).state() == &crate::hosts::LoadState::Ready
+        crate::keys::KeyStore::global(cx).read(cx).state() == &crate::store::LoadState::Ready
     });
 
     run_in_palette(cx, handle, "generate ssh");
@@ -1121,6 +1121,8 @@ async fn the_completion_menu_completes_with_tab_and_learns_commands(cx: &mut Tes
     };
     let wait_for_menu = |cx: &mut TestAppContext, open: bool| {
         for _ in 0..500 {
+            // A new list shows after a pause in typing (test time).
+            cx.executor().advance_clock(Duration::from_millis(20));
             cx.run_until_parked();
             if exists(cx, handle, "completion-menu".into()) == open {
                 return;
@@ -1139,12 +1141,14 @@ async fn the_completion_menu_completes_with_tab_and_learns_commands(cx: &mut Tes
     press(cx, &["s", "y", "s", "t"]);
     wait_for_menu(cx, true);
     press(cx, &["tab"]);
+    // Completing a word adds the space after it, as shells do (the screen
+    // text has trailing blanks trimmed).
     settle_slowly(cx, "command completed", |cx| {
         active_session_text(&workspace, cx).contains("$ systemctl")
     });
 
-    // Then its subcommand.
-    press(cx, &["space", "r", "e", "s"]);
+    // Then its subcommand, from the built-in spec.
+    press(cx, &["r", "e", "s"]);
     wait_for_menu(cx, true);
     press(cx, &["tab"]);
     settle_slowly(cx, "subcommand completed", |cx| {
@@ -1152,7 +1156,7 @@ async fn the_completion_menu_completes_with_tab_and_learns_commands(cx: &mut Tes
     });
 
     // Enter runs it (the shell's own line), and it's remembered.
-    press(cx, &["space", "n", "g", "i", "n", "x", "enter"]);
+    press(cx, &["n", "g", "i", "n", "x", "enter"]);
     settle_slowly(cx, "fresh prompt", |cx| {
         active_session_text(&workspace, cx)
             .trim_end()
@@ -1594,9 +1598,13 @@ async fn find_select_all_and_zoom_work_from_the_keyboard(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 async fn the_settings_page_scrolls(cx: &mut TestAppContext) {
-    let (handle, _) = open_workspace(cx).await;
-    cx.update_window(handle, |_, window, cx| window.click("nav-settings", cx))
-        .unwrap();
+    let (handle, workspace) = open_workspace(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_settings(crate::settings::SettingsSection::Terminal, window, cx)
+        })
+    })
+    .unwrap();
     cx.run_until_parked();
     let top = |cx: &mut TestAppContext| {
         cx.update_window(handle, |_, window, cx| {
@@ -2838,6 +2846,118 @@ async fn restored_tabs_wait_to_connect_then_connect_together(cx: &mut TestAppCon
     assert_eq!(server.open_connections(), 1);
 }
 
+/// Counts the active tab's `TabPanesEvent::Changed` while the subscription
+/// is kept.
+fn count_tab_changes(
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+) -> (std::rc::Rc<std::cell::Cell<usize>>, gpui_kit::Subscription) {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let panes = cx
+        .update(|cx| workspace.read(cx).active_panes())
+        .expect("terminal tab");
+    let subscription = cx.update(|cx| {
+        let count = count.clone();
+        cx.subscribe(&panes, move |_, event, _| {
+            if let crate::panes::TabPanesEvent::Changed = event {
+                count.set(count.get() + 1);
+            }
+        })
+    });
+    (count, subscription)
+}
+
+#[gpui_kit::test]
+async fn terminal_output_leaves_the_tab_alone_until_its_title_changes(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    let session = cx
+        .update(|cx| workspace.read(cx).active_session(cx))
+        .expect("session");
+    draw(cx, handle);
+    cx.run_until_parked();
+    let (changes, _subscription) = count_tab_changes(&workspace, cx);
+
+    // Redraws of the terminal (output, cursor blink, selection) don't
+    // concern the tab strip or the saved layout.
+    for _ in 0..10 {
+        cx.update(|cx| session.update(cx, |_, cx| cx.notify()));
+        draw(cx, handle);
+    }
+    commit_text(cx, handle, &workspace, "hello");
+    settle_slowly(cx, "echo", |cx| {
+        active_session_text(&workspace, cx).contains("$ hello")
+    });
+    draw(cx, handle);
+    assert_eq!(changes.get(), 0, "output alone changes nothing in the tab");
+
+    // A title the program sets is shown on the tab.
+    commit_text(cx, handle, &workspace, "\u{1b}]0;deploy logs\u{7}");
+    settle_slowly(cx, "title", |cx| {
+        session.read(cx).title().as_deref() == Some("deploy logs")
+    });
+    assert!(changes.get() >= 1, "a new title changes the tab");
+}
+
+#[gpui_kit::test]
+async fn focus_reports_and_the_bell_follow_the_terminal_focus(cx: &mut TestAppContext) {
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    let session = cx
+        .update(|cx| workspace.read(cx).active_session(cx))
+        .expect("session");
+    // Focus counts in the active window only.
+    cx.update_window(handle, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    // The test shell echoes input: this turns focus reporting (1004) on.
+    commit_text(cx, handle, &workspace, "\u{1b}[?1004hready");
+    settle_slowly(cx, "mode on", |cx| {
+        active_session_text(&workspace, cx).contains("$ ready")
+    });
+    draw(cx, handle);
+    cx.run_until_parked();
+    let reports = |server: &termon_ssh::testing::TestServer, report: &str| {
+        server_input(server).matches(report).count()
+    };
+    assert_eq!(reports(&server, "\u{1b}[O"), 0);
+
+    // Another tab takes the keyboard: the program hears it lost focus.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(gpui_kit::SharedString::from("tab-library"), cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "focus out", |_| reports(&server, "\u{1b}[O") == 1);
+
+    // The bell rings in the background tab: it's marked.
+    cx.update_window(handle, |_, window, cx| {
+        let bounds = Bounds::new(Default::default(), size(px(800.), px(600.)));
+        gpui_kit::test::TestInput::new(
+            gpui_kit::ElementInputHandler::new(bounds, session.clone()),
+            window,
+        )
+        .commit_text("\u{7}", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "bell", |cx| session.read(cx).rang());
+
+    // Back to the terminal: focus in is reported and the mark goes.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(gpui_kit::ElementId::from(("tab-session", 0usize)), cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "focus in", |_| reports(&server, "\u{1b}[I") == 1);
+    assert!(!cx.update(|cx| session.read(cx).rang()));
+
+    // A bell in the tab being looked at isn't marked.
+    commit_text(cx, handle, &workspace, "\u{7}x");
+    settle_slowly(cx, "echo", |cx| {
+        active_session_text(&workspace, cx).contains("x\n")
+    });
+    assert!(!cx.update(|cx| session.read(cx).rang()));
+    assert_eq!(reports(&server, "\u{1b}[O"), 1, "no repeated reports");
+}
+
 /// What the server got, without bracketed-paste markers.
 fn typed(server: &termon_ssh::testing::TestServer) -> String {
     server_input(server)
@@ -2871,6 +2991,59 @@ fn save_snippet(cx: &mut TestAppContext, draft: termon_core::SnippetDraft) {
 }
 
 #[gpui_kit::test]
+async fn claude_drafts_a_snippet_into_the_form_and_nothing_is_saved(cx: &mut TestAppContext) {
+    let (handle, _workspace) = open_workspace(cx).await;
+    let open_form = |cx: &mut TestAppContext| {
+        let form = cx
+            .update_window(handle, |_, window, cx| {
+                crate::snippets::open_snippet_sheet(None, None, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        finish_animations(cx, handle);
+        render(cx, handle);
+        form
+    };
+
+    // With the agent off, the form says how to turn it on.
+    let _ = open_form(cx);
+    assert!(exists(cx, handle, "snippet-ai-off".into()));
+    assert!(!exists(cx, handle, "snippet-ai-ask".into()));
+    cx.update_window(handle, |_, window, cx| window.close_sheet(cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    // On: a description becomes a draft in the form, not a saved snippet.
+    cx.update(|cx| {
+        crate::core(cx).agent().connect_with(|| {
+            termon_agent::AgentClient::connect(termon_agent::testing::scripted_agent().0)
+        })
+    });
+    set_agent(cx, handle, |s| s.agent.enabled = true);
+    let form = open_form(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("snippet-ai-ask", cx);
+        window.input("Say a word", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "the draft", |cx| {
+        form.read(cx).values(cx).body == "echo {{word:hi}}"
+    });
+    let values = cx.update(|cx| form.read(cx).values(cx));
+    assert_eq!(values.name, "Say a word");
+    assert_eq!(values.tags, "test");
+    assert!(!values.run_immediately);
+    assert!(cx.update(|cx| {
+        crate::snippets::SnippetStore::global(cx)
+            .read(cx)
+            .snippets()
+            .is_empty()
+    }));
+}
+
+#[gpui_kit::test]
 async fn snippets_are_written_in_the_sheet_listed_and_deleted(cx: &mut TestAppContext) {
     use gpui_kit::test::TestQueryExt as _;
     let (handle, workspace) = open_workspace(cx).await;
@@ -2894,6 +3067,25 @@ async fn snippets_are_written_in_the_sheet_listed_and_deleted(cx: &mut TestAppCo
         workspace.read_with(cx, |w, _| w.destination()),
         crate::shell::Destination::Snippets
     );
+    assert!(exists(cx, handle, "empty-new-snippet".into()));
+
+    // A search with no results offers to clear itself.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("f"), cx);
+        window.input("zzz", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(exists(cx, handle, "empty-clear-search".into()));
+    assert!(!exists(cx, handle, "empty-new-snippet".into()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("empty-clear-search", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!exists(cx, handle, "empty-clear-search".into()));
     assert!(exists(cx, handle, "empty-new-snippet".into()));
 
     // The sheet: name, a command with a placeholder, run immediately, one host.
@@ -3225,10 +3417,10 @@ async fn sync_turns_on_in_settings_and_brings_in_another_devices_hosts(cx: &mut 
     });
     assert_eq!(badge(cx), "Local only");
 
-    // Settings shows the way in.
+    // The status bar leads to Settings → Sync, which shows the way in.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.press(&secondary(","), cx);
+        window.click("storage-status", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -3397,6 +3589,13 @@ async fn hosts_open_from_the_search_and_the_host_key_question_is_answered_by_key
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.press("tab", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // A real person presses Enter frames later.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
         window.press("enter", cx);
     })
     .unwrap();
@@ -3440,4 +3639,2919 @@ async fn hosts_open_from_the_search_and_the_host_key_question_is_answered_by_key
         .await
         .unwrap();
     assert!(saved.is_none(), "a refused key was saved");
+}
+
+/// Waits for an open approval card; returns its index in the transcript.
+fn wait_for_card(cx: &mut TestAppContext, workspace: &Entity<Workspace>) -> usize {
+    settle_slowly(cx, "an approval card", |cx| {
+        agent_transcript(workspace, cx)
+            .iter()
+            .any(|line| line.starts_with("asks:"))
+    });
+    cx.update(|cx| agent_transcript(workspace, cx))
+        .iter()
+        .position(|line| line.starts_with("asks:"))
+        .unwrap()
+}
+
+fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) {
+    let id = gpui_kit::SharedString::from(id.to_owned());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn the_agent_waits_to_be_turned_on_and_follows_each_hosts_access(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    cx.update(|cx| {
+        crate::core(cx).agent().connect_with(|| {
+            termon_agent::AgentClient::connect(termon_agent::testing::scripted_agent().0)
+        })
+    });
+    let host = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .active_session(cx)
+            .map(|session| session.read(cx).host_id())
+            .unwrap()
+            .to_string()
+    });
+    let panel = |cx: &App| {
+        workspace
+            .read(cx)
+            .active_session(cx)
+            .and_then(|session| session.read(cx).agent_panel())
+            .unwrap()
+    };
+
+    // Off by default: the panel offers to turn it on and opens no thread.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("shift-i"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(shown(cx, handle, "agent-gate"));
+    assert!(!shown(cx, handle, "agent-composer"));
+    assert!(!cx.update(|cx| panel(cx).read(cx).thread_open()));
+
+    // Turning it on from the panel opens the usual intro.
+    cx.update_window(handle, |_, window, cx| window.click("agent-gate-allow", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|cx| {
+        crate::settings::SettingsModel::global(cx)
+            .read(cx)
+            .settings()
+            .agent
+            .enabled
+    }));
+    assert!(!shown(cx, handle, "agent-gate"));
+    assert!(shown(cx, handle, "agent-composer"));
+
+    // Off for this host: the gate again, and the warm thread ends.
+    let off = host.clone();
+    set_agent(cx, handle, move |s| {
+        s.agent.set_access(&off, termon_settings::HostAccess::Off)
+    });
+    assert!(shown(cx, handle, "agent-gate"));
+    assert!(!cx.update(|cx| panel(cx).read(cx).thread_open()));
+
+    // "Allow read-only" brings the panel back, read-only.
+    cx.update_window(handle, |_, window, cx| window.click("agent-gate-allow", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| crate::settings::SettingsModel::global(cx)
+            .read(cx)
+            .settings()
+            .agent
+            .access(&host)),
+        termon_settings::HostAccess::ReadOnly
+    );
+    assert!(shown(cx, handle, "agent-composer"));
+    assert!(cx.update(|cx| panel(cx).read(cx).read_only()));
+}
+
+#[gpui_kit::test]
+async fn a_suggested_command_is_typed_only_when_asked_and_the_terminal_asks_back(
+    cx: &mut TestAppContext,
+) {
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    press(cx, &secondary("shift-i"));
+    // The thread starts with the playbook and this server's facts.
+    settle_slowly(cx, "the thread", |_| !seen.sessions().is_empty());
+    let host = cx.update(|cx| crate::hosts::HostStore::global(cx).read(cx).hosts()[0].clone());
+    let prompt = seen.sessions()[0]["_meta"]["systemPrompt"]["append"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(prompt.contains("senior DevOps"), "{prompt}");
+    assert!(
+        prompt.contains(&format!("- Name: {}\n", host.name)),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("{}:{}", host.hostname, host.port)),
+        "{prompt}"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("suggest uptime -p", cx);
+    })
+    .unwrap();
+    press(cx, "enter");
+    settle_slowly(cx, "the suggestion", |cx| {
+        agent_transcript(&workspace, cx).contains(&"suggests: uptime -p".to_owned())
+    });
+    let card = cx.update(|cx| {
+        agent_transcript(&workspace, cx)
+            .iter()
+            .position(|line| line == "suggests: uptime -p")
+            .unwrap()
+    });
+    // Shown, not typed.
+    assert!(shown(cx, handle, &format!("agent-suggestion-{card}")));
+    assert!(!server_input(&server).contains("uptime"));
+
+    // "Save as snippet" opens the snippet form with it.
+    assert!(!shown(cx, handle, "snippet-save"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::SharedString::from(format!("agent-suggestion-save-{card}")),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(shown(cx, handle, "snippet-save"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // "Type at prompt" types it, without Return.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::SharedString::from(format!("agent-suggestion-type-{card}")),
+            cx,
+        );
+    })
+    .unwrap();
+    settle_slowly(cx, "the typed command", |_| {
+        server_input(&server).contains("uptime -p")
+    });
+    cx.run_until_parked();
+    let input = server_input(&server);
+    let after = &input[input.find("uptime -p").unwrap()..];
+    assert!(!after.contains('\r'), "typed without Return: {input:?}");
+
+    // From the terminal, "Explain the Screen" asks about what it shows.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(crate::agent::ExplainThis), cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "the question", |cx| {
+        agent_transcript(&workspace, cx)
+            .iter()
+            .any(|line| line.starts_with("you: Explain this, from my terminal on this server:"))
+    });
+}
+
+/// The agent turned on, with the scripted agent standing in for Claude
+/// Code's adapter.
+fn use_scripted_agent(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+) -> termon_agent::testing::Seen {
+    let (agent, seen) = termon_agent::testing::scripted_agent();
+    cx.update(|cx| {
+        crate::core(cx)
+            .agent()
+            .connect_with(|| termon_agent::AgentClient::connect(agent))
+    });
+    set_agent(cx, handle, |s| s.agent.enabled = true);
+    seen
+}
+
+/// Changes Settings → AI agent from the window.
+fn set_agent(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    edit: impl FnOnce(&mut termon_settings::Settings),
+) {
+    cx.update_window(handle, |_, window, cx| {
+        crate::settings::SettingsModel::global(cx)
+            .update(cx, |model, cx| model.update(edit, window, cx))
+            .detach();
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn agent_transcript(workspace: &Entity<Workspace>, cx: &App) -> Vec<String> {
+    workspace
+        .read(cx)
+        .active_session(cx)
+        .map(|session| session.read(cx).agent_transcript(cx))
+        .unwrap_or_default()
+}
+
+/// The message box sits at the bottom of the agent panel.
+fn composer_at_bottom(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let panel = window
+            .find(gpui_kit::SharedString::from("agent-panel"))
+            .bounds();
+        let composer = window
+            .find(gpui_kit::SharedString::from("agent-composer"))
+            .bounds();
+        panel.bottom() - composer.bottom() < gpui_kit::px(16.)
+    })
+    .unwrap()
+}
+
+fn agent_header(workspace: &Entity<Workspace>, cx: &App) -> (String, Vec<(String, String)>, bool) {
+    workspace
+        .read(cx)
+        .active_session(cx)
+        .map(|session| session.read(cx).agent_header(cx))
+        .unwrap_or_default()
+}
+
+#[gpui_kit::test]
+async fn claude_asks_before_running_a_command_on_the_tab_server(cx: &mut TestAppContext) {
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    // The scripted agent stands in for Claude Code's adapter.
+    use_scripted_agent(cx, handle);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let ask = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+        press(cx, "enter");
+    };
+
+    // ⌘⇧I opens the panel with its message field focused.
+    press(cx, &secondary("shift-i"));
+    assert!(shown(cx, handle, "agent-intro"));
+    // The thread opens while the panel does, before any message.
+    settle_slowly(cx, "the warm thread", |cx| {
+        workspace
+            .read(cx)
+            .active_session(cx)
+            .and_then(|session| session.read(cx).agent_panel())
+            .is_some_and(|panel| panel.read(cx).is_ready())
+    });
+    assert!(cx.update(|cx| agent_transcript(&workspace, cx)).is_empty());
+    assert!(
+        composer_at_bottom(cx, handle),
+        "empty: the box is at the bottom"
+    );
+
+    // A command waits on a card; nothing runs before the answer.
+    ask(cx, "run echo from-claude");
+    let card = wait_for_card(cx, &workspace);
+    let mut transcript = cx.update(|cx| agent_transcript(&workspace, cx));
+    transcript.sort();
+    assert_eq!(
+        transcript,
+        [
+            "asks: run `echo from-claude`",
+            "tool running: termon: run_command",
+            "you: run echo from-claude",
+        ]
+    );
+    assert!(server.seen().input.is_empty());
+    // ⌘Y answers the open card, as Allow does.
+    press(cx, &secondary("y"));
+    settle_slowly(cx, "the reply", |cx| {
+        agent_transcript(&workspace, cx)
+            .last()
+            .is_some_and(|line| line.starts_with("claude:"))
+    });
+    let transcript = cx.update(|cx| agent_transcript(&workspace, cx));
+    assert_eq!(
+        transcript[card], "Allow: run `echo from-claude`",
+        "{transcript:?}"
+    );
+    assert!(transcript.contains(&"tool done: termon: run_command".to_owned()));
+    assert_eq!(
+        transcript.last().unwrap(),
+        "claude: exit status: 0\nstdout:\nfrom-claude\n"
+    );
+    // The card shows what the command printed.
+    let outputs = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .active_session(cx)
+                .and_then(|session| session.read(cx).agent_panel())
+                .map(|panel| panel.read(cx).outputs())
+                .unwrap_or_default()
+        })
+    };
+    assert_eq!(outputs(cx), ["exit status: 0\nstdout:\nfrom-claude"]);
+    assert!(shown(cx, handle, &format!("agent-output-text-{card}")));
+    // It ran on its own channel: nothing was typed into the shell.
+    assert!(server.seen().input.is_empty());
+
+    assert!(composer_at_bottom(cx, handle), "with messages too");
+    // Send stays inside the panel, whatever the settings take.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let panel = window
+            .find(gpui_kit::SharedString::from("agent-panel"))
+            .bounds();
+        let send = window
+            .find(gpui_kit::SharedString::from("agent-send"))
+            .bounds();
+        assert!(send.right() <= panel.right(), "{send:?} in {panel:?}");
+    })
+    .unwrap();
+
+    // The thread took its title from the first message, and shows Claude's
+    // model and effort settings.
+    let (title, options, wide) = cx.update(|cx| agent_header(&workspace, cx));
+    assert_eq!(title, "run echo from-claude");
+    let ids: Vec<_> = options.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["model", "effort"], "{options:?}");
+    assert!(!wide);
+    assert!(shown(cx, handle, "agent-option-model"));
+    assert!(shown(cx, handle, "agent-option-effort"));
+
+    // Fill the tab hides the terminal; again puts it back.
+    click(cx, handle, "agent-wide");
+    assert!(cx.update(|cx| agent_header(&workspace, cx)).2);
+    assert!(!shown(cx, handle, "terminal"));
+    click(cx, handle, "agent-wide");
+    assert!(shown(cx, handle, "terminal"));
+
+    // Denied: Claude is told, and nothing runs.
+    ask(cx, "run warn nope");
+    let card = wait_for_card(cx, &workspace);
+    press(cx, &secondary("alt-z"));
+    settle_slowly(cx, "the refusal", |cx| {
+        agent_transcript(&workspace, cx)
+            .last()
+            .is_some_and(|line| line.contains("declined"))
+    });
+    let transcript = cx.update(|cx| agent_transcript(&workspace, cx));
+    assert_eq!(transcript[card], "Deny: run `warn nope`");
+    assert!(transcript.contains(&"tool failed: termon: run_command".to_owned()));
+
+    // Bypass permissions: the command runs without a card.
+    let panel = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .active_session(cx)
+                .and_then(|session| session.read(cx).agent_panel())
+                .unwrap()
+        })
+    };
+    let p = panel(cx);
+    cx.update(|cx| p.update(cx, |p, cx| p.set_mode(termon_agent::Mode::Bypass, cx)));
+    assert!(shown(cx, handle, "agent-mode"));
+    let cards = |cx: &App| {
+        agent_transcript(&workspace, cx)
+            .iter()
+            .filter(|line| line.starts_with("asks:") || line.starts_with("Allow"))
+            .count()
+    };
+    let before = cx.update(|cx| cards(cx));
+    ask(cx, "run echo no-card");
+    settle_slowly(cx, "the bypassed reply", |cx| {
+        agent_transcript(&workspace, cx)
+            .last()
+            .is_some_and(|line| line.contains("no-card\n"))
+    });
+    assert_eq!(cx.update(|cx| cards(cx)), before, "nothing asked");
+    // Without a card, the tool's row shows the output.
+    assert_eq!(
+        outputs(cx).last().map(String::as_str),
+        Some("exit status: 0\nstdout:\nno-card")
+    );
+    cx.update(|cx| p.update(cx, |p, cx| p.set_mode(termon_agent::Mode::AutoRead, cx)));
+
+    // Stop ends a running turn; ⌘⇧I hides the panel again.
+    ask(cx, "wait");
+    settle_window(cx, handle, "the stop button", |w| {
+        w.try_find(gpui_kit::SharedString::from("agent-stop"))
+            .is_some()
+    });
+    click(cx, handle, "agent-stop");
+    settle_slowly(cx, "the stop", |cx| {
+        agent_transcript(&workspace, cx)
+            .last()
+            .is_some_and(|line| line == "note: Stopped.")
+    });
+    // Esc stops a turn too.
+    ask(cx, "wait");
+    settle_window(cx, handle, "the stop button", |w| {
+        w.try_find(gpui_kit::SharedString::from("agent-stop"))
+            .is_some()
+    });
+    press(cx, "escape");
+    settle_slowly(cx, "the second stop", |cx| {
+        let transcript = agent_transcript(&workspace, cx);
+        transcript
+            .iter()
+            .filter(|line| *line == "note: Stopped.")
+            .count()
+            == 2
+    });
+    // A new thread starts empty.
+    cx.update(|cx| p.update(cx, |p, cx| p.set_mode(termon_agent::Mode::Bypass, cx)));
+    click(cx, handle, "agent-new");
+    assert!(cx.update(|cx| agent_transcript(&workspace, cx)).is_empty());
+    assert_eq!(
+        cx.update(|cx| p.read(cx).mode()),
+        termon_agent::Mode::AutoRead,
+        "bypass ends with the thread"
+    );
+    assert_eq!(cx.update(|cx| agent_header(&workspace, cx)).0, "");
+    assert!(shown(cx, handle, "agent-intro"));
+    press(cx, &secondary("shift-i"));
+    assert!(!shown(cx, handle, "agent-panel"));
+
+    // Ask AI in the bottom bar does the same.
+    click(cx, handle, "session-ask-ai");
+    assert!(shown(cx, handle, "agent-panel"));
+    click(cx, handle, "session-ask-ai");
+    assert!(!shown(cx, handle, "agent-panel"));
+}
+
+#[gpui_kit::test]
+async fn a_question_keeps_the_keyboard_when_its_tab_comes_back(cx: &mut TestAppContext) {
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    let draft = termon_hosts::HostDraft {
+        name: "Test box".into(),
+        hostname: "127.0.0.1".into(),
+        port: server.port.to_string(),
+        username: USER.into(),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        HostStore::global(cx).update(cx, |store, cx| {
+            store.create(draft, termon_core::PasswordChange::Keep, cx)
+        })
+    })
+    .await
+    .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let wait_for = |cx: &mut TestAppContext, id: &str| {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            render(cx, handle);
+            if exists(cx, handle, id.into()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{id} never appeared");
+    };
+    let (previous, next) = if cfg!(target_os = "macos") {
+        ("cmd-shift-[", "cmd-shift-]")
+    } else {
+        ("ctrl-pageup", "ctrl-pagedown")
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-search", cx);
+        window.input("Test", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    wait_for(cx, "session-trust");
+    press(cx, "tab");
+    press(cx, "enter");
+    wait_for(cx, "session-secret");
+
+    // Away to the library and back: the password field has the keyboard.
+    press(cx, previous);
+    assert!(exists(cx, handle, "host-search".into()), "in the library");
+    press(cx, next);
+    assert!(exists(cx, handle, "session-secret".into()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input(PASSWORD, cx);
+    })
+    .unwrap();
+    press(cx, "enter");
+    settle_slowly(cx, "greeting", |cx| {
+        active_session_text(&workspace, cx).contains("welcome")
+    });
+}
+
+#[gpui_kit::test]
+async fn a_question_in_a_background_tab_leaves_the_keyboard_alone(cx: &mut TestAppContext) {
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    let draft = termon_hosts::HostDraft {
+        name: "Test box".into(),
+        hostname: "127.0.0.1".into(),
+        port: server.port.to_string(),
+        username: USER.into(),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        HostStore::global(cx).update(cx, |store, cx| {
+            store.create(
+                draft,
+                termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                cx,
+            )
+        })
+    })
+    .await
+    .unwrap();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let (previous, next) = if cfg!(target_os = "macos") {
+        ("cmd-shift-[", "cmd-shift-]")
+    } else {
+        ("ctrl-pageup", "ctrl-pagedown")
+    };
+
+    // Open the host and go straight back to the library, before the
+    // server's key arrives.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-search", cx);
+        window.input("Test", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    press(cx, previous);
+    assert!(exists(cx, handle, "host-search".into()), "in the library");
+    // The question comes while the tab is hidden.
+    for _ in 0..100 {
+        cx.run_until_parked();
+        render(cx, handle);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Keys pressed in the library stay there: Enter doesn't answer it.
+    press(cx, "escape");
+    press(cx, "enter");
+    press(cx, next);
+    for _ in 0..500 {
+        cx.run_until_parked();
+        render(cx, handle);
+        if exists(cx, handle, "session-trust".into()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        exists(cx, handle, "session-trust".into()),
+        "the question is still open"
+    );
+    // And now it has the keyboard: Tab, Enter trusts.
+    press(cx, "tab");
+    press(cx, "enter");
+    settle_slowly(cx, "greeting", |cx| {
+        active_session_text(&workspace, cx).contains("welcome")
+    });
+}
+
+#[gpui_kit::test]
+async fn the_agent_thread_scrolls_and_follows_only_at_the_bottom(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let replies = |cx: &App| {
+        agent_transcript(&workspace, cx)
+            .iter()
+            .filter(|line| line.starts_with("claude:"))
+            .count()
+    };
+    let ask = |cx: &mut TestAppContext, text: &str| {
+        let before = cx.update(|cx| replies(cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+        press(cx, "enter");
+        settle_slowly(cx, "the reply", |cx| replies(cx) > before);
+        render(cx, handle);
+        render(cx, handle);
+    };
+    let panel = cx.update(|cx| workspace.read(cx).active_session(cx).unwrap().downgrade());
+    let scroll = |cx: &mut TestAppContext| {
+        render(cx, handle);
+        cx.update(|cx| {
+            panel
+                .upgrade()
+                .and_then(|s| s.read(cx).agent_panel())
+                .map(|p| p.read(cx).scroll_state())
+                .unwrap()
+        })
+    };
+
+    press(cx, &secondary("shift-i"));
+    let long = "a long message that wraps over a few lines in the panel ".repeat(4);
+    for i in 0..8 {
+        ask(cx, &format!("{i}: {long}"));
+    }
+    // More than fits: it scrolls, and nothing was squeezed to make it fit.
+    let (offset, max) = scroll(cx);
+    assert!(max > 100., "the thread overflows: {max}");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for i in 0..3 {
+            let id = gpui_kit::SharedString::from(format!("agent-user-{i}"));
+            if let Some(item) = window.try_find(id) {
+                assert!(
+                    item.bounds().size.height > px(30.),
+                    "{i}: {:?}",
+                    item.bounds()
+                );
+            }
+        }
+    })
+    .unwrap();
+    // At the bottom, it follows new replies.
+    assert!(max - offset < 2., "at the bottom: {offset} of {max}");
+
+    // A card that comes in while the user is scrolled up: ⌘Y shows it
+    // first, and only answers it once it's in view.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("run echo late", cx);
+    })
+    .unwrap();
+    press(cx, "enter");
+    wait_for_card(cx, &workspace);
+    render(cx, handle);
+    let (offset, _) = scroll(cx);
+    let bounds = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find(gpui_kit::SharedString::from("agent-scroll"))
+                .bounds()
+        })
+        .unwrap();
+    let (x, y) = (f32::from(bounds.center().x), f32::from(bounds.center().y));
+    scroll_at(cx, handle, x, y, 400.);
+    let (up, _) = scroll(cx);
+    assert!(up < offset - 100., "scrolled up: {up} from {offset}");
+    let before = cx.update(|cx| replies(cx));
+    press(cx, &secondary("y"));
+    render(cx, handle);
+    let (shown, _) = scroll(cx);
+    assert!(
+        shown > up + 100.,
+        "the card came into view: {shown} from {up}"
+    );
+    assert!(
+        agent_transcript_has_open_card(&workspace, cx),
+        "not answered unseen"
+    );
+    press(cx, &secondary("y"));
+    settle_slowly(cx, "the late reply", |cx| replies(cx) > before);
+    render(cx, handle);
+    let (after, max) = scroll(cx);
+    assert!(max - after < 2., "following again: {after} of {max}");
+}
+
+fn agent_transcript_has_open_card(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| {
+        agent_transcript(workspace, cx)
+            .iter()
+            .any(|line| line.starts_with("asks:"))
+    })
+}
+
+/// Writes `count` small files into a fresh folder.
+fn big_folder(name: &str, count: usize) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("termon-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..count {
+        std::fs::write(dir.join(format!("file-{i:05}.log")), b"x").unwrap();
+    }
+    dir
+}
+
+/// A draw as the app does it. `render_frame` refreshes the window first,
+/// which redraws cached views too.
+fn draw(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+async fn a_big_folder_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+    let folder = big_folder("big-folder", 2000);
+    let (_runtime, server, handle, _workspace) = live_session(cx).await;
+    server.serve_files(&folder);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("shift-e"), cx);
+    })
+    .unwrap();
+    settle_window(cx, handle, "the listing", |w| {
+        row_shown(w, "file-00000.log")
+    });
+    assert!(
+        cx.update_window(handle, |_, w, _| !row_shown(w, "file-01999.log"))
+            .unwrap(),
+        "rows far below the fold aren't built"
+    );
+    // Rows span the list, so the size and date columns line up.
+    let (row, list) = cx
+        .update_window(handle, |_, window, _| {
+            (
+                window.find("file-row-file-00000.log").bounds().size.width,
+                window.find("files-scroll").bounds().size.width,
+            )
+        })
+        .unwrap();
+    assert!(row > list * 0.95, "row {row:?} of list {list:?}");
+    // Typing a name still reaches them: the list scrolls to it.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("file-row-file-00000.log", cx);
+        for key in "file-01999".chars() {
+            window.press(&key.to_string(), cx);
+        }
+    })
+    .unwrap();
+    settle_window(cx, handle, "the last row", |w| {
+        row_shown(w, "file-01999.log")
+    });
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[gpui_kit::test]
+async fn terminal_output_leaves_the_agent_thread_as_drawn(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("shift-i"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let session = cx
+        .update(|cx| workspace.read(cx).active_session(cx))
+        .expect("session");
+    let panel = cx
+        .update(|cx| session.read(cx).agent_panel())
+        .expect("agent panel");
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.fill_for_timing(100, cx)));
+    draw(cx, handle);
+    draw(cx, handle);
+
+    // A long thread builds only what's in view: the bottom.
+    let found = |cx: &mut TestAppContext, id: &str| {
+        cx.update_window(handle, |_, window, _| {
+            window
+                .try_find(gpui_kit::SharedString::from(id.to_owned()))
+                .is_some()
+        })
+        .unwrap()
+    };
+    assert!(found(cx, "agent-reply-299"), "the last reply is in view");
+    assert!(!found(cx, "agent-user-0"), "the first isn't built");
+
+    // Output in the terminal redraws the terminal, not the thread.
+    let before = cx.update(|cx| panel.read(cx).renders());
+    for _ in 0..10 {
+        cx.update(|cx| session.update(cx, |_, cx| cx.notify()));
+        draw(cx, handle);
+    }
+    assert_eq!(cx.update(|cx| panel.read(cx).renders()), before);
+
+    // A change in the thread does redraw it.
+    cx.update(|cx| panel.update(cx, |_, cx| cx.notify()));
+    draw(cx, handle);
+    assert_eq!(cx.update(|cx| panel.read(cx).renders()), before + 1);
+}
+
+/// Frame times with a big folder and a long thread open, for comparing
+/// changes (debug builds: compare runs, not against 16 ms).
+/// `cargo test -p termon-ui frame_times -- --ignored --nocapture`
+#[gpui_kit::test]
+#[ignore = "timing harness"]
+async fn frame_times(cx: &mut TestAppContext) {
+    let folder = big_folder("frame-times", 3000);
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    server.serve_files(&folder);
+    let session = cx
+        .update(|cx| workspace.read(cx).active_session(cx))
+        .expect("session");
+    let time = |cx: &mut TestAppContext, label: &str, notify: &dyn Fn(&mut App)| {
+        let frames = 30;
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            cx.update(|cx| notify(cx));
+            draw(cx, handle);
+        }
+        let ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(frames);
+        println!("{label}: {ms:.2} ms/frame");
+    };
+    let output = {
+        let session = session.clone();
+        move |cx: &mut App| session.update(cx, |_, cx| cx.notify())
+    };
+    time(cx, "terminal output", &output);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("shift-e"), cx);
+    })
+    .unwrap();
+    settle_window(cx, handle, "the listing", |w| {
+        row_shown(w, "file-00000.log")
+    });
+    time(cx, "terminal output, 3000 files open", &output);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("shift-e"), cx);
+        window.press(&secondary("shift-i"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let panel = cx
+        .update(|cx| session.read(cx).agent_panel())
+        .expect("agent panel");
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.fill_for_timing(100, cx)));
+    time(cx, "terminal output, 100-turn thread open", &output);
+    let streaming = {
+        let panel = panel.clone();
+        move |cx: &mut App| panel.update(cx, |_, cx| cx.notify())
+    };
+    time(cx, "reply streaming, 100-turn thread", &streaming);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+// Settings persistence, store events and per-tab subscriptions.
+
+#[gpui_kit::test]
+async fn the_last_settings_edit_is_the_one_saved(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx).await;
+    // The first write is slow, so an unserialised second write would finish
+    // before it and the older snapshot would end up on disk.
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let executor = cx.executor();
+    cx.update(|cx| {
+        let written = written.clone();
+        SettingsModel::global(cx).update(cx, |model, _| {
+            model.set_save(move |settings| {
+                let written = written.clone();
+                let delay = if settings.terminal.font_size == Some(20) {
+                    200
+                } else {
+                    10
+                };
+                let timer = executor.timer(Duration::from_millis(delay));
+                Box::pin(async move {
+                    timer.await;
+                    written.lock().unwrap().push(settings.terminal.font_size);
+                    Ok(())
+                })
+            })
+        })
+    });
+    let mut saves = Vec::new();
+    for size in [20, 21] {
+        let task = cx
+            .update_window(handle, |_, window, cx| {
+                SettingsModel::global(cx).update(cx, |model, cx| {
+                    model.update(|s| s.terminal.font_size = Some(size), window, cx)
+                })
+            })
+            .unwrap();
+        saves.push(task);
+    }
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    for save in saves {
+        save.await.expect("saved");
+    }
+    assert_eq!(*written.lock().unwrap(), [Some(20), Some(21)]);
+}
+
+#[gpui_kit::test]
+async fn snippet_scopes_follow_deleted_hosts_even_when_the_count_holds(cx: &mut TestAppContext) {
+    open_workspace(cx).await;
+    let draft = |hostname: &str| termon_hosts::HostDraft {
+        hostname: hostname.into(),
+        ..Default::default()
+    };
+    let gone = create_host(cx, draft("gone.example.com"));
+    let kept = create_host(cx, draft("kept.example.com"));
+    save_snippet(
+        cx,
+        termon_core::SnippetDraft {
+            name: "Uptime".into(),
+            body: "uptime".into(),
+            hosts: vec![gone.id, kept.id],
+            ..Default::default()
+        },
+    );
+    let scoped = |cx: &App| {
+        crate::snippets::SnippetStore::global(cx)
+            .read(cx)
+            .snippets()[0]
+            .hosts
+            .clone()
+    };
+
+    // Another device deleted one host and added one: the count is unchanged.
+    let core = cx.update(|cx| crate::core(cx).clone());
+    let hosts = core.hosts();
+    cx.foreground_executor()
+        .block_on(hosts.delete(gone.id))
+        .expect("deleted");
+    cx.foreground_executor()
+        .block_on(hosts.create(draft("new.example.com"), termon_core::PasswordChange::Keep))
+        .expect("created");
+    cx.update(|cx| HostStore::global(cx).update(cx, |store, cx| store.reload(cx)));
+    settle(cx, |cx| scoped(cx) == [kept.id]);
+
+    // Deleting a group drops it from snippet scopes too.
+    let group = create_group(cx, "Web");
+    save_snippet(
+        cx,
+        termon_core::SnippetDraft {
+            name: "Disk".into(),
+            body: "df -h".into(),
+            groups: vec![group.id],
+            ..Default::default()
+        },
+    );
+    cx.update(|cx| {
+        HostStore::global(cx)
+            .update(cx, |store, cx| store.delete_group(group.id, cx))
+            .detach();
+    });
+    settle(cx, |cx| {
+        crate::snippets::SnippetStore::global(cx)
+            .read(cx)
+            .snippets()
+            .iter()
+            .all(|snippet| snippet.groups.is_empty())
+    });
+}
+
+#[gpui_kit::test]
+async fn closed_tabs_release_their_subscriptions(cx: &mut TestAppContext) {
+    use termon_core::{Layout, LayoutNode};
+    let (handle, workspace) = open_workspace(cx).await;
+    let host = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "idle.example.com".into(),
+            ..Default::default()
+        },
+    )
+    .id;
+    let before = cx.update(|cx| workspace.read(cx).subscription_count());
+    let pane = || LayoutNode::Pane {
+        host,
+        files_only: false,
+    };
+    let layout = Layout {
+        tabs: vec![pane(), pane(), pane()],
+        active: 1,
+    };
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |w, cx| w.restore(layout, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| workspace.read(cx).sessions(cx).len()), 3);
+    for _ in 0..8 {
+        cx.update_window(handle, |_, window, cx| window.press(&secondary("w"), cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update(|cx| {
+        assert!(workspace.read(cx).sessions(cx).is_empty());
+        assert_eq!(workspace.read(cx).subscription_count(), before);
+    });
+}
+
+// Agent panel and Files panel: work kept out of rendering.
+
+#[gpui_kit::test]
+async fn a_write_card_is_diffed_once_and_its_rows_follow_without_a_render(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&secondary("shift-i"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let panel = cx
+        .update(|cx| {
+            workspace
+                .read(cx)
+                .active_session(cx)
+                .and_then(|session| session.read(cx).agent_panel())
+        })
+        .expect("agent panel");
+
+    let before = crate::agent::diffs_computed();
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.ask_for_test(
+                termon_agent::Action::WriteFile {
+                    path: "/etc/motd".into(),
+                    before: Some("hello\n".into()),
+                    after: "hello\nworld\n".into(),
+                },
+                cx,
+            );
+            assert!(panel.rows_in_sync(), "the rows follow the thread at once");
+        })
+    });
+    assert_eq!(crate::agent::diffs_computed(), before + 1);
+    draw(cx, handle);
+    assert!(
+        cx.update_window(handle, |_, window, _| window
+            .try_find("agent-diff")
+            .is_some())
+            .unwrap(),
+        "the card shows its diff"
+    );
+
+    // Each redraw (a streamed chunk, say) draws the diff it has.
+    for _ in 0..10 {
+        cx.update(|cx| panel.update(cx, |_, cx| cx.notify()));
+        draw(cx, handle);
+    }
+    assert_eq!(
+        crate::agent::diffs_computed(),
+        before + 1,
+        "drawing the card doesn't diff again"
+    );
+}
+
+// Settings: one page at a time, controls that follow the saved settings.
+
+#[gpui_kit::test]
+async fn settings_open_on_a_page_and_follow_changes_made_elsewhere(cx: &mut TestAppContext) {
+    use crate::settings::SettingsSection;
+    let (handle, workspace) = open_workspace(cx).await;
+    let open = |cx: &mut TestAppContext, section: SettingsSection| {
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_settings(section, window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let page = cx.update(|cx| workspace.read(cx).settings_page());
+
+    open(cx, SettingsSection::Data);
+    assert_eq!(
+        cx.update(|cx| page.read(cx).section(cx)),
+        SettingsSection::Data
+    );
+    assert!(shown(cx, handle, "database-path"));
+    assert!(!shown(cx, handle, "font-preview"));
+
+    // The font size buttons save, and the preview is there to judge it.
+    open(cx, SettingsSection::Appearance);
+    assert!(shown(cx, handle, "font-preview"));
+    let theme_size = cx.update(|cx| f32::from(cx.theme().mono_font_size).round() as u16);
+    cx.update_window(handle, |_, window, cx| window.click("font-larger", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let font_size = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            SettingsModel::global(cx)
+                .read(cx)
+                .settings()
+                .terminal
+                .font_size
+        })
+    };
+    assert_eq!(font_size(cx), Some(theme_size + 1));
+
+    // A change made elsewhere (another window, a reset) shows in the
+    // controls that keep their own state.
+    cx.update_window(handle, |_, window, cx| {
+        SettingsModel::global(cx).update(cx, |model, cx| {
+            model
+                .update(
+                    |s| {
+                        s.terminal.scrollback = 50_000;
+                        s.terminal.font_family = Some("Fira Code".into());
+                    },
+                    window,
+                    cx,
+                )
+                .detach()
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (lines, family) = cx.update(|cx| page.read(cx).shown_values(cx));
+    assert_eq!(lines.as_deref(), Some("50,000 lines"));
+    assert_eq!(family.as_ref(), "Fira Code");
+}
+
+#[gpui_kit::test]
+async fn a_fleet_panel_tracks_each_hosts_run_until_a_new_thread(cx: &mut TestAppContext) {
+    use termon_agent::{AgentEvent, HostRun};
+    let (handle, _workspace) = open_workspace(cx).await;
+    let panel = cx
+        .update_window(handle, |_, window, cx| {
+            let scope = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
+            cx.new(|cx| crate::agent::AgentPanel::fleet(scope, window, cx))
+        })
+        .unwrap();
+    let fleet = |host: &str, run: HostRun| AgentEvent::Fleet {
+        host: host.into(),
+        name: format!("{host}-name"),
+        run,
+    };
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_for_test(fleet("a", HostRun::Running), cx);
+            panel.apply_for_test(fleet("b", HostRun::Running), cx);
+            // A later state for a host replaces its entry, in place.
+            panel.apply_for_test(fleet("a", HostRun::Done { ok: true }), cx);
+            panel.apply_for_test(fleet("b", HostRun::Failed("needs sign-in".into())), cx);
+        })
+    });
+    let runs = cx.update(|cx| panel.read(cx).host_runs().to_vec());
+    assert_eq!(
+        runs,
+        vec![
+            ("a".into(), "a-name".into(), HostRun::Done { ok: true }),
+            (
+                "b".into(),
+                "b-name".into(),
+                HostRun::Failed("needs sign-in".into())
+            ),
+        ]
+    );
+    assert!(!cx.update(|cx| panel.read(cx).is_busy()));
+
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.new_thread_for_test(window, cx))
+    })
+    .unwrap();
+    assert!(cx.update(|cx| panel.read(cx).host_runs().is_empty()));
+}
+
+#[gpui_kit::test]
+async fn a_fleet_command_shows_its_output_in_its_card(cx: &mut TestAppContext) {
+    use termon_agent::{Action, AgentEvent, AuditEntry, Decision, Outcome};
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    let action = Action::RunOn {
+        host: "web-1".into(),
+        command: "systemctl restart nginx".into(),
+    };
+    // In the order the adapter sends them: the call, then its question.
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_for_test(
+                AgentEvent::ToolStarted {
+                    id: "t1".into(),
+                    title: "mcp__termon__fleet_run".into(),
+                },
+                cx,
+            );
+            panel.ask_for_test(action.clone(), cx);
+        })
+    });
+    // The card is drawn, so the keyboard may answer it.
+    render(cx, handle);
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.answer_first_for_test(Decision::Allow, cx)
+        })
+    });
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_for_test(
+                AgentEvent::Audit(AuditEntry {
+                    action: action.summary(),
+                    tool: "fleet_run",
+                    outcome: Outcome::Ran { ok: true },
+                    output: Some("exit status 0\n".into()),
+                }),
+                cx,
+            );
+            panel.apply_for_test(
+                AgentEvent::ToolFinished {
+                    id: "t1".into(),
+                    ok: true,
+                },
+                cx,
+            );
+        })
+    });
+    // One card, holding the output and its call's check; no row of its own.
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).outputs()),
+        vec!["exit status 0".to_owned()]
+    );
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).shown_rows()),
+        vec![
+            "Allow: run `systemctl restart nginx` on web-1 (tool done: mcp__termon__fleet_run)"
+                .to_owned()
+        ]
+    );
+}
+
+/// The fleet page's thread, as `agent_transcript` lines.
+fn fleet_transcript(page: &Entity<crate::fleet::FleetPage>, cx: &App) -> String {
+    page.read(cx).panel().read(cx).transcript().join("\n")
+}
+
+#[gpui_kit::test]
+async fn the_fleet_page_checks_every_host_in_scope_and_stop_all_ends_it(cx: &mut TestAppContext) {
+    use termon_agent::HostRun;
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    // Two hosts tagged web and one db host on the same test server; the
+    // server's key isn't trusted.
+    let mut ids = Vec::new();
+    for (name, tags) in [("web-01", "web"), ("web-02", "web"), ("db-01", "db")] {
+        let draft = termon_hosts::HostDraft {
+            name: name.into(),
+            hostname: "127.0.0.1".into(),
+            port: server.port.to_string(),
+            username: USER.into(),
+            tags: tags.into(),
+            ..Default::default()
+        };
+        let host = cx
+            .update(|cx| {
+                HostStore::global(cx).update(cx, |store, cx| {
+                    store.create(
+                        draft,
+                        termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                        cx,
+                    )
+                })
+            })
+            .await
+            .unwrap();
+        ids.push(host.id);
+    }
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 3);
+
+    // Open the Fleet page and set the scope: the grid shows the hosts in it.
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::ShowFleet), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| workspace.read(cx).destination()),
+        crate::shell::Destination::Fleet
+    );
+    let page = cx.update(|cx| workspace.read(cx).fleet_page().clone());
+    cx.update_window(handle, |_, window, cx| {
+        page.update(cx, |page, cx| page.set_scope("tag:web", window, cx))
+    })
+    .unwrap();
+    render(cx, handle);
+    let card = |id: &termon_hosts::HostId| format!("fleet-host-{id}");
+    assert!(exists(cx, handle, card(&ids[0])));
+    assert!(exists(cx, handle, card(&ids[1])));
+    assert!(!exists(cx, handle, card(&ids[2])));
+    // A scope that doesn't parse says why.
+    cx.update_window(handle, |_, window, cx| {
+        page.update(cx, |page, cx| page.set_scope("tag:", window, cx))
+    })
+    .unwrap();
+    render(cx, handle);
+    assert!(exists(cx, handle, "fleet-scope-error".into()));
+    assert!(!exists(cx, handle, card(&ids[0])));
+
+    // Ask: every host in scope is checked, and fails to sign in quietly.
+    cx.update_window(handle, |_, window, cx| {
+        page.update(cx, |page, cx| {
+            page.set_scope("tag:web", window, cx);
+            page.ask("fleet all uptime", window, cx);
+        })
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        let runs = page.read(cx).host_runs(cx);
+        runs.len() == 2 && runs.iter().all(|(_, _, r)| matches!(r, HostRun::Failed(_)))
+    });
+    let runs = cx.update(|cx| page.read(cx).host_runs(cx));
+    assert!(
+        runs.iter()
+            .all(|(_, _, r)| matches!(r, HostRun::Failed(why) if why.contains("needs sign-in"))),
+        "{runs:?}"
+    );
+    render(cx, handle);
+
+    // The thread was opened with the fleet playbook and the scope.
+    let session = seen.sessions().last().cloned().unwrap();
+    let prompt = session["_meta"]["systemPrompt"]["append"].as_str().unwrap();
+    assert!(prompt.contains("fleet_hosts") && prompt.contains("- Scope: tag:web"));
+
+    // A change on several hosts is refused by Termon, not run.
+    settle(cx, |cx| !page.read(cx).busy(cx));
+    cx.update_window(handle, |_, window, cx| {
+        page.update(cx, |page, cx| {
+            page.ask("fleet tag:web systemctl restart nginx", window, cx)
+        })
+    })
+    .unwrap();
+    settle(cx, |cx| fleet_transcript(&page, cx).contains("one host"));
+    assert!(
+        !server.seen().commands.iter().any(|c| c.contains("restart")),
+        "{:?}",
+        server.seen().commands
+    );
+
+    // Stop all, from its keys wherever focus is, ends a waiting turn.
+    settle(cx, |cx| !page.read(cx).busy(cx));
+    cx.update_window(handle, |_, window, cx| {
+        page.update(cx, |page, cx| page.ask("wait", window, cx))
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        page.read(cx).busy(cx) && fleet_transcript(&page, cx).contains("Working…")
+    });
+    let stop_keys = if cfg!(target_os = "macos") {
+        "cmd-shift-escape"
+    } else {
+        "ctrl-alt-shift-escape"
+    };
+    cx.update_window(handle, |_, window, cx| window.press(stop_keys, cx))
+        .unwrap();
+    settle(cx, |cx| !page.read(cx).busy(cx));
+    drop(runtime);
+}
+
+#[gpui_kit::test]
+async fn tag_levels_and_autonomous_hosts_are_set_in_settings(cx: &mut TestAppContext) {
+    use crate::settings::SettingsSection;
+    use gpui_kit::test::TestQueryExt as _;
+    let (handle, workspace) = open_workspace(cx).await;
+    let draft = termon_hosts::HostDraft {
+        hostname: "web1.example.com".into(),
+        tags: "Web, db".into(),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        HostStore::global(cx).update(cx, |store, cx| {
+            store.create(draft, termon_core::PasswordChange::Keep, cx)
+        })
+    })
+    .detach();
+    settle(cx, |cx| HostStore::global(cx).read(cx).hosts().len() == 1);
+
+    set_agent(cx, handle, |s| {
+        s.agent
+            .set_tag_access("web", termon_settings::HostAccess::Autonomous);
+    });
+    let levels = cx.update(|cx| {
+        termon_core::fleet_levels(&SettingsModel::global(cx).read(cx).settings().agent)
+    });
+    assert_eq!(
+        levels.tags.get("web"),
+        Some(&termon_agent::Level::Autonomous)
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_settings(SettingsSection::Agent, window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // The tag table sits below the fold.
+    for _ in 0..8 {
+        render(cx, handle);
+        scroll_at(cx, handle, 700., 200., -600.);
+    }
+    assert!(shown(cx, handle, "agent-tag-web-level"));
+    assert!(shown(cx, handle, "agent-tag-db-level"));
+
+    click(cx, handle, "agent-tag-web-level");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let item = window.find_by_label("Read-only");
+        click_point(window, item.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let agent = |cx: &mut TestAppContext| {
+        cx.update(|cx| SettingsModel::global(cx).read(cx).settings().agent.clone())
+    };
+    assert_eq!(
+        agent(cx).tag_access("web"),
+        termon_settings::HostAccess::ReadOnly
+    );
+
+    // "Never run": one pattern per line, trimmed, saved when the box loses focus.
+    // (Test windows are never active, so focus events are sent by hand.)
+    assert!(shown(cx, handle, "agent-fleet-forbidden"));
+    let page = cx.update(|cx| workspace.read(cx).settings_page());
+    let forbidden = cx.update(|cx| page.read(cx).forbidden_input(cx));
+    cx.update_window(handle, |_, window, cx| {
+        forbidden.update(cx, |input, cx| {
+            input.set_value("helm uninstall\n\n  rm -rf /data  ", window, cx);
+        });
+    })
+    .unwrap();
+    assert!(
+        agent(cx).fleet_forbidden.is_empty(),
+        "typing alone doesn't save"
+    );
+    cx.update(|cx| {
+        forbidden.update(cx, |_, cx| {
+            cx.emit(gpui_kit::component::input::InputEvent::Blur)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        agent(cx).fleet_forbidden,
+        vec!["helm uninstall".to_owned(), "rm -rf /data".to_owned()]
+    );
+}
+
+/// Opens the Fleet page and returns it.
+fn show_fleet(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+) -> Entity<crate::fleet::FleetPage> {
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::ShowFleet), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| workspace.read(cx).fleet_page().clone())
+}
+
+fn fleet_do(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    page: &Entity<crate::fleet::FleetPage>,
+    f: impl FnOnce(
+        &mut crate::fleet::FleetPage,
+        &mut gpui_kit::Window,
+        &mut gpui_kit::Context<crate::fleet::FleetPage>,
+    ),
+) {
+    cx.update_window(handle, |_, window, cx| {
+        page.update(cx, |page, cx| f(page, window, cx))
+    })
+    .unwrap();
+}
+
+/// The scope the last agent session was opened with.
+fn last_session_prompt(seen: &termon_agent::testing::Seen) -> String {
+    let session = seen.sessions().last().cloned().unwrap();
+    session["_meta"]["systemPrompt"]["append"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn press_stop_all(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    let keys = if cfg!(target_os = "macos") {
+        "cmd-shift-escape"
+    } else {
+        "ctrl-alt-shift-escape"
+    };
+    cx.update_window(handle, |_, window, cx| window.press(keys, cx))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+async fn a_fleet_threads_scope_is_fixed_when_it_opens(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+
+    // New thread warms a session with the box's scope.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("tag:web", window, cx)
+    });
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.new_thread_for_test(window, cx))
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        page.read(cx).grid_scope(cx) == "Thread scope: tag:web" && !seen.sessions().is_empty()
+    });
+    assert!(last_session_prompt(&seen).contains("- Scope: tag:web\n"));
+
+    // Changing the scope of an empty thread drops the warm session quietly;
+    // the next message opens one with the new scope.
+    let opened = seen.sessions().len();
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("tag:db", window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| page.read(cx).grid_scope(cx)),
+        "Scope: tag:db"
+    );
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("hello", window, cx)
+    });
+    settle(cx, |cx| {
+        seen.sessions().len() > opened && !page.read(cx).busy(cx)
+    });
+    assert!(last_session_prompt(&seen).contains("- Scope: tag:db\n"));
+    assert!(
+        !cx.update(|cx| fleet_transcript(&page, cx))
+            .contains("Scope changed")
+    );
+
+    // Mid-thread: a notice, and the next message starts a thread with it.
+    let opened = seen.sessions().len();
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("all", window, cx)
+    });
+    settle(cx, |cx| {
+        fleet_transcript(&page, cx)
+            .contains("Scope changed to all: your next message starts a new thread with it.")
+    });
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("again", window, cx)
+    });
+    settle(cx, |cx| {
+        seen.sessions().len() > opened && !page.read(cx).busy(cx)
+    });
+    assert!(last_session_prompt(&seen).contains("- Scope: all\n"));
+
+    // While a turn runs, the thread keeps its scope.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("wait", window, cx)
+    });
+    settle(cx, |cx| page.read(cx).busy(cx));
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("tag:other", window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| page.read(cx).grid_scope(cx)),
+        "Thread scope: all"
+    );
+    press_stop_all(cx, handle);
+    settle(cx, |cx| !page.read(cx).busy(cx));
+}
+
+#[gpui_kit::test]
+async fn fleet_levels_apply_to_an_open_thread(cx: &mut TestAppContext) {
+    use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    let draft = termon_hosts::HostDraft {
+        name: "web-01".into(),
+        hostname: "127.0.0.1".into(),
+        port: server.port.to_string(),
+        username: USER.into(),
+        ..Default::default()
+    };
+    let host = cx
+        .update(|cx| {
+            HostStore::global(cx).update(cx, |store, cx| {
+                store.create(
+                    draft,
+                    termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                    cx,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    let page = show_fleet(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("hosts all", window, cx)
+    });
+    settle(cx, |cx| {
+        !page.read(cx).busy(cx) && fleet_transcript(&page, cx).contains("web-01")
+    });
+    let opened = seen.sessions().len();
+
+    // Off in Settings: the open thread can't reach it any more.
+    let id = host.id.to_string();
+    set_agent(cx, handle, move |s| {
+        s.agent.set_access(&id, termon_settings::HostAccess::Off)
+    });
+    cx.run_until_parked();
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("fleet web-01 uptime", window, cx)
+    });
+    settle(cx, |cx| {
+        !page.read(cx).busy(cx) && fleet_transcript(&page, cx).contains("agent is off")
+    });
+    assert_eq!(seen.sessions().len(), opened, "the same thread");
+    assert!(cx.update(|cx| page.read(cx).host_runs(cx)).is_empty());
+    assert!(
+        !server.seen().commands.iter().any(|c| c.contains("uptime")),
+        "{:?}",
+        server.seen().commands
+    );
+    drop(runtime);
+}
+
+#[gpui_kit::test]
+async fn stop_all_kills_a_running_fleet_command(cx: &mut TestAppContext) {
+    use termon_agent::HostRun;
+
+    // A host whose key the tab trusted; the agent may act on it alone.
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    let id = cx.update(|cx| HostStore::global(cx).read(cx).hosts()[0].id);
+    let key = id.to_string();
+    set_agent(cx, handle, move |s| {
+        s.agent
+            .set_access(&key, termon_settings::HostAccess::Autonomous)
+    });
+    let page = show_fleet(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("fleet Box hang", window, cx)
+    });
+    settle(cx, |cx| {
+        page.read(cx)
+            .host_runs(cx)
+            .iter()
+            .any(|(_, _, run)| *run == HostRun::Running)
+            && server.seen().commands.iter().any(|c| c == "hang")
+    });
+
+    let pressed = std::time::Instant::now();
+    press_stop_all(cx, handle);
+    settle(cx, |_| server.seen().closed.iter().any(|c| c == "hang"));
+    assert!(
+        pressed.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        pressed.elapsed()
+    );
+    settle(cx, |cx| {
+        page.read(cx)
+            .host_runs(cx)
+            .iter()
+            .any(|(_, _, run)| matches!(run, HostRun::Failed(why) if why.contains("interrupted")))
+            && !page.read(cx).busy(cx)
+    });
+    render(cx, handle);
+    assert!(exists(cx, handle, format!("fleet-host-{id}")));
+}
+
+#[gpui_kit::test]
+async fn fleet_cards_name_the_host_and_offer_no_prompt(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_for_test(
+                termon_agent::AgentEvent::Suggested {
+                    command: "uptime".into(),
+                },
+                cx,
+            );
+            panel.ask_for_test(
+                termon_agent::Action::RunOn {
+                    host: "web-01".into(),
+                    command: "systemctl restart nginx".into(),
+                },
+                cx,
+            );
+            panel.ask_for_test(
+                termon_agent::Action::ReadFile {
+                    path: "web-01:/etc/hostname".into(),
+                },
+                cx,
+            );
+        })
+    });
+    render(cx, handle);
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).open_questions()),
+        vec![
+            "Run this command on web-01?".to_owned(),
+            "Read this file on web-01?".to_owned(),
+        ]
+    );
+    // A suggestion can be saved, but there's no prompt to type it at.
+    assert!(exists(cx, handle, "agent-suggestion-save-0".into()));
+    assert!(!exists(cx, handle, "agent-suggestion-type-0".into()));
+    assert!(exists(cx, handle, "agent-approval-1".into()));
+    assert!(exists(cx, handle, "agent-approval-2".into()));
+}
+
+async fn add_fleet_host(
+    cx: &mut TestAppContext,
+    server: &termon_ssh::testing::TestServer,
+    name: &str,
+) -> termon_hosts::Host {
+    use termon_ssh::testing::{PASSWORD, USER};
+    let draft = termon_hosts::HostDraft {
+        name: name.into(),
+        hostname: "127.0.0.1".into(),
+        port: server.port.to_string(),
+        username: USER.into(),
+        ..Default::default()
+    };
+    let create = cx.update(|cx| {
+        HostStore::global(cx).update(cx, |store, cx| {
+            store.create(
+                draft,
+                termon_core::PasswordChange::Set(termon_core::Secret::new(PASSWORD)),
+                cx,
+            )
+        })
+    });
+    create.await.unwrap()
+}
+
+fn focus_fleet_panel(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    page: &Entity<crate::fleet::FleetPage>,
+) {
+    use gpui_kit::Focusable as _;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let focus = page.read(cx).panel().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn escape_in_the_fleet_panel_ends_its_commands_and_it_has_no_mode_menu(
+    cx: &mut TestAppContext,
+) {
+    use termon_agent::HostRun;
+
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    let key = cx.update(|cx| HostStore::global(cx).read(cx).hosts()[0].id.to_string());
+    set_agent(cx, handle, move |s| {
+        s.agent
+            .set_access(&key, termon_settings::HostAccess::Autonomous)
+    });
+    let page = show_fleet(cx, handle, &workspace);
+    // Its tools ask per host level, not per mode.
+    assert!(!exists(cx, handle, "agent-mode".into()));
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("fleet Box hang", window, cx)
+    });
+    settle(cx, |cx| {
+        page.read(cx)
+            .host_runs(cx)
+            .iter()
+            .any(|(_, _, run)| *run == HostRun::Running)
+            && server.seen().commands.iter().any(|c| c == "hang")
+    });
+    focus_fleet_panel(cx, handle, &page);
+    cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+        .unwrap();
+    settle(cx, |_| server.seen().closed.iter().any(|c| c == "hang"));
+    settle(cx, |cx| {
+        page.read(cx)
+            .host_runs(cx)
+            .iter()
+            .any(|(_, _, run)| matches!(run, HostRun::Failed(why) if why.contains("interrupted")))
+    });
+}
+
+#[gpui_kit::test]
+async fn always_on_a_fleet_read_covers_the_host_for_the_thread(cx: &mut TestAppContext) {
+    use termon_ssh::testing::{MethodKind, TestServer};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(TestServer::start(&[MethodKind::Password], None));
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    add_fleet_host(cx, &server, "web-01").await;
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("fread web-01 /etc/hostname", window, cx)
+    });
+    settle(cx, |cx| {
+        panel.read(cx).open_questions() == ["Read this file on web-01?"]
+    });
+    focus_fleet_panel(cx, handle, &page);
+    let always = if cfg!(target_os = "macos") {
+        "cmd-alt-y"
+    } else {
+        "ctrl-alt-y"
+    };
+    cx.update_window(handle, |_, window, cx| window.press(always, cx))
+        .unwrap();
+    settle(cx, |cx| !page.read(cx).busy(cx));
+
+    // Another read there asks nothing.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("fread web-01 /etc/motd", window, cx)
+    });
+    settle(cx, |cx| !page.read(cx).busy(cx));
+    let transcript = cx.update(|cx| panel.read(cx).transcript());
+    let cards: Vec<_> = transcript
+        .iter()
+        .filter(|line| line.contains("/etc/"))
+        .filter(|line| !line.starts_with("you:") && !line.starts_with("tool"))
+        .collect();
+    assert!(
+        cards.len() == 1 && cards[0].starts_with("AllowForSession:"),
+        "{transcript:#?}"
+    );
+    drop(runtime);
+}
+
+#[gpui_kit::test]
+async fn stop_while_the_fleet_thread_opens_drops_the_message(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("hello", window, cx);
+        assert!(page.busy(cx), "opening, with the message queued");
+        page.stop_all(cx);
+    });
+    cx.run_until_parked();
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(transcript.contains("note: Stopped."), "{transcript}");
+    assert!(!transcript.contains("claude:"), "{transcript}");
+    assert!(!cx.update(|cx| page.read(cx).busy(cx)));
+    assert_eq!(cx.update(|cx| page.read(cx).grid_scope(cx)), "Scope: all");
+}
+
+/// The accessible labels inside the element `id`, in order.
+fn labels_within(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> Vec<String> {
+    use gpui_kit::test::TestQueryExt as _;
+    let id = gpui_kit::SharedString::from(id.to_owned());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let scope = window.find(id).path().to_vec();
+        window
+            .elements()
+            .into_iter()
+            .filter(|e| e.path().starts_with(&scope))
+            .filter_map(|e| e.label().map(str::to_owned))
+            .collect()
+    })
+    .unwrap()
+}
+
+fn label_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: String) -> Option<String> {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(gpui_kit::SharedString::from(id))
+            .and_then(|e| e.label().map(str::to_owned))
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn a_plan_card_shows_every_command_and_the_batches(cx: &mut TestAppContext) {
+    use termon_agent::{Action, AgentEvent, Progress};
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    let review = crate::agent::reviewed_for_test(&["a", "b", "c"], 60);
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.ask_for_test(
+                Action::RunPlan {
+                    review: Box::new(review.clone()),
+                    starts_in: None,
+                },
+                cx,
+            )
+        })
+    });
+    render(cx, handle);
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).open_questions()),
+        ["Run this plan on 3 hosts?"]
+    );
+    let shown = labels_within(cx, handle, "agent-approval-0");
+    for text in [
+        "systemctl reload nginx",
+        "systemctl is-active nginx",
+        "systemctl restart nginx",
+        "curl -fsS http://localhost/health",
+        "Canary a · wait 60 s · then b, c",
+    ] {
+        assert!(shown.iter().any(|l| l == text), "{text} in {shown:?}");
+    }
+    assert_eq!(
+        label_of(cx, handle, "agent-deny-0".into()).as_deref(),
+        Some("Reject")
+    );
+    assert_eq!(
+        label_of(cx, handle, "agent-allow-0".into()).as_deref(),
+        Some("Approve & run")
+    );
+    assert!(!exists(cx, handle, "agent-always-0".into()));
+
+    // On Autonomous hosts it counts down: Cancel or Run now.
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.ask_for_test(
+                Action::RunPlan {
+                    review: Box::new(review),
+                    starts_in: Some(10),
+                },
+                cx,
+            )
+        })
+    });
+    render(cx, handle);
+    assert_eq!(
+        label_of(cx, handle, "agent-deny-1".into()).as_deref(),
+        Some("Cancel")
+    );
+    assert_eq!(
+        label_of(cx, handle, "agent-allow-1".into()).as_deref(),
+        Some("Run now")
+    );
+    assert!(!exists(cx, handle, "agent-always-1".into()));
+
+    // While it rolls out, the grid says so.
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_for_test(
+                AgentEvent::Rollout(Progress::Started {
+                    title: "Reload nginx".into(),
+                    batches: vec![vec![("a".into(), "a".into())]],
+                }),
+                cx,
+            )
+        })
+    });
+    render(cx, handle);
+    assert!(exists(cx, handle, "fleet-grid-rollout".into()));
+    assert_eq!(
+        cx.update(|cx| page.read(cx).grid_rollout(cx)).as_deref(),
+        Some("Reload nginx")
+    );
+    assert!(exists(cx, handle, "agent-rollout-2".into()));
+    assert!(exists(cx, handle, "agent-rollout-host-a".into()));
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_for_test(
+                AgentEvent::Rollout(Progress::Finished {
+                    ok: true,
+                    ending: termon_agent::Ending::Completed,
+                }),
+                cx,
+            )
+        })
+    });
+    render(cx, handle);
+    assert!(!exists(cx, handle, "fleet-grid-rollout".into()));
+}
+
+/// A plan over `target` whose one step runs `command`; every check reads
+/// a file the test server serves.
+fn plan_message(target: &str, command: &str) -> String {
+    let plan = serde_json::json!({
+        "title": "Reload nginx", "why": "The config changed.", "target": target,
+        "steps": [{"name": "reload", "command": command,
+                   "check": {"command": "cat /etc/os-release"},
+                   "rollback": "echo undo"}],
+        "verify": {"command": "cat /etc/os-release"},
+        "strategy": {"wait_after_canary_secs": 0}
+    });
+    format!("plan {plan}")
+}
+
+/// The index of the fleet thread's open card, once one is open.
+fn open_card(page: &Entity<crate::fleet::FleetPage>, cx: &App) -> Option<usize> {
+    page.read(cx)
+        .panel()
+        .read(cx)
+        .transcript()
+        .iter()
+        .position(|line| line.starts_with("asks: "))
+}
+
+#[gpui_kit::test]
+async fn the_fleet_page_runs_an_approved_plan_and_shows_the_rollout(cx: &mut TestAppContext) {
+    use termon_agent::HostRun;
+    // Two hosts on the test server, whose key the tab trusted.
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    add_fleet_host(cx, &server, "web-02").await;
+    // No wait after the canary, so the test doesn't wait a minute.
+    set_agent(cx, handle, |s| s.agent.fleet_canary_wait_secs = 0);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    let message = plan_message("Box, web-02", "echo reload");
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask(&message, window, cx)
+    });
+    settle_slowly(cx, "the plan card", |cx| open_card(&page, cx).is_some());
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).open_questions()),
+        ["Run this plan on 2 hosts?"]
+    );
+    let card = cx.update(|cx| open_card(&page, cx)).unwrap();
+    assert!(
+        server.seen().commands.iter().all(|c| c != "echo reload"),
+        "nothing runs before it's approved"
+    );
+    click(cx, handle, &format!("agent-allow-{card}"));
+    settle_slowly(cx, "the plan's report", |cx| {
+        fleet_transcript(&page, cx).contains("done on all 2 hosts")
+    });
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).rollout_hosts()),
+        [
+            ("Box".to_owned(), "done".to_owned()),
+            ("web-02".to_owned(), "done".to_owned()),
+        ]
+    );
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(
+        transcript.contains("rollout: Reload nginx (Done)"),
+        "{transcript}"
+    );
+    let rollout = transcript
+        .lines()
+        .position(|l| l.starts_with("rollout: "))
+        .unwrap();
+    assert!(exists(cx, handle, format!("agent-rollout-{rollout}")));
+    // The grid shows each host done, and no rollout running.
+    let runs = cx.update(|cx| page.read(cx).host_runs(cx));
+    assert!(
+        runs.len() == 2
+            && runs
+                .iter()
+                .all(|(_, _, run)| *run == HostRun::Done { ok: true }),
+        "{runs:?}"
+    );
+    assert_eq!(cx.update(|cx| page.read(cx).grid_rollout(cx)), None);
+    let ran = server.seen().commands.clone();
+    assert_eq!(
+        ran.iter().filter(|c| *c == "echo reload").count(),
+        2,
+        "{ran:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn stop_all_during_a_plan_marks_hosts_interrupted(cx: &mut TestAppContext) {
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    let message = plan_message("Box", "hang");
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask(&message, window, cx)
+    });
+    settle_slowly(cx, "the plan card", |cx| open_card(&page, cx).is_some());
+    let card = cx.update(|cx| open_card(&page, cx)).unwrap();
+    click(cx, handle, &format!("agent-allow-{card}"));
+    settle_slowly(cx, "the step running", |cx| {
+        server.seen().commands.iter().any(|c| c == "hang")
+            && panel.read(cx).rollout_hosts() == [("Box".to_owned(), "step 1/1 reload…".to_owned())]
+    });
+
+    press_stop_all(cx, handle);
+    settle_slowly(cx, "the plan stopped", |cx| {
+        let panel = panel.read(cx);
+        panel.rollout_hosts() == [("Box".to_owned(), "interrupted (state unknown)".to_owned())]
+            && (panel.transcript().join("\n") + &panel.outputs().join("\n"))
+                .contains("stopped by the user")
+    });
+    settle(cx, |cx| !page.read(cx).busy(cx));
+}
+
+#[gpui_kit::test]
+async fn rejecting_a_plan_runs_nothing(cx: &mut TestAppContext) {
+    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let message = plan_message("Box", "echo reload");
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask(&message, window, cx)
+    });
+    settle_slowly(cx, "the plan card", |cx| open_card(&page, cx).is_some());
+    let card = cx.update(|cx| open_card(&page, cx)).unwrap();
+    click(cx, handle, &format!("agent-deny-{card}"));
+    settle_slowly(cx, "the turn's end", |cx| !page.read(cx).busy(cx));
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(transcript.contains("Deny: "), "{transcript}");
+    assert!(!transcript.contains("rollout: "), "{transcript}");
+    assert!(
+        server.seen().commands.iter().all(|c| c != "echo reload"),
+        "{:?}",
+        server.seen().commands
+    );
+    assert!(cx.update(|cx| page.read(cx).host_runs(cx)).is_empty());
+}
+
+#[gpui_kit::test]
+async fn fleet_plan_limits_are_set_in_settings(cx: &mut TestAppContext) {
+    use crate::settings::SettingsSection;
+    let (handle, workspace) = open_workspace(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_settings(SettingsSection::Agent, window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // The plan limits sit below the fold.
+    for _ in 0..8 {
+        render(cx, handle);
+        if shown(cx, handle, "agent-fleet-batch") {
+            break;
+        }
+        scroll_at(cx, handle, 700., 200., -600.);
+    }
+    assert!(shown(cx, handle, "agent-fleet-batch"));
+    assert!(shown(cx, handle, "agent-fleet-wait"));
+
+    // Picking a choice, as the select's list does.
+    let page = cx.update(|cx| workspace.read(cx).settings_page());
+    let (batch, wait) = cx.update(|cx| page.read(cx).plan_selects(cx));
+    let pick = |cx: &mut TestAppContext, select: &Entity<_>, label: &str| {
+        let label = gpui_kit::SharedString::from(label.to_owned());
+        cx.update_window(handle, |_, window, cx| {
+            select.update(
+                cx,
+                |state: &mut gpui_kit::component::select::SelectState<
+                    Vec<gpui_kit::SharedString>,
+                >,
+                 cx| {
+                    state.set_selected_value(&label, window, cx);
+                    cx.emit(gpui_kit::component::select::SelectEvent::Confirm(Some(
+                        label.clone(),
+                    )));
+                },
+            )
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let agent = |cx: &mut TestAppContext| {
+        cx.update(|cx| SettingsModel::global(cx).read(cx).settings().agent.clone())
+    };
+    pick(cx, &batch, "10");
+    assert_eq!(agent(cx).fleet_max_batch, 10);
+    pick(cx, &wait, "30 s");
+    assert_eq!(agent(cx).fleet_canary_wait_secs, 30);
+
+    // A change made elsewhere shows in the select.
+    set_agent(cx, handle, |s| s.agent.fleet_canary_wait_secs = 300);
+    assert_eq!(
+        cx.update(|cx| wait.read(cx).selected_value().cloned())
+            .as_deref(),
+        Some("5 min")
+    );
+}
+
+/// Whether the element `id`, which must be shown, is disabled.
+fn disabled_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .find(gpui_kit::SharedString::from(id.to_owned()))
+            .disabled()
+            == Some(true)
+    })
+    .unwrap()
+}
+
+fn rollout_event(progress: termon_agent::Progress) -> termon_agent::AgentEvent {
+    termon_agent::AgentEvent::Rollout(progress)
+}
+
+fn reload_started() -> termon_agent::AgentEvent {
+    rollout_event(termon_agent::Progress::Started {
+        title: "Reload nginx".into(),
+        batches: vec![vec![("a".into(), "a".into())]],
+    })
+}
+
+fn reload_finished() -> termon_agent::AgentEvent {
+    rollout_event(termon_agent::Progress::Finished {
+        ok: true,
+        ending: termon_agent::Ending::Completed,
+    })
+}
+
+#[gpui_kit::test]
+async fn a_new_thread_waits_for_the_running_plan(cx: &mut TestAppContext) {
+    use termon_agent::{AgentEvent, StopReason};
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    assert!(!disabled_of(cx, handle, "agent-new"));
+    let apply = |cx: &mut TestAppContext, event: AgentEvent| {
+        cx.update(|cx| panel.update(cx, |panel, cx| panel.apply_for_test(event, cx)))
+    };
+    apply(cx, reload_started());
+    // The turn ends; the plan rolls on.
+    apply(cx, AgentEvent::TurnEnded(Ok(StopReason::Done)));
+    assert!(disabled_of(cx, handle, "agent-new"));
+    click(cx, handle, "agent-new");
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.new_thread_for_test(window, cx))
+    })
+    .unwrap();
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(
+        transcript.contains("rollout: Reload nginx"),
+        "the thread stays while its plan runs: {transcript}"
+    );
+    // Once it's done, a new thread starts.
+    apply(cx, reload_finished());
+    assert!(!disabled_of(cx, handle, "agent-new"));
+    click(cx, handle, "agent-new");
+    assert_eq!(cx.update(|cx| fleet_transcript(&page, cx)), "");
+}
+
+#[gpui_kit::test]
+async fn stop_all_stays_on_while_a_plan_winds_down_after_its_turn(cx: &mut TestAppContext) {
+    use termon_agent::{AgentEvent, StopReason};
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    let apply = |cx: &mut TestAppContext, event: AgentEvent| {
+        cx.update(|cx| panel.update(cx, |panel, cx| panel.apply_for_test(event, cx)))
+    };
+    // Nothing runs: nothing to stop.
+    assert!(disabled_of(cx, handle, "fleet-stop-all"));
+    apply(cx, reload_started());
+    apply(cx, AgentEvent::TurnEnded(Ok(StopReason::Done)));
+    assert!(!cx.update(|cx| page.read(cx).busy(cx)), "the turn ended");
+    assert!(!disabled_of(cx, handle, "fleet-stop-all"));
+    assert!(exists(cx, handle, "fleet-grid-rollout".into()));
+    apply(cx, reload_finished());
+    assert!(disabled_of(cx, handle, "fleet-stop-all"));
+    assert!(!exists(cx, handle, "fleet-grid-rollout".into()));
+}
+
+#[gpui_kit::test]
+async fn a_countdown_card_says_started_only_once_its_plan_starts(cx: &mut TestAppContext) {
+    use termon_agent::{Action, AgentEvent, AuditEntry, Outcome, StopReason};
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    let review = crate::agent::reviewed_for_test(&["a", "b"], 0);
+    let countdown = Action::RunPlan {
+        review: Box::new(review),
+        starts_in: Some(10),
+    };
+    let apply = |cx: &mut TestAppContext, event: AgentEvent| {
+        cx.update(|cx| panel.update(cx, |panel, cx| panel.apply_for_test(event, cx)))
+    };
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.ask_for_test(countdown.clone(), cx)));
+    let shown = labels_within(cx, handle, "agent-approval-0");
+    let hint = if cfg!(target_os = "macos") {
+        "Starts in 10 s · ⌘Y run now · ⌘⌥Z cancel"
+    } else {
+        "Starts in 10 s · Ctrl+Y run now · Ctrl+Alt+Z cancel"
+    };
+    assert!(shown.iter().any(|l| l == hint), "{shown:?}");
+
+    // Settings changed while it counted down: the tool stopped asking and
+    // refused; nothing started.
+    cx.update(|cx| panel.update(cx, |panel, _| panel.withdraw_for_test()));
+    apply(
+        cx,
+        AgentEvent::Audit(AuditEntry {
+            action: countdown.summary(),
+            tool: "submit_plan",
+            outcome: Outcome::Denied,
+            output: None,
+        }),
+    );
+    apply(cx, AgentEvent::TurnEnded(Ok(StopReason::Done)));
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(transcript.starts_with("not started: "), "{transcript}");
+    assert!(!transcript.contains("Started"), "{transcript}");
+    assert!(!transcript.contains("rollout: "), "{transcript}");
+    let shown = labels_within(cx, handle, "agent-approval-0");
+    assert!(shown.iter().any(|l| l == "Not started"), "{shown:?}");
+
+    // A countdown that runs out and starts its plan reads started.
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.ask_for_test(countdown.clone(), cx)));
+    let card = cx.update(|cx| panel.read(cx).transcript().len() - 1);
+    cx.update(|cx| panel.update(cx, |panel, _| panel.withdraw_for_test()));
+    apply(cx, reload_started());
+    let transcript = cx.update(|cx| panel.read(cx).transcript());
+    assert!(transcript[card].starts_with("Started: "), "{transcript:?}");
+    let shown = labels_within(cx, handle, &format!("agent-approval-{card}"));
+    assert!(shown.iter().any(|l| l == "Started"), "{shown:?}");
+}
+
+#[gpui_kit::test]
+async fn turning_the_agent_off_or_closing_the_page_stops_a_running_plan(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    let stop = cx.update(|cx| panel.read(cx).fleet_stop_for_test());
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.apply_for_test(reload_started(), cx)));
+    let before = stop.times();
+    set_agent(cx, handle, |s| s.agent.enabled = false);
+    assert_eq!(stop.times(), before + 1, "the plan was hard-stopped");
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(
+        transcript.contains("rollout: Reload nginx (Stopped)"),
+        "{transcript}"
+    );
+    assert!(!cx.update(|cx| panel.read(cx).plan_running()));
+
+    // A fleet panel that goes away stops what it started.
+    let panel = cx
+        .update_window(handle, |_, window, cx| {
+            let scope = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
+            cx.new(|cx| crate::agent::AgentPanel::fleet(scope, window, cx))
+        })
+        .unwrap();
+    let stop = cx.update(|cx| panel.read(cx).fleet_stop_for_test());
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.apply_for_test(reload_started(), cx)));
+    let weak = panel.downgrade();
+    drop(panel);
+    cx.update(|_| {});
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none(), "released");
+    assert_eq!(stop.times(), 1);
+}
+
+// Fleet jobs
+
+/// Every fleet job, newest first.
+fn fleet_jobs(cx: &App) -> Vec<termon_core::Job> {
+    futures_lite_block_on(crate::core(cx).fleet_jobs().list()).unwrap()
+}
+
+/// One fleet job, with its report and audit.
+fn fleet_job(cx: &App, id: termon_core::JobId) -> (termon_core::Job, Vec<termon_core::AuditRow>) {
+    futures_lite_block_on(crate::core(cx).fleet_jobs().load(id)).unwrap()
+}
+
+/// The fleet page's open thread's job.
+fn current_job(page: &Entity<crate::fleet::FleetPage>, cx: &App) -> Option<termon_core::JobId> {
+    page.read(cx).panel().read(cx).job()
+}
+
+/// A job that ran and ended, titled `title`, with `records` in its audit
+/// and `report` saved.
+fn past_job(
+    cx: &mut TestAppContext,
+    title: &str,
+    report: Option<&str>,
+    records: Vec<termon_agent::FleetRecord>,
+) -> termon_core::JobId {
+    use termon_agent::FleetBackend as _;
+    let servers = cx.update(|cx| {
+        let settings = SettingsModel::global(cx).read(cx).settings().agent.clone();
+        crate::core(cx).agent().fleet_servers(
+            termon_core::fleet_rules(&settings),
+            termon_agent::Target::All,
+            termon_core::JobKind::Chat,
+        )
+    });
+    let id = futures_lite_block_on(servers.job_id()).expect("a stored job");
+    let jobs = cx.update(|cx| crate::core(cx).fleet_jobs());
+    futures_lite_block_on(jobs.set_title(id, title)).unwrap();
+    if let Some(report) = report {
+        futures_lite_block_on(jobs.save_report(id, report)).unwrap();
+    }
+    for record in records {
+        servers.record(record);
+    }
+    drop(servers);
+    settle(cx, |cx| {
+        fleet_job(cx, id).0.status == termon_core::JobStatus::Ended
+    });
+    id
+}
+
+fn record(host: &str, command: &str, output: &str) -> termon_agent::FleetRecord {
+    termon_agent::FleetRecord {
+        host: Some((host.to_owned(), host.to_owned())),
+        kind: termon_agent::RecordKind::Run,
+        command: command.to_owned(),
+        exit_status: Some(0),
+        output: Some(output.to_owned()),
+        outcome: termon_agent::RecordOutcome::Ok,
+    }
+}
+
+/// Asks `text` on the fleet page and waits for the turn to end with the
+/// thread's job known.
+fn fleet_turn(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    page: &Entity<crate::fleet::FleetPage>,
+    text: &str,
+) -> termon_core::JobId {
+    let text = text.to_owned();
+    fleet_do(cx, handle, page, move |page, window, cx| {
+        page.ask(&text, window, cx)
+    });
+    settle_slowly(cx, "the turn's end", |cx| {
+        !page.read(cx).busy(cx) && current_job(page, cx).is_some()
+    });
+    cx.update(|cx| current_job(page, cx)).unwrap()
+}
+
+#[gpui_kit::test]
+async fn a_fleet_thread_is_stored_as_a_job(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    let key = cx.update(|cx| HostStore::global(cx).read(cx).hosts()[0].id.to_string());
+    set_agent(cx, handle, move |s| {
+        s.agent
+            .set_access(&key, termon_settings::HostAccess::Autonomous)
+    });
+    let page = show_fleet(cx, handle, &workspace);
+    let id = fleet_turn(cx, handle, &page, "fleet all uptime");
+    // The scripted agent titles the session with its first prompt.
+    settle_slowly(cx, "the job's audit and title", |cx| {
+        let (job, rows) = fleet_job(cx, id);
+        job.title == "fleet all uptime" && rows.len() == 1
+    });
+    let jobs = cx.update(|cx| fleet_jobs(cx));
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    let job = &jobs[0];
+    assert_eq!(job.id, id);
+    assert_eq!(job.status, termon_core::JobStatus::Running);
+    assert_eq!(job.kind, termon_core::JobKind::Chat);
+    assert_eq!(job.scope, "all");
+    let (_, rows) = cx.update(|cx| fleet_job(cx, id));
+    assert_eq!(rows[0].kind, termon_core::AuditKind::Run);
+    assert_eq!(rows[0].host_name.as_deref(), Some("Box"));
+    assert_eq!(rows[0].command, "uptime");
+}
+
+#[gpui_kit::test]
+async fn write_report_saves_the_reply(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    // No thread, no job: nothing to report on.
+    assert!(disabled_of(cx, handle, "fleet-report"));
+    let id = fleet_turn(cx, handle, &page, "hello");
+    assert!(!disabled_of(cx, handle, "fleet-report"));
+    // Busy: not now.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("wait", window, cx)
+    });
+    settle(cx, |cx| page.read(cx).busy(cx));
+    assert!(disabled_of(cx, handle, "fleet-report"));
+    press_stop_all(cx, handle);
+    settle(cx, |cx| !page.read(cx).busy(cx));
+
+    click(cx, handle, "fleet-report");
+    settle_slowly(cx, "the saved report", |cx| {
+        fleet_job(cx, id).0.report_md.is_some()
+    });
+    let (job, _) = cx.update(|cx| fleet_job(cx, id));
+    assert_eq!(
+        job.report_md.as_deref(),
+        Some(format!("You said: {}", termon_agent::REPORT_PROMPT).as_str())
+    );
+    // The thread shows a short line, not the whole prompt.
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(
+        transcript.contains("you: Write the report\n"),
+        "{transcript}"
+    );
+    assert!(
+        !transcript.contains("you: Write the report for"),
+        "{transcript}"
+    );
+}
+
+#[gpui_kit::test]
+async fn write_report_from_a_past_job_shows_the_thread(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let past = past_job(cx, "Disk full on web-2", Some("Old."), vec![]);
+    let page = show_fleet(cx, handle, &workspace);
+    let id = fleet_turn(cx, handle, &page, "hello");
+    settle(cx, |cx| page.read(cx).listed_jobs(cx).len() == 2);
+    click(cx, handle, &format!("fleet-job-{past}"));
+    settle(cx, |cx| page.read(cx).viewing_job(cx) == Some(past));
+
+    // The report is written in the thread, so the thread is what shows.
+    click(cx, handle, "fleet-report");
+    assert!(!exists(cx, handle, "fleet-job-view".into()));
+    assert!(exists(cx, handle, "fleet-grid-scope".into()));
+    settle_slowly(cx, "the saved report", |cx| {
+        fleet_job(cx, id).0.report_md.is_some()
+    });
+    assert_eq!(
+        cx.update(|cx| fleet_job(cx, past)).0.report_md.as_deref(),
+        Some("Old.")
+    );
+}
+
+#[gpui_kit::test]
+async fn a_failed_or_lost_session_never_takes_its_job_late(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    for lost in [false, true] {
+        let servers =
+            cx.update(|cx| panel.update(cx, |panel, cx| panel.start_then_fail_for_test(lost, cx)));
+        // The job is stored after the session went: the panel ignores it.
+        assert!(futures_lite_block_on(servers.job_id()).is_some());
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cx.update(|cx| panel.read(cx).job()), None, "lost: {lost}");
+        drop(servers);
+    }
+}
+
+#[gpui_kit::test]
+async fn a_report_turn_that_does_not_finish_saves_nothing(cx: &mut TestAppContext) {
+    use termon_agent::{AgentEvent, StopReason};
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let id = fleet_turn(cx, handle, &page, "hello");
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.write_report(cx);
+            panel.apply_for_test(AgentEvent::TurnEnded(Ok(StopReason::Cancelled)), cx);
+        })
+    });
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(
+        transcript.contains("note: No report saved: the turn didn't finish."),
+        "{transcript}"
+    );
+    settle_slowly(cx, "the report turn's real end", |cx| {
+        !page.read(cx).busy(cx)
+    });
+    assert_eq!(cx.update(|cx| fleet_job(cx, id)).0.report_md, None);
+}
+
+#[gpui_kit::test]
+async fn check_all_servers_starts_a_health_job_and_saves_its_report(cx: &mut TestAppContext) {
+    use termon_agent::{AgentEvent, StopReason};
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let old = fleet_turn(cx, handle, &page, "hello");
+
+    click(cx, handle, "fleet-health");
+    settle_slowly(cx, "the health job's report", |cx| {
+        current_job(&page, cx).is_some_and(|id| id != old && fleet_job(cx, id).0.has_report)
+    });
+    let id = cx.update(|cx| current_job(&page, cx)).unwrap();
+    let (job, _) = cx.update(|cx| fleet_job(cx, id));
+    assert_eq!(job.kind, termon_core::JobKind::Health);
+    assert_eq!(
+        job.report_md.as_deref(),
+        Some(format!("You said: {}", termon_agent::HEALTH_CHECK_PROMPT).as_str())
+    );
+    // A new thread: the old one's job ended (and, holding nothing, went).
+    settle(cx, |cx| {
+        fleet_jobs(cx)
+            .iter()
+            .all(|job| job.id == id || job.status != termon_core::JobStatus::Running)
+    });
+    let transcript = cx.update(|cx| fleet_transcript(&page, cx));
+    assert!(
+        transcript.starts_with("you: Check all servers\n"),
+        "{transcript}"
+    );
+    assert!(!transcript.contains("hello"), "{transcript}");
+
+    // Not while a plan runs.
+    assert!(!disabled_of(cx, handle, "fleet-health"));
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_for_test(reload_started(), cx);
+            panel.apply_for_test(AgentEvent::TurnEnded(Ok(StopReason::Done)), cx);
+        })
+    });
+    assert!(disabled_of(cx, handle, "fleet-health"));
+}
+
+/// The top of element `id`, as shown.
+fn job_top(cx: &mut TestAppContext, handle: AnyWindowHandle, id: termon_core::JobId) -> f32 {
+    f32::from(top_of(cx, handle, &format!("fleet-job-{id}")))
+}
+
+#[gpui_kit::test]
+async fn the_jobs_column_lists_jobs_newest_first_with_status(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let older = past_job(cx, "Disk full on web-2", Some("## Summary\nFixed."), vec![]);
+    let newer = past_job(cx, "Reload nginx", Some("## Summary\nDone."), vec![]);
+    let page = show_fleet(cx, handle, &workspace);
+    let current = fleet_turn(cx, handle, &page, "hello");
+    settle(cx, |cx| page.read(cx).listed_jobs(cx).len() == 3);
+    assert!(job_top(cx, handle, current) < job_top(cx, handle, newer));
+    assert!(job_top(cx, handle, newer) < job_top(cx, handle, older));
+    let shown = labels_within(cx, handle, &format!("fleet-job-{current}"));
+    assert!(shown.iter().any(|l| l == "Current thread"), "{shown:?}");
+    let shown = labels_within(cx, handle, &format!("fleet-job-{older}"));
+    assert!(shown.iter().any(|l| l == "Disk full on web-2"), "{shown:?}");
+    assert!(shown.iter().any(|l| l.starts_with("ended · ")), "{shown:?}");
+}
+
+#[gpui_kit::test]
+async fn a_past_job_shows_its_report_and_audit(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let id = past_job(
+        cx,
+        "Disk full on web-2",
+        Some("## Summary\nCleared old logs."),
+        vec![
+            record("web-2", "df -h", "/dev/sda1 98%"),
+            record("web-2", "journalctl --vacuum-size=200M", "Vacuumed"),
+        ],
+    );
+    let page = show_fleet(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, _, cx| page.reload_jobs(cx));
+    settle(cx, |cx| !page.read(cx).listed_jobs(cx).is_empty());
+    click(cx, handle, &format!("fleet-job-{id}"));
+    settle(cx, |cx| page.read(cx).viewing_job(cx) == Some(id));
+    assert!(exists(cx, handle, "fleet-job-view".into()));
+    assert!(!exists(cx, handle, "fleet-grid-scope".into()));
+    assert_eq!(
+        label_of(cx, handle, "fleet-job-report".into()).as_deref(),
+        Some("## Summary\nCleared old logs.")
+    );
+    assert!(exists(cx, handle, "fleet-audit-row-0".into()));
+    assert!(exists(cx, handle, "fleet-audit-row-1".into()));
+    assert!(!exists(cx, handle, "fleet-audit-output-1".into()));
+    click(cx, handle, "fleet-audit-row-1");
+    let shown = labels_within(cx, handle, "fleet-audit-output-1");
+    assert!(shown.iter().any(|l| l.contains("Vacuumed")), "{shown:?}");
+    click(cx, handle, "fleet-audit-row-1");
+    assert!(!exists(cx, handle, "fleet-audit-output-1".into()));
+
+    click(cx, handle, "fleet-job-back");
+    assert!(!exists(cx, handle, "fleet-job-view".into()));
+    assert!(exists(cx, handle, "fleet-grid-scope".into()));
+}
+
+#[gpui_kit::test]
+async fn running_jobs_are_listed_and_shown_again_until_they_end(cx: &mut TestAppContext) {
+    use termon_agent::FleetBackend as _;
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    // A job still running outside the page's thread, as one whose plan
+    // finishes after its thread ended.
+    let servers = cx.update(|cx| {
+        let settings = SettingsModel::global(cx).read(cx).settings().agent.clone();
+        crate::core(cx).agent().fleet_servers(
+            termon_core::fleet_rules(&settings),
+            termon_agent::Target::All,
+            termon_core::JobKind::Chat,
+        )
+    });
+    let id = futures_lite_block_on(servers.job_id()).unwrap();
+    servers.record(record("web-1", "uptime", "up"));
+    settle(cx, |cx| fleet_job(cx, id).1.len() == 1);
+    let page = show_fleet(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, _, cx| page.reload_jobs(cx));
+    settle(cx, |cx| page.read(cx).listed_jobs(cx).contains(&id));
+    let status = format!("fleet-job-{id}");
+    assert!(
+        labels_within(cx, handle, &status)
+            .iter()
+            .any(|l| l.starts_with("running · ")),
+    );
+    click(cx, handle, &status);
+    settle(cx, |cx| page.read(cx).viewing_job(cx) == Some(id));
+    assert!(!exists(cx, handle, "fleet-audit-row-1".into()));
+
+    // It records more, then ends; nothing tells the page.
+    servers.record(record("web-1", "df -h", "ok"));
+    drop(servers);
+    settle(cx, |cx| {
+        fleet_job(cx, id).0.status == termon_core::JobStatus::Ended
+    });
+    let mut ended = false;
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+        cx.run_until_parked();
+        ended = labels_within(cx, handle, &status)
+            .iter()
+            .any(|l| l.starts_with("ended · "))
+            && exists(cx, handle, "fleet-audit-row-1".into());
+        if ended {
+            break;
+        }
+    }
+    assert!(ended, "the list and the view caught up");
+}
+
+#[gpui_kit::test]
+async fn a_job_without_a_report_says_so(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let id = past_job(cx, "Look around", None, vec![record("a", "uptime", "up")]);
+    let page = show_fleet(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, _, cx| page.reload_jobs(cx));
+    settle(cx, |cx| !page.read(cx).listed_jobs(cx).is_empty());
+    click(cx, handle, &format!("fleet-job-{id}"));
+    settle(cx, |cx| page.read(cx).viewing_job(cx) == Some(id));
+    let shown = labels_within(cx, handle, "fleet-job-view");
+    assert!(shown.iter().any(|l| l == "No report."), "{shown:?}");
+}
+
+#[gpui_kit::test]
+async fn copy_as_markdown_copies_the_job(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let id = past_job(
+        cx,
+        "Disk full on web-2",
+        Some("## Summary\nCleared old logs."),
+        vec![record("web-2", "df -h", "/dev/sda1 98%")],
+    );
+    let page = show_fleet(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, _, cx| page.reload_jobs(cx));
+    settle(cx, |cx| !page.read(cx).listed_jobs(cx).is_empty());
+    click(cx, handle, &format!("fleet-job-{id}"));
+    settle(cx, |cx| page.read(cx).viewing_job(cx) == Some(id));
+    click(cx, handle, "fleet-job-copy");
+    let (job, rows) = cx.update(|cx| fleet_job(cx, id));
+    let expected = termon_core::job_markdown(&job, &rows);
+    settle(cx, |cx| {
+        cx.read_from_clipboard().and_then(|item| item.text()) == Some(expected.clone())
+    });
+}
+
+#[gpui_kit::test]
+async fn delete_and_clear_history(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let first = past_job(cx, "First", Some("One."), vec![]);
+    let second = past_job(cx, "Second", Some("Two."), vec![]);
+    let page = show_fleet(cx, handle, &workspace);
+    let current = fleet_turn(cx, handle, &page, "hello");
+    settle(cx, |cx| page.read(cx).listed_jobs(cx).len() == 3);
+
+    // Delete asks first.
+    click(cx, handle, &format!("fleet-job-{first}"));
+    settle(cx, |cx| page.read(cx).viewing_job(cx) == Some(first));
+    click(cx, handle, "fleet-job-delete");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let delete = window.find_by_label("Delete job");
+        click_point(window, delete.bounds().center(), cx);
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        page.read(cx).viewing_job(cx).is_none() && page.read(cx).listed_jobs(cx).len() == 2
+    });
+    assert!(
+        cx.update(|cx| fleet_jobs(cx))
+            .iter()
+            .all(|job| job.id != first)
+    );
+    assert!(!exists(cx, handle, format!("fleet-job-{first}")));
+
+    // Clear history asks, then keeps the running job.
+    click(cx, handle, "fleet-jobs-clear");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let clear = window.find_by_label("Clear");
+        click_point(window, clear.bounds().center(), cx);
+    })
+    .unwrap();
+    settle(cx, |cx| page.read(cx).listed_jobs(cx) == vec![current]);
+    let left: Vec<_> = cx
+        .update(|cx| fleet_jobs(cx))
+        .iter()
+        .map(|job| job.id)
+        .collect();
+    assert_eq!(left, vec![current]);
+    assert!(!exists(cx, handle, format!("fleet-job-{second}")));
+    assert!(exists(cx, handle, format!("fleet-job-{current}")));
+}
+
+#[gpui_kit::test]
+async fn an_interrupted_job_says_so(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    // A job Termon left running when it quit, as the next start finds it.
+    let servers = cx.update(|cx| {
+        let settings = SettingsModel::global(cx).read(cx).settings().agent.clone();
+        crate::core(cx).agent().fleet_servers(
+            termon_core::fleet_rules(&settings),
+            termon_agent::Target::All,
+            termon_core::JobKind::Health,
+        )
+    });
+    let id = futures_lite_block_on(servers.job_id()).unwrap();
+    let jobs = cx.update(|cx| crate::core(cx).fleet_jobs());
+    futures_lite_block_on(jobs.save_report(id, "Partial.")).unwrap();
+    assert_eq!(futures_lite_block_on(jobs.interrupt_running()).unwrap(), 1);
+    drop(servers);
+    let page = show_fleet(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, _, cx| page.reload_jobs(cx));
+    settle(cx, |cx| !page.read(cx).listed_jobs(cx).is_empty());
+    let shown = labels_within(cx, handle, &format!("fleet-job-{id}"));
+    assert!(
+        shown
+            .iter()
+            .any(|l| l == "Interrupted: Termon quit while it ran"),
+        "{shown:?}"
+    );
 }

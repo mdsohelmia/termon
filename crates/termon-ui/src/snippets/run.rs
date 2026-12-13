@@ -5,12 +5,12 @@
 //! at the prompt; a multi-line snippet only waits if the shell turned on
 //! bracketed paste, so otherwise it asks first.
 
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
-    command::{Command, CommandGroup, CommandItem, CommandState},
+    command::{CommandGroup, CommandItem},
     h_flex,
     input::{Input, InputEvent, InputState},
     notification::Notification,
@@ -25,6 +25,7 @@ use termon_core::{Relevance, Snippet, SnippetId, fill, for_host, placeholders};
 
 use super::store::SnippetStore;
 use crate::hosts::HostStore;
+use crate::picker::open_command_picker;
 use crate::sessions::{SessionView, WorkspaceHandle};
 
 /// Where a snippet goes.
@@ -96,68 +97,40 @@ pub(crate) fn open_picker(reach: Reach, window: &mut Window, cx: &mut App) {
         .iter()
         .map(|s| snippet_row(s, s.relevance(Some(host), group)))
         .collect();
-    let state = cx.new(|cx| CommandState::new(window, cx));
-    let focused_once = Rc::new(std::cell::Cell::new(false));
     let title = match reach {
         Reach::Focused => "Run a snippet",
         Reach::AllPanes => "Run a snippet on every pane",
     };
-    let chosen: Rc<RefCell<Vec<SnippetId>>> = Rc::new(RefCell::new(ids));
-    window.open_dialog(cx, move |dialog, _, _| {
-        let (state, items, chosen, focused_once) = (
-            state.clone(),
-            items.clone(),
-            chosen.clone(),
-            focused_once.clone(),
-        );
-        dialog
-            .close_button(false)
-            .p_0()
-            .width(px(620.))
-            .margin_top(px(72.))
-            .content(move |content, window, cx| {
-                if !focused_once.replace(true) {
-                    let state = state.clone();
-                    window.defer(cx, move |window, cx| {
-                        state.read(cx).focus_handle(cx).focus(window, cx);
-                    });
-                }
-                let chosen = chosen.clone();
-                content.child(
-                    Command::new(&state)
-                        .bordered(false)
-                        .rounded(crate::theme::tokens::RADIUS_LG)
-                        .placeholder(title)
-                        .aria_label(title)
-                        .max_h(gpui_kit::rems(28.))
-                        .group(CommandGroup::new().label("Snippets").items(items.clone()))
-                        .empty(|state, _, cx| {
-                            let query = state.query(cx);
-                            v_flex()
-                                .py_8()
-                                .gap_1()
-                                .items_center()
-                                .text_sm()
-                                .child(if query.trim().is_empty() {
-                                    "No snippets for this host yet".to_string()
-                                } else {
-                                    format!("Nothing matches “{}”", query.trim())
-                                })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Add snippets on the Snippets page."),
-                                )
-                        })
-                        .on_confirm(move |index, window, cx| {
-                            let Some(id) = chosen.borrow().get(index.row).copied() else {
-                                return;
-                            };
-                            window.close_dialog(cx);
-                            run(id, reach, window, cx);
-                        }),
-                )
+    let chosen: Rc<[SnippetId]> = ids.into();
+    open_command_picker(title, title, window, cx, move |command, _, _, _| {
+        let chosen = chosen.clone();
+        command
+            .group(CommandGroup::new().label("Snippets").items(items.clone()))
+            .empty(|state, _, cx| {
+                let query = state.query(cx);
+                v_flex()
+                    .py_8()
+                    .gap_1()
+                    .items_center()
+                    .text_sm()
+                    .child(if query.trim().is_empty() {
+                        "No snippets for this host yet".to_string()
+                    } else {
+                        format!("Nothing matches “{}”", query.trim())
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Add snippets on the Snippets page."),
+                    )
+            })
+            .on_confirm(move |index, window, cx| {
+                let Some(id) = chosen.get(index.row).copied() else {
+                    return;
+                };
+                window.close_dialog(cx);
+                run(id, reach, window, cx);
             })
     });
 }
@@ -219,7 +192,9 @@ pub(crate) fn run(id: SnippetId, reach: Reach, window: &mut Window, cx: &mut App
         return;
     }
     if placeholders(&snippet.body).is_empty() {
-        confirm_and_send(snippet.body.clone(), &snippet, panes, window, cx);
+        // Still filled: `\{{` loses its backslash.
+        let text = fill(&snippet.body, |_| None).unwrap_or_else(|_| snippet.body.clone());
+        confirm_and_send(text, &snippet, panes, window, cx);
     } else {
         let form = cx.new(|cx| ValuesForm::new(snippet, panes, window, cx));
         open_values_dialog(form, window, cx);
@@ -320,7 +295,7 @@ impl ValuesForm {
             .map(|p| {
                 let input = cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder(p.name.clone())
+                        .placeholder(format!("Value for {}", p.name))
                         .default_value(p.default)
                 });
                 (p.name, input)

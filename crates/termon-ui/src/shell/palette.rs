@@ -14,48 +14,68 @@ use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
-    command::{Command, CommandGroup, CommandItem, CommandState},
+    command::{CommandGroup, CommandItem},
     h_flex,
     kbd::Kbd,
     v_flex,
 };
 use gpui_kit::{
-    Action, App, AppContext as _, Focusable as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    Action, App, IntoElement, ParentElement as _, SharedString, Styled as _, WeakEntity, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use termon_hosts::{Host, HostId, SshTarget};
 
-use super::Workspace;
-use crate::actions::{
-    NewGroup, NewHost, OpenSettings, ShowFavorites, ShowHosts, ShowKeys, ToggleTheme,
-    WORKSPACE_CONTEXT,
-};
+use super::{Destination, Workspace};
+use crate::actions::{NewGroup, NewHost, ToggleTheme, WORKSPACE_CONTEXT};
 use crate::hosts::HostStore;
+use crate::picker::open_command_picker;
 
 /// An app command offered by the palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaletteCommand {
     NewHost,
     NewGroup,
-    ShowHosts,
-    ShowFavorites,
-    OpenSettings,
+    /// Open a sidebar destination.
+    Go(Destination),
     ToggleTheme,
     ShowCards,
     ShowList,
-    ShowKeys,
-    ShowFiles,
     ImportKey,
     GenerateKey,
-    ShowSnippets,
     NewSnippet,
     RunSnippet,
     ImportOpenSsh,
     CopyKeyToServer,
 }
 
+/// How the palette offers a command.
+struct CommandSpec {
+    label: &'static str,
+    /// Extra words that should find the command.
+    keywords: &'static [&'static str],
+    icon: Icon,
+    /// The action whose key binding is shown as the row's hint.
+    shortcut: Option<Box<dyn Action>>,
+}
+
+impl CommandSpec {
+    fn new(
+        label: &'static str,
+        keywords: &'static [&'static str],
+        icon: Icon,
+        shortcut: Option<Box<dyn Action>>,
+    ) -> Self {
+        Self {
+            label,
+            keywords,
+            icon,
+            shortcut,
+        }
+    }
+}
+
 impl PaletteCommand {
-    const ALL: [PaletteCommand; 17] = [
+    const ALL: [PaletteCommand; 18] = [
         PaletteCommand::NewHost,
         PaletteCommand::NewGroup,
         PaletteCommand::RunSnippet,
@@ -64,109 +84,112 @@ impl PaletteCommand {
         PaletteCommand::GenerateKey,
         PaletteCommand::CopyKeyToServer,
         PaletteCommand::ImportOpenSsh,
-        PaletteCommand::ShowHosts,
-        PaletteCommand::ShowFavorites,
-        PaletteCommand::ShowKeys,
-        PaletteCommand::ShowFiles,
-        PaletteCommand::ShowSnippets,
-        PaletteCommand::OpenSettings,
+        PaletteCommand::Go(Destination::Hosts),
+        PaletteCommand::Go(Destination::Favorites),
+        PaletteCommand::Go(Destination::Keys),
+        PaletteCommand::Go(Destination::Files),
+        PaletteCommand::Go(Destination::Snippets),
+        PaletteCommand::Go(Destination::Fleet),
+        PaletteCommand::Go(Destination::Settings),
         PaletteCommand::ToggleTheme,
         PaletteCommand::ShowCards,
         PaletteCommand::ShowList,
     ];
 
-    fn label(self) -> &'static str {
+    fn spec(self) -> CommandSpec {
+        let spec = CommandSpec::new;
+        let key_round = || Icon::new(gpui_kit::assets::IconName::KeyRound);
+        let terminal = || Icon::new(gpui_kit::assets::IconName::SquareTerminal);
         match self {
-            PaletteCommand::NewHost => "New host…",
-            PaletteCommand::NewGroup => "New group…",
-            PaletteCommand::ShowHosts => "Go to hosts",
-            PaletteCommand::ShowFavorites => "Go to favorites",
-            PaletteCommand::OpenSettings => "Open settings",
-            PaletteCommand::ToggleTheme => "Switch light / dark theme",
-            PaletteCommand::ShowCards => "Show hosts as cards",
-            PaletteCommand::ShowList => "Show hosts as list",
-            PaletteCommand::ShowKeys => "Go to keys",
-            PaletteCommand::ShowFiles => "Go to SFTP",
-            PaletteCommand::ImportKey => "Import SSH key…",
-            PaletteCommand::GenerateKey => "Generate SSH key…",
-            PaletteCommand::ShowSnippets => "Go to snippets",
-            PaletteCommand::NewSnippet => "New snippet…",
-            PaletteCommand::RunSnippet => "Run snippet…",
-            PaletteCommand::ImportOpenSsh => "Import hosts from OpenSSH…",
-            PaletteCommand::CopyKeyToServer => "Copy public key to server…",
-        }
-    }
-
-    /// Extra words that should find the command.
-    fn keywords(self) -> &'static [&'static str] {
-        match self {
-            PaletteCommand::NewHost => &["add", "create", "server"],
-            PaletteCommand::NewGroup => &["add", "create", "folder"],
-            PaletteCommand::ShowHosts => &["servers", "library"],
-            PaletteCommand::ShowFavorites => &["starred"],
-            PaletteCommand::OpenSettings => &["preferences", "config"],
-            PaletteCommand::ToggleTheme => &["dark", "light", "appearance", "mode"],
-            PaletteCommand::ShowCards => &["grid", "layout", "view"],
-            PaletteCommand::ShowList => &["rows", "layout", "view"],
-            PaletteCommand::ShowKeys => &["ssh", "identities", "credentials"],
-            PaletteCommand::ShowFiles => &["files", "transfer", "upload", "download", "scp"],
-            PaletteCommand::ImportKey => &["add", "private", "id_ed25519", "id_rsa"],
-            PaletteCommand::GenerateKey => &["create", "new", "ed25519", "keygen"],
-            PaletteCommand::ShowSnippets => &["commands", "saved", "scripts"],
-            PaletteCommand::NewSnippet => &["add", "create", "command", "save"],
-            PaletteCommand::RunSnippet => &["command", "paste", "type", "execute"],
-            PaletteCommand::ImportOpenSsh => {
-                &["ssh_config", "~/.ssh/config", "known_hosts", "migrate"]
+            PaletteCommand::NewHost => spec(
+                "New host…",
+                &["add", "create", "server"],
+                Icon::new(IconName::Plus),
+                Some(Box::new(NewHost)),
+            ),
+            PaletteCommand::NewGroup => spec(
+                "New group…",
+                &["add", "create", "folder"],
+                Icon::new(gpui_kit::assets::IconName::FolderPlus),
+                Some(Box::new(NewGroup)),
+            ),
+            PaletteCommand::Go(destination) => {
+                let (label, keywords): (_, &[_]) = match destination {
+                    Destination::Hosts => ("Go to hosts", &["servers", "library"]),
+                    Destination::Favorites => ("Go to favorites", &["starred"]),
+                    Destination::Keys => ("Go to keys", &["ssh", "identities", "credentials"]),
+                    Destination::Files => (
+                        "Go to SFTP",
+                        &["files", "transfer", "upload", "download", "scp"],
+                    ),
+                    Destination::Snippets => ("Go to snippets", &["commands", "saved", "scripts"]),
+                    Destination::Fleet => (
+                        "Go to fleet agent",
+                        &["ai", "claude", "servers", "many", "investigate"],
+                    ),
+                    Destination::Settings => ("Open settings", &["preferences", "config"]),
+                };
+                spec(
+                    label,
+                    keywords,
+                    destination.icon(),
+                    Some(destination.action()),
+                )
             }
-            PaletteCommand::CopyKeyToServer => {
-                &["ssh-copy-id", "authorized_keys", "install", "authorize"]
-            }
-        }
-    }
-
-    fn icon(self) -> Icon {
-        match self {
-            PaletteCommand::NewHost => Icon::new(IconName::Plus),
-            PaletteCommand::NewGroup => Icon::new(gpui_kit::assets::IconName::FolderPlus),
-            PaletteCommand::ShowHosts => Icon::new(gpui_kit::assets::IconName::Server),
-            PaletteCommand::ShowFavorites => Icon::new(IconName::Star),
-            PaletteCommand::OpenSettings => Icon::new(IconName::Settings),
-            PaletteCommand::ToggleTheme => Icon::new(IconName::Moon),
-            PaletteCommand::ShowCards => Icon::new(IconName::LayoutDashboard),
-            PaletteCommand::ShowList => Icon::new(IconName::Menu),
-            PaletteCommand::ShowFiles => Icon::new(gpui_kit::assets::IconName::FolderOpen),
-            PaletteCommand::ShowKeys
-            | PaletteCommand::GenerateKey
-            | PaletteCommand::CopyKeyToServer => Icon::new(gpui_kit::assets::IconName::KeyRound),
-            PaletteCommand::ImportKey => Icon::new(IconName::FolderOpen),
-            PaletteCommand::ShowSnippets | PaletteCommand::RunSnippet => {
-                Icon::new(gpui_kit::assets::IconName::SquareTerminal)
-            }
-            PaletteCommand::NewSnippet => Icon::new(IconName::Plus),
-            PaletteCommand::ImportOpenSsh => Icon::new(IconName::FolderOpen),
-        }
-    }
-
-    /// The action whose key binding is shown as the row's hint.
-    fn shortcut_action(self) -> Option<Box<dyn Action>> {
-        match self {
-            PaletteCommand::NewHost => Some(Box::new(NewHost)),
-            PaletteCommand::NewGroup => Some(Box::new(NewGroup)),
-            PaletteCommand::ShowHosts => Some(Box::new(ShowHosts)),
-            PaletteCommand::ShowFavorites => Some(Box::new(ShowFavorites)),
-            PaletteCommand::OpenSettings => Some(Box::new(OpenSettings)),
-            PaletteCommand::ToggleTheme => Some(Box::new(ToggleTheme)),
-            PaletteCommand::ShowKeys => Some(Box::new(ShowKeys)),
-            PaletteCommand::ShowFiles => Some(Box::new(crate::actions::ShowFiles)),
-            PaletteCommand::ShowSnippets => Some(Box::new(crate::actions::ShowSnippets)),
-            PaletteCommand::RunSnippet => Some(Box::new(crate::snippets::RunSnippet)),
-            PaletteCommand::CopyKeyToServer => None,
-            PaletteCommand::ShowCards
-            | PaletteCommand::ShowList
-            | PaletteCommand::ImportKey
-            | PaletteCommand::GenerateKey
-            | PaletteCommand::NewSnippet
-            | PaletteCommand::ImportOpenSsh => None,
+            PaletteCommand::ToggleTheme => spec(
+                "Switch light / dark theme",
+                &["dark", "light", "appearance", "mode"],
+                Icon::new(IconName::Moon),
+                Some(Box::new(ToggleTheme)),
+            ),
+            PaletteCommand::ShowCards => spec(
+                "Show hosts as cards",
+                &["grid", "layout", "view"],
+                Icon::new(IconName::LayoutDashboard),
+                None,
+            ),
+            PaletteCommand::ShowList => spec(
+                "Show hosts as list",
+                &["rows", "layout", "view"],
+                Icon::new(IconName::Menu),
+                None,
+            ),
+            PaletteCommand::ImportKey => spec(
+                "Import SSH key…",
+                &["add", "private", "id_ed25519", "id_rsa"],
+                Icon::new(IconName::FolderOpen),
+                None,
+            ),
+            PaletteCommand::GenerateKey => spec(
+                "Generate SSH key…",
+                &["create", "new", "ed25519", "keygen"],
+                key_round(),
+                None,
+            ),
+            PaletteCommand::NewSnippet => spec(
+                "New snippet…",
+                &["add", "create", "command", "save"],
+                Icon::new(IconName::Plus),
+                None,
+            ),
+            PaletteCommand::RunSnippet => spec(
+                "Run snippet…",
+                &["command", "paste", "type", "execute"],
+                terminal(),
+                Some(Box::new(crate::snippets::RunSnippet)),
+            ),
+            PaletteCommand::ImportOpenSsh => spec(
+                "Import hosts from OpenSSH…",
+                &["ssh_config", "~/.ssh/config", "known_hosts", "migrate"],
+                Icon::new(IconName::FolderOpen),
+                None,
+            ),
+            PaletteCommand::CopyKeyToServer => spec(
+                "Copy public key to server…",
+                &["ssh-copy-id", "authorized_keys", "install", "authorize"],
+                key_round(),
+                None,
+            ),
         }
     }
 }
@@ -231,18 +254,22 @@ fn muted_icon(icon: Icon, cx: &App) -> impl IntoElement {
 }
 
 fn command_row(command: PaletteCommand) -> CommandItem {
+    let CommandSpec {
+        label, keywords, ..
+    } = command.spec();
     CommandItem::new()
-        .label(command.label())
-        .keywords(command.keywords().iter().copied())
+        .label(label)
+        .keywords(keywords.iter().copied())
         .child(move |window, cx| {
-            let hint = command.shortcut_action().and_then(|action| {
+            let CommandSpec { icon, shortcut, .. } = command.spec();
+            let hint = shortcut.and_then(|action| {
                 Kbd::binding_for_action(&*action, Some(WORKSPACE_CONTEXT), window)
             });
             h_flex()
                 .w_full()
                 .gap_2()
-                .child(muted_icon(command.icon(), cx))
-                .child(div().flex_1().text_sm().child(command.label()))
+                .child(muted_icon(icon, cx))
+                .child(div().flex_1().text_sm().child(label))
                 .children(hint)
         })
 }
@@ -376,8 +403,6 @@ pub(crate) fn open(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let state = cx.new(|cx| CommandState::new(window, cx));
-
     // A snapshot of the catalog; the palette is short-lived.
     let store = HostStore::global(cx);
     let hosts = ordered_hosts(store.read(cx).hosts());
@@ -399,126 +424,103 @@ pub(crate) fn open(
     let (snippet_ids, snippet_items) = snippet_rows(session, cx);
 
     let sections: Rc<RefCell<Sections>> = Rc::default();
-    let focused = Rc::new(std::cell::Cell::new(false));
-    window.open_dialog(cx, move |dialog, _, _| {
-        let state = state.clone();
-        let (host_ids, host_items, command_items) =
-            (host_ids.clone(), host_items.clone(), command_items.clone());
-        let (snippet_ids, snippet_items) = (snippet_ids.clone(), snippet_items.clone());
-        let (sections, focused, workspace) = (sections.clone(), focused.clone(), workspace.clone());
-        dialog
-            .close_button(false)
-            .p_0()
-            .width(px(620.))
-            // Near the top like Spotlight and Warp, so results grow downward.
-            .margin_top(px(72.))
-            .content(move |content, window, cx| {
-                if !focused.replace(true) {
-                    let state = state.clone();
-                    window.defer(cx, move |window, cx| {
-                        state.read(cx).focus_handle(cx).focus(window, cx);
-                    });
-                }
+    open_command_picker(
+        "Search hosts and commands, or type user@host to add one",
+        "Command palette",
+        window,
+        cx,
+        move |mut command, state, _, cx| {
+            let query = state.read(cx).query(cx);
+            let target = SshTarget::parse(query.trim());
 
-                let query = state.read(cx).query(cx);
-                let target = SshTarget::parse(query.trim());
-
-                // Rebuilt each render so the typed-destination row can come and go.
-                let mut layout: Sections = Vec::new();
-                let mut command = Command::new(&state)
-                    .bordered(false)
-                    .rounded(crate::theme::tokens::RADIUS_LG)
-                    .placeholder("Search hosts and commands, or type user@host to add one")
-                    .aria_label("Command palette")
-                    .max_h(gpui_kit::rems(28.));
-                if let Some(target) = &target {
-                    layout.push(vec![PaletteChoice::AddHost(target.clone())]);
-                    command =
-                        command.group(CommandGroup::new().label("New").item(add_host_row(target)));
-                }
-                if !snippet_items.is_empty() {
-                    layout.push(
-                        snippet_ids
-                            .iter()
-                            .copied()
-                            .map(PaletteChoice::Snippet)
-                            .collect(),
-                    );
-                    command = command.group(
-                        CommandGroup::new()
-                            .label("Snippets")
-                            .items(snippet_items.clone()),
-                    );
-                }
-                if !host_items.is_empty() {
-                    layout.push(host_ids.iter().copied().map(PaletteChoice::Host).collect());
-                    command =
-                        command.group(CommandGroup::new().label("Hosts").items(host_items.clone()));
-                }
+            // Rebuilt each render so the typed-destination row can come and go.
+            let mut layout: Sections = Vec::new();
+            if let Some(target) = &target {
+                layout.push(vec![PaletteChoice::AddHost(target.clone())]);
+                command =
+                    command.group(CommandGroup::new().label("New").item(add_host_row(target)));
+            }
+            if !snippet_items.is_empty() {
                 layout.push(
-                    PaletteCommand::ALL
-                        .into_iter()
-                        .map(PaletteChoice::Command)
+                    snippet_ids
+                        .iter()
+                        .copied()
+                        .map(PaletteChoice::Snippet)
                         .collect(),
                 );
                 command = command.group(
                     CommandGroup::new()
-                        .label("Commands")
-                        .items(command_items.clone()),
+                        .label("Snippets")
+                        .items(snippet_items.clone()),
                 );
-                *sections.borrow_mut() = layout;
+            }
+            if !host_items.is_empty() {
+                layout.push(host_ids.iter().copied().map(PaletteChoice::Host).collect());
+                command =
+                    command.group(CommandGroup::new().label("Hosts").items(host_items.clone()));
+            }
+            layout.push(
+                PaletteCommand::ALL
+                    .into_iter()
+                    .map(PaletteChoice::Command)
+                    .collect(),
+            );
+            command = command.group(
+                CommandGroup::new()
+                    .label("Commands")
+                    .items(command_items.clone()),
+            );
+            *sections.borrow_mut() = layout;
 
-                let sections = sections.clone();
-                let workspace = workspace.clone();
-                content.child(
-                    command
-                        .empty(|state, _, cx| {
-                            let muted = cx.theme().muted_foreground;
-                            v_flex()
-                                .py_8()
-                                .gap_1()
-                                .items_center()
-                                .text_sm()
-                                .child(format!("Nothing matches “{}”", state.query(cx).trim()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("Type user@host to add it as a new host."),
-                                )
-                        })
-                        .footer(|state, _, cx| {
-                            let theme = cx.theme();
-                            let count = state.matched_count();
-                            h_flex()
-                                .px_3()
-                                .py_2()
-                                .gap_4()
-                                .border_t_1()
-                                .border_color(theme.border)
+            let sections = sections.clone();
+            let workspace = workspace.clone();
+            command
+                .empty(|state, _, cx| {
+                    let muted = cx.theme().muted_foreground;
+                    v_flex()
+                        .py_8()
+                        .gap_1()
+                        .items_center()
+                        .text_sm()
+                        .child(format!("Nothing matches “{}”", state.query(cx).trim()))
+                        .child(
+                            div()
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(hint("↑↓", "Navigate", cx))
-                                .child(hint("↵", "Open", cx))
-                                .child(hint("esc", "Close", cx))
-                                .child(div().flex_1())
-                                .child(match count {
-                                    1 => "1 result".to_string(),
-                                    n => format!("{n} results"),
-                                })
+                                .text_color(muted)
+                                .child("Type user@host to add it as a new host."),
+                        )
+                })
+                .footer(|state, _, cx| {
+                    let theme = cx.theme();
+                    let count = state.matched_count();
+                    h_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_4()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(hint("↑↓", "Navigate", cx))
+                        .child(hint("↵", "Open", cx))
+                        .child(hint("esc", "Close", cx))
+                        .child(div().flex_1())
+                        .child(match count {
+                            1 => "1 result".to_string(),
+                            n => format!("{n} results"),
                         })
-                        .on_confirm(move |index, window, cx| {
-                            let Some(choice) = choice_at(index, &sections.borrow()) else {
-                                return;
-                            };
-                            window.close_dialog(cx);
-                            workspace
-                                .update(cx, |workspace, cx| workspace.run(choice, window, cx))
-                                .ok();
-                        }),
-                )
-            })
-    });
+                })
+                .on_confirm(move |index, window, cx| {
+                    let Some(choice) = choice_at(index, &sections.borrow()) else {
+                        return;
+                    };
+                    window.close_dialog(cx);
+                    workspace
+                        .update(cx, |workspace, cx| workspace.run(choice, window, cx))
+                        .ok();
+                })
+        },
+    );
 }
 
 #[cfg(test)]

@@ -1,0 +1,12 @@
+{
+  "name": "tmux",
+  "description": "Terminal multiplexer",
+  "subcommands": [
+    { "name": ["attach", "attach-session", "a"], "description": "Attach to a session", "options": [{ "name": "-t", "description": "Target session", "args": { "name": "session" } }, { "name": "-d", "description": "Detach other clients" }], "args": [] },
+    { "name": ["new", "new-session"], "description": "Start a session", "options": [{ "name": "-s", "description": "Session name", "args": { "name": "name" } }, { "name": "-d", "description": "Don't attach" }], "args": [] },
+    { "name": ["ls", "list-sessions"], "description": "List sessions", "args": [] },
+    { "name": "kill-session", "description": "End a session", "options": [{ "name": "-t", "description": "Target session", "args": { "name": "session" } }], "args": [] },
+    { "name": "kill-server", "description": "End every session", "args": [] }
+  ],
+  "args": []
+}

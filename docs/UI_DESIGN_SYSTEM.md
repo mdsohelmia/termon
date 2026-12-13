@@ -30,20 +30,23 @@ mixing its background toward its foreground. No amber anywhere.
   palette), CTA 50, FULL.
 - Text sizes `TEXT_*`; weights 400 and 500 only.
 - Borders are 1px only.
-- Shadows:
-  - none;
+- Sidebar rows: `SIDEBAR_ROW_HEIGHT` 32, `SIDEBAR_COMPACT_ROW` 40,
+  `SIDEBAR_ICON` 16, `SIDEBAR_ICON_GAP` 10.
+- Shadows (none is the default: no shadow call):
   - ring (1px spread, the active state);
   - raised (floating layers only);
   - focus (2px spread).
 
 ## Components (`components.rs`)
 
-- `section_label`: uppercase muted 11px.
-- `pill_button`, `ghost_button`, `icon_button`.
+- `section_label`: uppercase muted 12px (`TEXT_LABEL`).
+- Buttons are GPUI Kit `Button`s; the design system has no button helper.
 - `text_input`: GPUI Kit `Input`, styled.
 - `card`: hover adds the veil and a lighter border.
 - `tab`: title-bar tabs; the active one gets the veil and fg.
 - `menu_surface`: the completion menu.
+- `status_dot`: a 6px dot in a status colour (a live connection, a terminal
+  bell, unsaved changes).
 - `divider`.
 
 ## Sidebar (`shell/sidebar.rs`)
@@ -63,6 +66,19 @@ mixing its background toward its foreground. No amber anywhere.
     for now, and that choice isn't saved.
   - In wider windows the toggle switches compact mode and saves it as
     `layout.sidebar_collapsed`.
+
+## Settings (`settings/page.rs`)
+
+- Built on GPUI Kit's `setting::Settings`: a 200px sidebar with a search box
+  (it matches titles, descriptions and keywords) and one page at a time —
+  Appearance, Terminal, Sync, Data. A page's groups are outlined cards.
+- Each row puts the title and a one-line description on the left and the
+  control on the right; narrow windows stack them.
+- A setting that differs from its default gets a reset button, and the page
+  header resets the whole page.
+- Theme mode is a System / Light / Dark button group. The terminal font group
+  ends with a live preview in the chosen font and size.
+- The status bar's sync state opens Settings → Sync.
 
 ## Deviations from the spec
 

@@ -1,0 +1,40 @@
+{
+  "name": "cargo",
+  "description": "Rust's package manager",
+  "options": [
+    { "name": ["-V", "--version"], "description": "Print the version" },
+    { "name": ["-q", "--quiet"], "description": "No output", "persistent": true },
+    { "name": ["-v", "--verbose"], "description": "Verbose", "persistent": true, "repeatable": true },
+    { "name": "--manifest-path", "description": "Path to Cargo.toml", "args": { "name": "path", "template": "files" }, "persistent": true },
+    { "name": ["-p", "--package"], "description": "Only this package", "args": { "name": "spec" }, "persistent": true, "repeatable": true },
+    { "name": "--workspace", "description": "Every package", "persistent": true },
+    { "name": ["-r", "--release"], "description": "With optimizations", "persistent": true },
+    { "name": ["-F", "--features"], "description": "Enable features", "args": { "name": "features" }, "persistent": true },
+    { "name": "--all-features", "description": "Every feature", "persistent": true },
+    { "name": "--target", "description": "Target triple", "args": { "name": "triple" }, "persistent": true },
+    { "name": ["-j", "--jobs"], "description": "Parallel jobs", "args": { "name": "n" }, "persistent": true }
+  ],
+  "subcommands": [
+    { "name": ["build", "b"], "description": "Compile", "options": [{ "name": "--bin", "description": "Only this binary", "args": { "name": "name" } }, { "name": "--all-targets", "description": "Every target" }], "args": [] },
+    { "name": ["check", "c"], "description": "Check for errors", "options": [{ "name": "--all-targets", "description": "Every target" }], "args": [] },
+    { "name": "clean", "description": "Remove build output", "args": [] },
+    { "name": ["doc", "d"], "description": "Build documentation", "options": [{ "name": "--open", "description": "Open it" }, { "name": "--no-deps", "description": "Skip dependencies" }], "args": [] },
+    { "name": "new", "description": "Create a package", "options": [{ "name": "--lib", "description": "A library" }, { "name": "--bin", "description": "A binary" }], "args": { "name": "path", "template": "folders" } },
+    { "name": "init", "description": "Create a package here", "args": { "name": "path", "template": "folders", "optional": true } },
+    { "name": "add", "description": "Add a dependency", "options": [{ "name": "--dev", "description": "As a dev dependency" }, { "name": "--build", "description": "As a build dependency" }], "args": { "name": "crate", "variadic": true } },
+    { "name": "remove", "description": "Remove a dependency", "args": { "name": "crate", "variadic": true } },
+    { "name": ["run", "r"], "description": "Build and run", "options": [{ "name": "--bin", "description": "This binary", "args": { "name": "name" } }, { "name": "--example", "description": "This example", "args": { "name": "name" } }], "args": { "name": "args", "variadic": true, "optional": true } },
+    { "name": ["test", "t"], "description": "Run tests", "options": [{ "name": "--lib", "description": "Only the library" }, { "name": "--doc", "description": "Only doc tests" }, { "name": "--no-run", "description": "Build only" }, { "name": "--test", "description": "This integration test", "args": { "name": "name" } }], "args": { "name": "filter", "variadic": true, "optional": true } },
+    { "name": "bench", "description": "Run benchmarks", "args": { "name": "filter", "optional": true } },
+    { "name": "update", "description": "Update the lock file", "args": [] },
+    { "name": "search", "description": "Search crates.io", "args": { "name": "query" } },
+    { "name": "install", "description": "Install a binary", "options": [{ "name": "--path", "description": "From a folder", "args": { "name": "path", "template": "folders" } }, { "name": "--locked", "description": "Use the lock file" }, { "name": "--force", "description": "Reinstall" }], "args": { "name": "crate", "optional": true } },
+    { "name": "uninstall", "description": "Remove a binary", "args": { "name": "crate" } },
+    { "name": "fmt", "description": "Format code", "options": [{ "name": "--check", "description": "Only check" }, { "name": "--all", "description": "Every package" }], "args": [] },
+    { "name": "clippy", "description": "Lint", "options": [{ "name": "--fix", "description": "Apply fixes" }, { "name": "--all-targets", "description": "Every target" }], "args": [] },
+    { "name": "tree", "description": "Show the dependency tree", "args": [] },
+    { "name": "metadata", "description": "Package metadata as JSON", "args": [] },
+    { "name": "publish", "description": "Upload to crates.io", "options": [{ "name": "--dry-run", "description": "Check only" }], "args": [] }
+  ],
+  "args": []
+}

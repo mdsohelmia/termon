@@ -222,7 +222,8 @@ impl FolderVault {
         let bytes = wrapping
             .open(&wrapped, &wrap_aad(header.key_id))
             .ok_or(SyncError::WrongPassphrase)?;
-        let key = VaultKey::from_base64(&STANDARD.encode(bytes.as_slice()))?;
+        let key =
+            VaultKey::from_slice(&bytes).ok_or_else(|| SyncError::Corrupt("wrapped key".into()))?;
         Ok((header, key))
     }
 

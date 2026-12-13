@@ -1,0 +1,20 @@
+[
+  {
+    "name": "sudo",
+    "description": "Run as another user",
+    "options": [
+      { "name": "-u", "description": "As this user", "args": { "name": "user", "generators": ["users"] } },
+      { "name": "-g", "description": "With this group", "args": { "name": "group", "generators": ["groups"] } },
+      { "name": "-i", "description": "A login shell" },
+      { "name": "-s", "description": "A shell" },
+      { "name": "-E", "description": "Keep the environment" },
+      { "name": "-k", "description": "Forget the cached password" }
+    ],
+    "args": { "name": "command", "command": true, "optional": true }
+  },
+  { "name": ["watch"], "description": "Run a command again and again", "options": [{ "name": ["-n", "--interval"], "description": "Seconds between runs", "args": { "name": "seconds" } }, { "name": ["-d", "--differences"], "description": "Highlight changes" }], "args": { "name": "command", "command": true } },
+  { "name": ["time", "nohup", "exec", "command", "builtin", "nice", "ionice", "strace", "ltrace", "doas", "xargs", "env", "stdbuf", "chroot", "unbuffer"], "description": "Runs a command", "args": { "name": "command", "command": true } },
+  { "name": "timeout", "description": "Run a command with a time limit", "options": [{ "name": ["-s", "--signal"], "description": "Signal to send", "args": { "name": "signal", "suggestions": ["TERM", "KILL", "INT"] } }], "args": [{ "name": "duration" }, { "name": "command", "command": true }] },
+  { "name": "su", "description": "Become another user", "options": [{ "name": ["-", "-l", "--login"], "description": "A login shell" }, { "name": ["-c", "--command"], "description": "Run a command", "args": { "name": "command" } }], "args": { "name": "user", "generators": ["users"], "optional": true } },
+  { "name": ["which", "type", "man", "whatis"], "description": "Find or describe a command", "args": { "name": "command", "generators": ["commands"], "variadic": true } }
+]

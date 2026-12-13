@@ -1,0 +1,4 @@
+[
+  { "name": ["cd", "pushd"], "description": "Change folder", "args": { "name": "folder", "template": "folders" } },
+  { "name": ["mkdir", "rmdir"], "description": "Make or remove folders", "options": [{ "name": ["-p", "--parents"], "description": "Parents too" }], "args": { "name": "folder", "template": "folders", "variadic": true } }
+]

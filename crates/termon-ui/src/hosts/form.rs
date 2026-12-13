@@ -18,7 +18,8 @@ use gpui_kit::{
 };
 use termon_core::{CoreError, PasswordChange, Secret};
 use termon_hosts::{
-    AuthMethod, FieldError, GroupId, Host, HostDraft, HostField, HostId, HostOs, KeyId, SshTarget,
+    AuthMethod, ConnectionSettings, FieldError, GroupId, Host, HostDraft, HostField, HostId,
+    HostOs, KeyId, SshTarget,
 };
 
 use super::{confirm_delete_host, store::HostStore};
@@ -141,6 +142,8 @@ pub(crate) struct HostForm {
     notes: Entity<TextareaState>,
     favorite: bool,
     forward_agent: bool,
+    /// The edited host's timeouts (no controls for them yet), kept on save.
+    connection: ConnectionSettings,
     errors: HashMap<HostField, SharedString>,
     submit_error: Option<SharedString>,
     saving: bool,
@@ -340,6 +343,7 @@ impl HostForm {
             forward_agent: existing
                 .as_ref()
                 .is_some_and(|h| h.connection.forward_agent),
+            connection: existing.as_ref().map(|h| h.connection).unwrap_or_default(),
             name,
             hostname,
             port,
@@ -385,6 +389,8 @@ impl HostForm {
             notes: self.notes.read(cx).value().to_string(),
             favorite: self.favorite,
             forward_agent: self.forward_agent,
+            connect_timeout_secs: self.connection.connect_timeout_secs,
+            keepalive_interval_secs: self.connection.keepalive_interval_secs,
         }
     }
 
@@ -430,7 +436,7 @@ impl HostForm {
                 HostField::Port => Some(&self.port),
                 HostField::Username => Some(&self.username),
                 HostField::Tags => Some(&self.tags),
-                HostField::Notes => None,
+                HostField::Notes | HostField::ConnectTimeout | HostField::KeepaliveInterval => None,
             };
             match input {
                 Some(input) => input.update(cx, |state, cx| state.focus(window, cx)),

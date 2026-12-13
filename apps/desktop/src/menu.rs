@@ -40,7 +40,7 @@ pub fn install(cx: &mut App) {
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Select All", SelectAll),
                 MenuItem::separator(),
-                MenuItem::action("Find Hosts", FocusSearch),
+                MenuItem::action("Find…", FocusSearch),
             ],
             disabled: false,
         },

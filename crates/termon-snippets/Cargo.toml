@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 time.workspace = true
-uuid.workspace = true
 termon-hosts.workspace = true
 
 [lints]

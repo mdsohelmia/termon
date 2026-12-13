@@ -22,8 +22,7 @@ impl SettingsService {
     pub fn load_blocking(&self) -> Result<Settings, CoreError> {
         let repo = self.repo.clone();
         self.core
-            .inner
-            .runtime
+            .runtime()
             .block_on(async move { Ok(repo.load().await?) })
     }
 

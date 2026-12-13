@@ -2,20 +2,26 @@
 //! plain GPUI element to keep building on; behaviour (clicks, focus) stays
 //! with the caller.
 
-#![allow(dead_code)] // The kit is the contract; not every helper is used yet.
-
-use gpui_kit::component::{Icon, input::Input};
+use gpui_kit::component::input::Input;
 use gpui_kit::{
-    App, BoxShadow, Div, ElementId, Entity, InteractiveElement as _, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div, point, px,
+    App, BoxShadow, Div, ElementId, Entity, Hsla, InteractiveElement as _, ParentElement as _,
+    SharedString, Stateful, Styled as _, div, point, px,
 };
 
 use super::colors::{DesignColors, colors, mix};
 use super::tokens::*;
 
-/// No shadow: the default for sidebar, cards, inputs and panels.
-pub(crate) fn shadow_none() -> Vec<BoxShadow> {
-    Vec::new()
+/// The box of a panel beside the terminal: `width` wide, or filling the tab
+/// when `wide`. Panels lay out their root with it, and the session embeds
+/// them as cached views at it; caching doesn't measure the contents, so the
+/// two must agree.
+pub(crate) fn side_panel_box(wide: bool, width: f32) -> gpui_kit::StyleRefinement {
+    let style = gpui_kit::StyleRefinement::default().h_full().min_h_0();
+    if wide {
+        style.flex_1().w_full()
+    } else {
+        style.w(px(width)).flex_none()
+    }
 }
 
 /// A 1px ring in the border colour, for the active sidebar row and anything
@@ -65,74 +71,6 @@ pub(crate) fn section_label(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_size(TEXT_LABEL)
         .text_color(colors(cx).muted)
         .child(SharedString::from(text.to_uppercase()))
-}
-
-/// The primary call to action: accent fill, pill shape, no border.
-pub(crate) fn pill_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    cx: &App,
-) -> Stateful<Div> {
-    let c = colors(cx);
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(SPACE_2)
-        .py(px(10.))
-        .px(SPACE_5)
-        .rounded(RADIUS_CTA)
-        .bg(c.accent)
-        .text_color(c.accent_on)
-        .text_size(TEXT_BUTTON)
-        .font_weight(WEIGHT_MEDIUM)
-        .cursor_pointer()
-        .hover(move |s| s.bg(c.accent_hover).text_color(c.fg))
-        .active(move |s| s.bg(c.accent_active))
-        .focus_visible(move |s| s.shadow(shadow_focus(&c)))
-        .child(label.into())
-}
-
-/// Text-only button: secondary text that brightens on hover.
-pub(crate) fn ghost_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    cx: &App,
-) -> Stateful<Div> {
-    let c = colors(cx);
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .text_color(c.fg_2)
-        .cursor_pointer()
-        .hover(move |s| s.text_color(c.fg))
-        .focus_visible(move |s| s.shadow(shadow_focus(&c)))
-        .child(label.into())
-}
-
-/// A 32px square icon button.
-pub(crate) fn icon_button(
-    id: impl Into<ElementId>,
-    icon: impl Into<Icon>,
-    cx: &App,
-) -> Stateful<Div> {
-    let c = colors(cx);
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(32.))
-        .rounded(RADIUS_SM)
-        .text_color(c.fg_2)
-        .cursor_pointer()
-        .hover(move |s| s.bg(c.veil).text_color(c.fg))
-        .focus_visible(move |s| s.shadow(shadow_focus(&c)))
-        .child(icon.into())
 }
 
 /// GPUI Kit's text field in the design's style: surface fill, hairline
@@ -195,6 +133,11 @@ pub(crate) fn menu_surface(cx: &App) -> Div {
         .border_color(c.border)
         .rounded(RADIUS_LG)
         .shadow(shadow_raised(&c))
+}
+
+/// A 6px dot in `color`: a live connection, a terminal bell, unsaved changes.
+pub(crate) fn status_dot(color: Hsla) -> Div {
+    div().flex_none().size(px(6.)).rounded_full().bg(color)
 }
 
 /// A horizontal hairline with 8px above and below.

@@ -87,7 +87,10 @@ async fn text_files_open_and_save_without_losing_changes() {
     );
     assert_eq!(
         fs.read_text(&path("big.log"), TEXT_LIMIT).await,
-        Err(SftpError::TooLarge(TEXT_LIMIT + 1))
+        Err(SftpError::TooLarge {
+            size: TEXT_LIMIT + 1,
+            limit: TEXT_LIMIT
+        })
     );
     assert_eq!(
         fs.read_text(&path("conf.d"), TEXT_LIMIT).await,
@@ -188,5 +191,44 @@ async fn servers_without_posix_rename_and_links_are_written_in_place() {
             "a = 2\n"
         );
     }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn the_limit_in_a_too_large_error_is_the_one_asked_for() {
+    let root = folder("limit");
+    std::fs::write(root.join("keys"), vec![b'x'; 5000]).unwrap();
+    let (_server, _connection, fs) = open(&root, true).await;
+    let error = fs
+        .read_text(&RemotePath::root().join("keys").unwrap(), 4096)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("4 KB"), "{message}");
+    assert!(!message.contains("2 MB"), "{message}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn creating_a_file_never_replaces_one() {
+    let root = folder("create");
+    std::fs::write(root.join("taken.txt"), "someone else's\n").unwrap();
+    let (_server, _connection, fs) = open(&root, true).await;
+    let path = |name: &str| RemotePath::root().join(name).unwrap();
+
+    assert_eq!(
+        fs.create_text(&path("taken.txt"), "mine\n").await,
+        Err(SftpError::Exists("taken.txt".into()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("taken.txt")).unwrap(),
+        "someone else's\n"
+    );
+    let stamp = fs.create_text(&path("new.txt"), "fresh\n").await.unwrap();
+    assert_eq!(stamp.size, 6);
+    assert_eq!(
+        std::fs::read_to_string(root.join("new.txt")).unwrap(),
+        "fresh\n"
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }

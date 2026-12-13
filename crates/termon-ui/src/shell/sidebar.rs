@@ -3,17 +3,18 @@
 //! icons only, with labels as tooltips.
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     App, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::{Destination, Workspace};
-use crate::hosts::{HostStore, LoadState};
+use crate::hosts::HostStore;
 use crate::keys::KeyStore;
 use crate::snippets::SnippetStore;
+use crate::store::LoadState;
 use crate::theme::colors::colors;
 use crate::theme::components::{divider, shadow_focus, shadow_ring};
 use crate::theme::tokens::*;
@@ -43,56 +44,22 @@ pub(crate) fn init(cx: &mut App) {
     ]);
 }
 
-struct Row {
-    destination: Destination,
-    id: &'static str,
-    label: &'static str,
-    icon: fn() -> Icon,
+/// Element id of a destination's row.
+fn row_id(destination: Destination) -> &'static str {
+    match destination {
+        Destination::Hosts => "nav-hosts",
+        Destination::Favorites => "nav-favorites",
+        Destination::Keys => "nav-keys",
+        Destination::Files => "nav-sftp",
+        Destination::Snippets => "nav-snippets",
+        Destination::Fleet => "nav-fleet",
+        Destination::Settings => "nav-settings",
+    }
 }
-
-/// Top to bottom; the last row (Settings) is pinned to the bottom.
-const ROWS: [Row; 6] = [
-    Row {
-        destination: Destination::Hosts,
-        id: "nav-hosts",
-        label: "Hosts",
-        icon: || Icon::new(gpui_kit::assets::IconName::Server),
-    },
-    Row {
-        destination: Destination::Favorites,
-        id: "nav-favorites",
-        label: "Favorites",
-        icon: || Icon::new(IconName::Star),
-    },
-    Row {
-        destination: Destination::Keys,
-        id: "nav-keys",
-        label: "Keys",
-        icon: || Icon::new(gpui_kit::assets::IconName::KeyRound),
-    },
-    Row {
-        destination: Destination::Files,
-        id: "nav-sftp",
-        label: "SFTP",
-        icon: || Icon::new(gpui_kit::assets::IconName::FolderOpen),
-    },
-    Row {
-        destination: Destination::Snippets,
-        id: "nav-snippets",
-        label: "Snippets",
-        icon: || Icon::new(gpui_kit::assets::IconName::SquareTerminal),
-    },
-    Row {
-        destination: Destination::Settings,
-        id: "nav-settings",
-        label: "Settings",
-        icon: || Icon::new(IconName::Settings),
-    },
-];
 
 pub(crate) struct Sidebar {
     workspace: WeakEntity<Workspace>,
-    rows: [FocusHandle; 6],
+    rows: [FocusHandle; Destination::ALL.len()],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -102,7 +69,6 @@ impl Sidebar {
             cx.observe(&HostStore::global(cx), |_, _, cx| cx.notify()),
             cx.observe(&KeyStore::global(cx), |_, _, cx| cx.notify()),
             cx.observe(&SnippetStore::global(cx), |_, _, cx| cx.notify()),
-            cx.observe(&crate::sync::SyncModel::global(cx), |_, _, cx| cx.notify()),
         ];
         Self {
             workspace,
@@ -138,25 +104,33 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// Hosts, favourites and keys, once they've loaded.
-    fn counts(&self, cx: &App) -> [Option<usize>; 6] {
-        let hosts = HostStore::global(cx);
-        let hosts = hosts.read(cx);
-        let (all, favorites) = match hosts.state() {
-            LoadState::Ready => (
-                Some(hosts.hosts().len()),
-                Some(hosts.hosts().iter().filter(|h| h.favorite).count()),
-            ),
-            _ => (None, None),
-        };
-        let keys = KeyStore::global(cx);
-        let keys = keys.read(cx);
-        let keys = matches!(keys.state(), LoadState::Ready).then(|| keys.keys().len());
-        let snippets = SnippetStore::global(cx);
-        let snippets = snippets.read(cx);
-        let snippets =
-            matches!(snippets.state(), LoadState::Ready).then(|| snippets.snippets().len());
-        [all, favorites, keys, None, snippets, None]
+    /// How many hosts, favourites, keys or snippets a row leads to, once
+    /// they've loaded.
+    fn count(destination: Destination, cx: &App) -> Option<usize> {
+        let ready = |state: &LoadState| *state == LoadState::Ready;
+        match destination {
+            Destination::Hosts | Destination::Favorites => {
+                let hosts = HostStore::global(cx);
+                let hosts = hosts.read(cx);
+                let favorites = destination == Destination::Favorites;
+                ready(hosts.state()).then(|| {
+                    hosts
+                        .hosts()
+                        .iter()
+                        .filter(|h| !favorites || h.favorite)
+                        .count()
+                })
+            }
+            Destination::Keys => {
+                let keys = KeyStore::global(cx).read(cx);
+                ready(keys.state()).then(|| keys.keys().len())
+            }
+            Destination::Snippets => {
+                let snippets = SnippetStore::global(cx).read(cx);
+                ready(snippets.state()).then(|| snippets.snippets().len())
+            }
+            Destination::Files | Destination::Fleet | Destination::Settings => None,
+        }
     }
 
     fn row(
@@ -168,11 +142,11 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = colors(cx);
-        let row = &ROWS[index];
-        let destination = row.destination;
-        let label = row.label;
+        let destination = Destination::ALL[index];
+        let id = row_id(destination);
+        let label = destination.label();
         div()
-            .id(row.id)
+            .id(id)
             .test_support()
             .track_focus(&self.rows[index])
             .flex()
@@ -182,23 +156,23 @@ impl Sidebar {
             .cursor_pointer()
             .map(|this| {
                 if compact {
-                    this.size(px(40.)).justify_center()
+                    this.size(SIDEBAR_COMPACT_ROW).justify_center()
                 } else {
-                    this.h(px(32.)).px(SPACE_3).gap(px(10.))
+                    this.h(SIDEBAR_ROW_HEIGHT).px(SPACE_3).gap(SIDEBAR_ICON_GAP)
                 }
             })
             .text_color(if active { c.fg } else { c.fg_2 })
             .when(active, |this| this.bg(c.veil).shadow(shadow_ring(&c)))
             .hover(move |s| s.bg(c.veil).text_color(c.fg))
             .focus_visible(move |s| s.shadow(shadow_focus(&c)))
-            .child((row.icon)().size(px(16.)))
+            .child(destination.icon().size(SIDEBAR_ICON))
             .when(!compact, |this| {
                 this.child(div().text_size(TEXT_NAV).child(label))
                     // An empty section shows nothing rather than a 0.
                     .when_some(count.filter(|n| *n > 0), |this, count| {
                         this.child(
                             div()
-                                .id(SharedString::from(format!("{}-count", row.id)))
+                                .id(SharedString::from(format!("{id}-count")))
                                 .test_support()
                                 .ml_auto()
                                 .text_size(TEXT_MICRO)
@@ -225,15 +199,17 @@ impl Render for Sidebar {
             })
             .unwrap_or((Destination::Hosts, false));
         let c = colors(cx);
-        let counts = self.counts(cx);
-        let rows: Vec<_> = (0..ROWS.len())
-            .map(|i| {
-                self.row(i, ROWS[i].destination == active, compact, counts[i], cx)
+        let rows: Vec<_> = Destination::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, destination)| {
+                let count = Self::count(destination, cx);
+                self.row(i, destination == active, compact, count, cx)
                     .into_any_element()
             })
             .collect();
         let mut rows = rows.into_iter();
-        let top: Vec<_> = rows.by_ref().take(ROWS.len() - 1).collect();
+        let top: Vec<_> = rows.by_ref().take(Destination::ALL.len() - 1).collect();
         div()
             .id("sidebar")
             .key_context(SIDEBAR_CONTEXT)
@@ -241,7 +217,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(|this, _: &PreviousRow, window, cx| this.step(-1, window, cx)))
             .on_action(cx.listener(|this, _: &OpenRow, window, cx| {
                 if let Some(i) = this.focused_row(window) {
-                    this.open(ROWS[i].destination, window, cx);
+                    this.open(Destination::ALL[i], window, cx);
                     // Opening a page focuses it; from the keyboard, stay on the row.
                     window.focus(&this.rows[i], cx);
                 }

@@ -26,6 +26,9 @@ serde-saphyr = { version = "3", default-features = false, features = ["deseriali
 time.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+similar = "2.7"
+termon-agent.workspace = true
+termon-fleet.workspace = true
 termon-core.workspace = true
 termon-hosts.workspace = true
 termon-keys.workspace = true
@@ -35,9 +38,11 @@ termon-suggest.workspace = true
 termon-settings.workspace = true
 
 [dev-dependencies]
+termon-agent = { workspace = true, features = ["testing"] }
 futures-lite = "2"
 tokio.workspace = true
 termon-ssh = { workspace = true, features = ["testing"] }
+termon-rollout.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 
 [lints]

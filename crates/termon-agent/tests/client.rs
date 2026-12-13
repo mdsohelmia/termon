@@ -1,0 +1,310 @@
+//! `AgentClient` against the scripted ACP agent, in process: no adapter, no
+//! network.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::json;
+use termon_agent::testing::scripted_agent;
+use termon_agent::{
+    Action, AgentClient, AgentConfig, AgentError, AgentEvent, AgentSession, Approver, Backend,
+    BoxFuture, CommandResult, Decision, DirEntry, FleetBackend, FleetHost, FleetStop, Level,
+    Limits, OptionKind, Outcome, Policy, Progress, SessionSetup, SessionTools, StopReason, Target,
+};
+
+/// Commands print themselves.
+struct Echo;
+
+impl Backend for Echo {
+    fn run_command(&self, command: String) -> BoxFuture<Result<CommandResult, String>> {
+        Box::pin(async move {
+            Ok(CommandResult {
+                status: Some(0),
+                stdout: format!("ran {command}"),
+                ..CommandResult::default()
+            })
+        })
+    }
+    fn read_file(&self, _: String, _: usize) -> BoxFuture<Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn list_dir(&self, _: String) -> BoxFuture<Result<Vec<DirEntry>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn write_file(&self, _: String, _: String, _: Option<String>) -> BoxFuture<Result<(), String>> {
+        Box::pin(async { Err("not in this test".into()) })
+    }
+}
+
+/// Answers with `answer` and keeps what it was asked.
+struct Answer(Decision, Mutex<Vec<Action>>);
+
+impl Approver for Answer {
+    fn approve(&self, action: Action) -> BoxFuture<Decision> {
+        self.1.lock().unwrap().push(action);
+        let answer = self.0;
+        Box::pin(async move { answer })
+    }
+}
+
+fn setup(approver: Arc<Answer>) -> SessionSetup {
+    SessionSetup {
+        cwd: std::env::temp_dir(),
+        tools: SessionTools::Server {
+            backend: Arc::new(Echo),
+            policy: Policy::default(),
+        },
+        approver,
+        instructions: Some("Work carefully.".into()),
+    }
+}
+
+async fn next(session: &mut AgentSession) -> AgentEvent {
+    tokio::time::timeout(Duration::from_secs(10), session.events.recv())
+        .await
+        .expect("an event in time")
+        .expect("the session is open")
+}
+
+/// Every event up to the end of the turn, and how it ended.
+async fn turn(session: &mut AgentSession) -> (Vec<AgentEvent>, Result<StopReason, String>) {
+    let mut events = Vec::new();
+    loop {
+        match next(session).await {
+            AgentEvent::TurnEnded(ended) => return (events, ended),
+            AgentEvent::Options(_) => {}
+            event => events.push(event),
+        }
+    }
+}
+
+fn text(events: &[AgentEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn sessions_are_isolated_and_stream_replies() {
+    let (agent, seen) = scripted_agent();
+    let client = AgentClient::connect(agent);
+    let approver = Arc::new(Answer(Decision::Deny, Mutex::default()));
+    let mut session = client
+        .new_session(setup(approver))
+        .await
+        .expect("a session");
+
+    // Isolated from the user's Claude setup, with the termon tools over ACP.
+    let params = &seen.sessions()[0];
+    let options = &params["_meta"]["claudeCode"]["options"];
+    assert_eq!(options["tools"], json!([]));
+    assert_eq!(options["settingSources"], json!([]));
+    assert_eq!(options["strictMcpConfig"], json!(true));
+    assert_eq!(options["skills"], json!([]));
+    // Termon's instructions are added to Claude Code's prompt.
+    assert_eq!(
+        params["_meta"]["systemPrompt"],
+        json!({ "append": "Work carefully." })
+    );
+    let servers = params["mcpServers"].as_array().expect("mcp servers");
+    assert_eq!(servers.len(), 1, "{params}");
+    assert_eq!(servers[0]["name"], "termon");
+    assert_eq!(servers[0]["type"], "acp");
+
+    // The model and effort settings come first, without Claude's modes.
+    let AgentEvent::Options(options) = next(&mut session).await else {
+        panic!("no settings")
+    };
+    assert_eq!(
+        options
+            .iter()
+            .map(|o| (o.kind, o.current.as_str(), o.choices.len()))
+            .collect::<Vec<_>>(),
+        [
+            (OptionKind::Model, "opus", 2),
+            (OptionKind::Effort, "high", 3)
+        ]
+    );
+    assert!(session.control.set_option("effort", "low"));
+    let AgentEvent::Options(options) = next(&mut session).await else {
+        panic!("no new settings")
+    };
+    assert_eq!(options[1].current, "low");
+    assert!(session.control.set_option("nonsense", "x"));
+    assert!(matches!(next(&mut session).await, AgentEvent::Notice(_)));
+
+    assert!(session.control.prompt("uptime?"));
+    let (events, ended) = turn(&mut session).await;
+    assert!(events.contains(&AgentEvent::Title("uptime?".into())));
+    assert_eq!(ended, Ok(StopReason::Done));
+    assert_eq!(text(&events), "You said: uptime?");
+    let Some(AgentEvent::Plan(plan)) = events.iter().find(|e| matches!(e, AgentEvent::Plan(_)))
+    else {
+        panic!("no plan in {events:?}")
+    };
+    assert!(plan[0].done && !plan[0].active);
+    assert!(!plan[1].done && plan[1].active);
+
+    // Stop ends a turn that's still going.
+    assert!(session.control.prompt("wait"));
+    assert_eq!(
+        next(&mut session).await,
+        AgentEvent::Text("Working…".into())
+    );
+    assert!(session.control.cancel());
+    let (_, ended) = turn(&mut session).await;
+    assert_eq!(ended, Ok(StopReason::Cancelled));
+}
+
+#[tokio::test]
+async fn tool_calls_over_acp_pass_the_gate_and_the_user() {
+    let (agent, _) = scripted_agent();
+    let client = AgentClient::connect(agent);
+
+    let allow = Arc::new(Answer(Decision::Allow, Mutex::default()));
+    let mut session = client.new_session(setup(allow.clone())).await.unwrap();
+    assert!(session.control.prompt("run uptime"));
+    let (events, ended) = turn(&mut session).await;
+    assert_eq!(ended, Ok(StopReason::Done));
+    assert_eq!(text(&events), "exit status: 0\nstdout:\nran uptime\n");
+    assert_eq!(
+        *allow.1.lock().unwrap(),
+        [Action::RunCommand {
+            command: "uptime".into()
+        }]
+    );
+    assert!(events.contains(&AgentEvent::ToolFinished {
+        id: "call-1".into(),
+        ok: true
+    }));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Audit(entry) if entry.outcome == Outcome::Ran { ok: true }
+    )));
+
+    // A second session on the same adapter, whose user says no.
+    let deny = Arc::new(Answer(Decision::Deny, Mutex::default()));
+    let mut session = client.new_session(setup(deny)).await.unwrap();
+    assert!(session.control.prompt("run reboot"));
+    let (events, _) = turn(&mut session).await;
+    assert!(text(&events).contains("declined"), "{events:?}");
+    assert!(events.contains(&AgentEvent::ToolFinished {
+        id: "call-2".into(),
+        ok: false
+    }));
+}
+
+#[tokio::test]
+async fn a_missing_adapter_fails_to_start() {
+    let config = AgentConfig::installed("/nonexistent/termon-test-adapter");
+    let client = AgentClient::start(&config).expect("the client");
+    let approver = Arc::new(Answer(Decision::Deny, Mutex::default()));
+    let Err(error) = client.new_session(setup(approver)).await else {
+        panic!("a session without an adapter")
+    };
+    let AgentError::Start(why) = error else {
+        panic!("{error:?}")
+    };
+    assert!(why.contains("termon-test-adapter"), "{why}");
+}
+
+/// One `Ask` host, `web-01`, whose commands all succeed; no canary wait.
+struct OneHost(Mutex<Vec<String>>);
+
+impl FleetBackend for OneHost {
+    fn resolve(&self, _: Target) -> BoxFuture<Result<Vec<FleetHost>, String>> {
+        Box::pin(async {
+            Ok(vec![FleetHost {
+                id: "w1".into(),
+                name: "web-01".into(),
+                address: "root@web-01".into(),
+                os: None,
+                tags: vec![],
+                level: Level::Ask,
+                problem: None,
+            }])
+        })
+    }
+    fn run(&self, _: String, command: String) -> BoxFuture<Result<CommandResult, String>> {
+        self.0.lock().unwrap().push(command);
+        Box::pin(async {
+            Ok(CommandResult {
+                status: Some(0),
+                ..CommandResult::default()
+            })
+        })
+    }
+    fn read_file(
+        &self,
+        _: String,
+        _: String,
+        _: usize,
+    ) -> BoxFuture<Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn list_dir(&self, _: String, _: String) -> BoxFuture<Result<Vec<DirEntry>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn forbidden_patterns(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn plan_limits(&self) -> Limits {
+        Limits {
+            canary_wait_secs: 0,
+            ..Limits::default()
+        }
+    }
+    fn record(&self, _: termon_agent::FleetRecord) {}
+}
+
+#[tokio::test]
+async fn the_scripted_agent_submits_a_plan_as_json() {
+    let (agent, _) = scripted_agent();
+    let client = AgentClient::connect(agent);
+    let allow = Arc::new(Answer(Decision::Allow, Mutex::default()));
+    let fleet = Arc::new(OneHost(Mutex::default()));
+    let mut session = client
+        .new_session(SessionSetup {
+            cwd: std::env::temp_dir(),
+            tools: SessionTools::Fleet {
+                backend: fleet.clone(),
+                stop: FleetStop::new(),
+            },
+            approver: allow.clone(),
+            instructions: None,
+        })
+        .await
+        .unwrap();
+    let plan = json!({
+        "title": "Reload nginx", "why": "config changed", "target": "web-01",
+        "steps": [{"name": "reload", "command": "systemctl reload nginx",
+                   "check": {"command": "systemctl is-active nginx"},
+                   "rollback": "systemctl reload nginx"}],
+        "verify": {"command": "systemctl is-active nginx"},
+        "strategy": {"wait_after_canary_secs": 0}
+    });
+    assert!(session.control.prompt(format!("plan {plan}")));
+    let (events, ended) = turn(&mut session).await;
+    assert_eq!(ended, Ok(StopReason::Done));
+    assert!(
+        text(&events).starts_with("Plan “Reload nginx”: done on all 1 hosts."),
+        "{events:?}"
+    );
+    assert!(matches!(
+        allow.1.lock().unwrap().as_slice(),
+        [Action::RunPlan { review, starts_in: None }] if review.plan.title == "Reload nginx"
+    ));
+    assert_eq!(
+        fleet.0.lock().unwrap()[0],
+        "systemctl reload nginx",
+        "the step ran first"
+    );
+    assert!(events.contains(&AgentEvent::Rollout(Progress::Finished {
+        ok: true,
+        ending: termon_rollout::Ending::Completed
+    })));
+}

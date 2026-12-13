@@ -14,7 +14,7 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-/// Service name under which Termon' entries are filed in the credential store.
+/// Service name under which Termon's entries are filed in the credential store.
 pub const SERVICE: &str = "dev.termon.Termon";
 
 /// The service name used before the rename from Terminus to Termon. Entries
@@ -61,6 +61,8 @@ pub enum SecretSlot {
     KeyPassphrase(Uuid),
     /// The sync vault key, by key id.
     SyncKey(Uuid),
+    /// The Anthropic API key the AI agent may use.
+    AgentApiKey,
 }
 
 impl SecretSlot {
@@ -71,6 +73,7 @@ impl SecretSlot {
             SecretSlot::PrivateKey(id) => format!("key/{id}/private"),
             SecretSlot::KeyPassphrase(id) => format!("key/{id}/passphrase"),
             SecretSlot::SyncKey(id) => format!("sync/{id}/key"),
+            SecretSlot::AgentApiKey => "agent/anthropic-api-key".into(),
         }
     }
 }

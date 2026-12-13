@@ -1,356 +1,520 @@
-//! Suggestions for the terminal's completion menu.
+//! Completion for the terminal: what can come next at the shell's prompt.
 //!
-//! Everything here is local and pure: the caller supplies what the user has
-//! typed at the prompt, their saved command history and the text on screen,
-//! and gets back completions that only ever *extend* the input. Accepting one
-//! types the missing characters, so the shell's own line editor stays in
-//! charge.
+//! The engine is pure and synchronous. A [`Request`] carries what's typed
+//! (the text between the prompt and the cursor), the shell's [`Dialect`],
+//! its folder, the command history, the screen, and whatever server data
+//! has been fetched so far ([`Data`]). [`Engine::complete`] answers at once
+//! with what it can, plus the [`Source`]s it would also use; the caller
+//! fetches those in the background (SFTP listings and allow-listed
+//! [`RemoteQuery`]s) and asks again. Nothing here does I/O.
+//!
+//! The pieces:
+//! - [`shell`]: the dialect: words, quoting, escaping (Bash, Zsh).
+//! - [`spec`]: declarative command specs (built-in JSON, and the user's).
+//! - `context`: what the word at the cursor can be.
+//! - [`Provider`]s: specs, commands, paths, server queries, history,
+//!   screen words. Each fills a [`Collector`]; more can be added.
+//! - `matcher`: prefix and fuzzy matching, smart case.
+//!
+//! Accepting an [`Item`] is an [`Edit`]: erase some characters before the
+//! cursor (only when the match isn't a plain prefix) and type the rest,
+//! so the shell's own line editor stays in charge.
 
+mod cache;
 mod catalog;
+mod context;
+mod history;
+mod matcher;
+mod providers;
+pub mod remote;
+mod risk;
+pub mod shell;
+pub mod spec;
+mod track;
 
-/// A command from the history store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HistoryEntry {
-    pub command: String,
-    pub uses: u32,
-    /// Unix seconds.
-    pub last_used: i64,
-    /// Run on the host this session is connected to (others rank lower).
-    pub this_host: bool,
-}
+use std::collections::HashSet;
 
+pub use cache::Cache;
+pub use context::{Context, Want};
+pub use history::{HistoryEntry, Learned, MAX_COMMAND, Usage, command_at_prompt, should_record};
+pub use providers::Provider;
+pub use remote::{Entry, EntryKind, RemoteQuery, Source};
+pub use risk::risk;
+pub use shell::{Dialect, Line, Quote};
+pub use spec::{SpecError, Specs};
+pub use track::{Moves, moves};
+
+/// What an item is, for its label in the menu and its rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A command line run before.
+    /// A command line run before, or a word used before in this position.
     History,
-    /// A common command or subcommand.
+    /// A program.
     Command,
-    /// A word or file name visible in the terminal.
+    Subcommand,
+    Option,
+    /// An argument's value: a branch, a container, a unit…
+    Value,
+    Folder,
+    File,
+    /// A word visible in the terminal.
     Screen,
 }
 
+impl Kind {
+    /// Ranks kinds among matches of the same quality. Even numbers, so
+    /// [`Collector::less_known`] can rank an offer half a step lower.
+    fn tier(self) -> u8 {
+        match self {
+            Self::Subcommand | Self::Value => 10,
+            Self::Folder | Self::File | Self::Option => 8,
+            Self::Command => 6,
+            // A word from history (whole lines rank on their own): the same
+            // word from a spec or the server says more.
+            Self::History => 4,
+            Self::Screen => 2,
+        }
+    }
+}
+
+/// How accepting an item changes the line.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Edit {
+    /// Characters to delete before the cursor first.
+    pub erase: usize,
+    /// Text to type.
+    pub text: String,
+}
+
+/// One completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Suggestion {
+pub struct Item {
     /// What the menu shows.
     pub label: String,
-    /// What accepting types: the rest of the word or line.
-    pub insert: String,
+    pub description: Option<String>,
     pub kind: Kind,
+    pub edit: Edit,
+    /// The label starts with what's typed (rather than matching fuzzily).
+    pub prefix: bool,
+    /// The label's characters (char indices) that matched what's typed.
+    pub matched: Vec<usize>,
+    /// How often and when it was used before here, if it was.
+    pub used: Option<Usage>,
+    /// For a whole command line: why it's hard to undo, if it is.
+    pub risk: Option<&'static str>,
+    rank: Rank,
 }
 
-/// Most suggestions shown at once.
-pub const LIMIT: usize = 8;
-const HISTORY_LIMIT: usize = 5;
-const WORD_LIMIT: usize = 5;
-/// Longest input that still gets suggestions.
-const MAX_INPUT: usize = 512;
-/// Longest command kept in history.
-pub const MAX_COMMAND: usize = 1024;
+/// Best first: prefix matches, then history lines, then what was used most
+/// in this position, then by kind and match quality.
+type Rank = (bool, bool, u32, u8, i32);
 
-/// Completions for `input`, the text between the prompt and the cursor.
-pub fn suggest(input: &str, history: &[HistoryEntry], screen: &str) -> Vec<Suggestion> {
-    if input.trim().is_empty() || input.len() > MAX_INPUT || input.contains('\n') {
-        return Vec::new();
+/// The engine's answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Completion {
+    /// Best first.
+    pub items: Vec<Item>,
+    /// Text to show greyed after the cursor (an inline suggestion); always
+    /// extends the input, never erases.
+    pub ghost: Option<String>,
+    /// Server data that would add items: fetch it and ask again.
+    pub needs: Vec<Source>,
+}
+
+/// Server data fetched so far.
+pub trait Data {
+    fn get(&self, source: &Source) -> Option<&[Entry]>;
+}
+
+/// No server data at all.
+pub struct NoData;
+
+impl Data for NoData {
+    fn get(&self, _: &Source) -> Option<&[Entry]> {
+        None
     }
-    let mut out: Vec<Suggestion> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut push = |out: &mut Vec<Suggestion>, suggestion: Suggestion| {
-        if !suggestion.insert.is_empty()
-            && out.len() < LIMIT
-            && seen.insert(format!("{input}{}", suggestion.insert))
+}
+
+/// What completion knows about the prompt.
+pub struct Request<'a> {
+    /// The text between the prompt and the cursor.
+    pub input: &'a str,
+    /// What's typed after the cursor (empty at the end of the line). The
+    /// cursor must be at the end of a word: blank or nothing after it.
+    pub after: &'a str,
+    pub dialect: Dialect,
+    /// The shell's folder, when known.
+    pub cwd: Option<&'a str>,
+    /// The user's home folder on the server, when known.
+    pub home: Option<&'a str>,
+    pub history: &'a [HistoryEntry],
+    /// The terminal's visible text.
+    pub screen: &'a str,
+    pub data: &'a dyn Data,
+}
+
+/// Everything a provider can look at.
+pub struct Scope<'a> {
+    pub engine: &'a Engine,
+    pub request: &'a Request<'a>,
+    pub line: &'a Line,
+    pub context: &'a Context<'a>,
+    /// Words used before at this position.
+    pub learned: &'a Learned,
+}
+
+/// Most items returned.
+pub const MAX_ITEMS: usize = 50;
+/// Longest input that still gets completions.
+pub const MAX_INPUT: usize = 1024;
+
+/// The completion engine: specs and providers.
+pub struct Engine {
+    specs: Specs,
+    providers: Vec<Box<dyn Provider>>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new(Specs::built_in())
+    }
+}
+
+impl Engine {
+    /// An engine with the standard providers.
+    pub fn new(specs: Specs) -> Self {
+        Self {
+            specs,
+            providers: vec![
+                Box::new(providers::HistoryLines),
+                Box::new(providers::SpecProvider),
+                Box::new(providers::CommandProvider),
+                Box::new(providers::RemoteProvider),
+                Box::new(providers::PathProvider),
+                Box::new(providers::ScreenProvider),
+                // Last: only words no other provider offered.
+                Box::new(providers::HistoryWords),
+            ],
+        }
+    }
+
+    pub fn with_provider(mut self, provider: impl Provider + 'static) -> Self {
+        self.providers.push(Box::new(provider));
+        self
+    }
+
+    pub fn specs(&self) -> &Specs {
+        &self.specs
+    }
+
+    pub fn complete(&self, request: &Request<'_>) -> Completion {
+        let input = request.input;
+        let mid_word = request.after.starts_with(|c: char| !c.is_whitespace());
+        if input.len() + request.after.len() > MAX_INPUT || input.contains(['\n', '\r']) || mid_word
         {
-            out.push(suggestion);
+            return Completion::default();
         }
-    };
+        let line = request.dialect.parse(input);
+        let context = context::resolve(&self.specs, &line);
+        let learned = Learned::from_history(&line.words, request.history);
+        let scope = Scope {
+            engine: self,
+            request,
+            line: &line,
+            context: &context,
+            learned: &learned,
+        };
+        let mut out = Collector {
+            line: &line,
+            dialect: request.dialect,
+            value_prefix: &context.value_prefix,
+            learned: &learned,
+            at_end: request.after.is_empty(),
+            items: Vec::new(),
+            seen: HashSet::new(),
+            needs: Vec::new(),
+        };
+        for provider in &self.providers {
+            provider.provide(&scope, &mut out);
+        }
+        out.finish()
+    }
+}
 
-    for command in history_matches(input, history) {
-        push(
-            &mut out,
-            Suggestion {
-                insert: command[input.len()..].to_owned(),
-                label: command,
-                kind: Kind::History,
-            },
-        );
+/// A completion a provider found, before matching.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    /// What's shown and matched against the typed text.
+    pub label: String,
+    /// The word's new value (unescaped), from the start of what's matched:
+    /// for a path, with the folder part.
+    pub value: String,
+    pub description: Option<String>,
+    pub kind: Kind,
+    /// A space follows (not after a folder or `--opt=`).
+    pub ends_word: bool,
+}
+
+/// Gathers providers' candidates: matches them, works out their edits,
+/// drops duplicates.
+pub struct Collector<'a> {
+    line: &'a Line,
+    dialect: Dialect,
+    value_prefix: &'a str,
+    learned: &'a Learned,
+    /// The cursor is at the end of the line (not before other words), so
+    /// a completed word gets its space.
+    at_end: bool,
+    items: Vec<Item>,
+    seen: HashSet<Edit>,
+    needs: Vec<Source>,
+}
+
+impl Collector<'_> {
+    /// How much `value` was used here before. A value with a suffix
+    /// counts uses of its stem (`nginx` for `nginx.service`).
+    fn learned(&self, value: &str, kind: Kind) -> Option<(u32, Usage)> {
+        let full = format!("{}{value}", self.value_prefix);
+        self.learned.get(&full).or_else(|| {
+            let (stem, _) = value.rsplit_once('.')?;
+            (kind == Kind::Value && !stem.is_empty())
+                .then(|| self.learned.get(&format!("{}{stem}", self.value_prefix)))
+                .flatten()
+        })
     }
 
-    let (before, word) = split_current_word(input);
-    let words: Vec<&str> = before.split_whitespace().collect();
-    let mut added = 0;
-    let mut word_suggestion = |out: &mut Vec<Suggestion>, candidate: &str, prefix: &str, kind| {
-        if added < WORD_LIMIT && candidate.len() > prefix.len() && candidate.starts_with(prefix) {
-            let before = out.len();
-            push(
-                out,
-                Suggestion {
-                    label: candidate.to_owned(),
-                    insert: candidate[prefix.len()..].to_owned(),
+    /// Offers `candidate` if its label matches `typed`: by prefix, or also
+    /// fuzzily if `fuzzy`.
+    pub fn offer(&mut self, typed: &str, candidate: Candidate, fuzzy: bool) {
+        if candidate.label == typed || !remote::usable(&candidate.value) {
+            return;
+        }
+        let Some(found) = matcher::matches(typed, &candidate.label) else {
+            return;
+        };
+        if !found.prefix && !fuzzy {
+            return;
+        }
+        let edit = self.edit(&candidate.value, candidate.ends_word);
+        if (edit.erase == 0 && edit.text.is_empty()) || !self.seen.insert(edit.clone()) {
+            return;
+        }
+        let learned = self.learned(&candidate.value, candidate.kind);
+        self.items.push(Item {
+            rank: (
+                found.prefix,
+                false,
+                learned.map_or(0, |(weight, _)| weight),
+                candidate.kind.tier(),
+                found.score,
+            ),
+            label: candidate.label,
+            description: candidate.description,
+            kind: candidate.kind,
+            edit,
+            prefix: found.prefix,
+            matched: found.positions,
+            used: learned.map(|(_, usage)| usage),
+            risk: None,
+        });
+    }
+
+    /// Runs `offer` with what it offers ranked just below other items of
+    /// the same kind and match (`cat` before `cache_check`, which is only
+    /// on the server's `PATH`).
+    pub fn less_known(&mut self, offer: impl FnOnce(&mut Self)) {
+        let start = self.items.len();
+        offer(self);
+        for item in &mut self.items[start..] {
+            item.rank.3 = item.rank.3.saturating_sub(1);
+        }
+    }
+
+    /// Offers each of `names` (a command and its aliases) as one kind.
+    pub fn offer_names(
+        &mut self,
+        typed: &str,
+        names: &[String],
+        description: Option<&str>,
+        kind: Kind,
+    ) {
+        for name in names {
+            self.offer(
+                typed,
+                Candidate {
+                    label: name.clone(),
+                    value: name.clone(),
+                    description: description.map(str::to_owned),
                     kind,
+                    ends_word: true,
                 },
+                true,
             );
-            added += usize::from(out.len() > before);
-        }
-    };
-
-    // Commands and subcommands.
-    if words.is_empty() {
-        if !word.is_empty() {
-            for command in catalog::COMMANDS {
-                word_suggestion(&mut out, command, word, Kind::Command);
-            }
-        }
-    } else if let Some(subcommands) = subcommands_after(&words) {
-        for sub in subcommands {
-            word_suggestion(&mut out, sub, word, Kind::Command);
         }
     }
 
-    // Words on screen, for arguments: a file name `ls` just printed, a
-    // container id from `docker ps`. Inside a path, the part after the last
-    // `/` is completed.
-    if !words.is_empty() && !word.is_empty() {
-        let prefix = word.rsplit('/').next().unwrap_or(word);
-        if !prefix.is_empty() {
-            for candidate in screen_words(screen) {
-                word_suggestion(&mut out, candidate, prefix, Kind::Screen);
-            }
+    /// Offers shell text to type as it is (a word from history, quotes
+    /// and `$VARIABLES` intact), if `label` extends `typed`.
+    pub fn offer_literal(
+        &mut self,
+        typed: &str,
+        label: String,
+        text: &str,
+        description: Option<String>,
+        kind: Kind,
+    ) {
+        if label == typed || text.chars().any(char::is_control) || text.len() > remote::MAX_VALUE {
+            return;
+        }
+        let Some(found) = matcher::matches(typed, &label).filter(|m| m.prefix) else {
+            return;
+        };
+        let current = &self.line.current.raw;
+        let space = if self.at_end { " " } else { "" };
+        let edit = match text.strip_prefix(current.as_str()) {
+            Some(rest) => Edit {
+                erase: 0,
+                text: format!("{rest}{space}"),
+            },
+            None => Edit {
+                erase: current.chars().count(),
+                text: format!("{text}{space}"),
+            },
+        };
+        if !self.seen.insert(edit.clone()) {
+            return;
+        }
+        let learned = self.learned.get(&label);
+        self.items.push(Item {
+            rank: (
+                found.prefix,
+                false,
+                learned.map_or(0, |(weight, _)| weight),
+                kind.tier(),
+                found.score,
+            ),
+            label,
+            description,
+            kind,
+            edit,
+            prefix: true,
+            matched: found.positions,
+            used: learned.map(|(_, usage)| usage),
+            risk: None,
+        });
+    }
+
+    /// Offers a whole command line that extends the input (`typed` bytes),
+    /// at the end of the line only.
+    pub fn offer_line(&mut self, command: String, typed: usize, used: Option<Usage>) {
+        let Some(rest) = command.get(typed..).filter(|_| self.at_end) else {
+            return;
+        };
+        let edit = Edit {
+            erase: 0,
+            text: rest.to_owned(),
+        };
+        if rest.is_empty() || !self.seen.insert(edit.clone()) {
+            return;
+        }
+        // Kept in history's own order.
+        let order = self.items.iter().filter(|i| i.rank.1).count();
+        self.items.push(Item {
+            rank: (true, true, 0, u8::MAX, -(order as i32)),
+            risk: risk::risk(&command),
+            matched: (0..command[..typed].chars().count()).collect(),
+            label: command,
+            description: None,
+            kind: Kind::History,
+            edit,
+            prefix: true,
+            used,
+        });
+    }
+
+    /// Notes server data that would add items.
+    pub fn need(&mut self, source: Source) {
+        if !self.needs.contains(&source) {
+            self.needs.push(source);
         }
     }
-    out
-}
 
-/// History commands extending `input`: this host's first, then by use and
-/// recency. The same command from several hosts is merged.
-fn history_matches(input: &str, history: &[HistoryEntry]) -> Vec<String> {
-    let mut merged: std::collections::HashMap<&str, (bool, u32, i64)> = Default::default();
-    for entry in history {
-        if entry.command.len() > input.len() && entry.command.starts_with(input) {
-            let slot = merged.entry(&entry.command).or_insert((false, 0, i64::MIN));
-            slot.0 |= entry.this_host;
-            slot.1 = slot.1.saturating_add(entry.uses);
-            slot.2 = slot.2.max(entry.last_used);
-        }
-    }
-    let mut ranked: Vec<_> = merged.into_iter().collect();
-    ranked.sort_by(|a, b| {
-        (b.1.0, b.1.1, b.1.2)
-            .cmp(&(a.1.0, a.1.1, a.1.2))
-            .then(a.0.cmp(b.0))
-    });
-    ranked
-        .into_iter()
-        .take(HISTORY_LIMIT)
-        .map(|(command, _)| command.to_owned())
-        .collect()
-}
-
-/// `("git ", "che")` for `"git che"`; the word is empty after a space.
-fn split_current_word(input: &str) -> (&str, &str) {
-    match input.rfind(char::is_whitespace) {
-        Some(i) => {
-            let space = input[i..].chars().next().map_or(1, char::len_utf8);
-            (&input[..i + space], &input[i + space..])
-        }
-        None => ("", input),
-    }
-}
-
-/// Subcommands for the word after `words`, if they name a known command.
-fn subcommands_after(words: &[&str]) -> Option<&'static [&'static str]> {
-    // `sudo systemctl …` completes like `systemctl …`.
-    let words = match words.first() {
-        Some(&"sudo") => &words[1..],
-        _ => words,
-    };
-    let key = match words {
-        [one] => (*one).to_owned(),
-        [a, b] => format!("{a} {b}"),
-        _ => return None,
-    };
-    catalog::SUBCOMMANDS
-        .iter()
-        .find(|(name, _)| *name == key)
-        .map(|(_, subs)| *subs)
-}
-
-/// Distinct words in `screen`, most recent (lowest on screen) first.
-fn screen_words(screen: &str) -> Vec<&str> {
-    let is_word_char =
-        |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~' | '@' | '+' | ':');
-    let mut seen = std::collections::HashSet::new();
-    let mut words = Vec::new();
-    for line in screen.lines().rev() {
-        for token in line.split(|c: char| !is_word_char(c)).rev() {
-            let token = token.trim_end_matches([':', '.']);
-            // Path pieces complete one at a time.
-            for part in token.rsplit('/') {
-                if (2..=128).contains(&part.len())
-                    && part.chars().any(char::is_alphanumeric)
-                    && seen.insert(part)
-                {
-                    words.push(part);
+    /// How to turn the current word into `value` (after any `--opt=`), as
+    /// the shell will read it, then a space if `ends_word`.
+    fn edit(&self, value: &str, ends_word: bool) -> Edit {
+        let current = &self.line.current;
+        let full = format!("{}{value}", self.value_prefix);
+        // Inside an open quote, keep the quote and escape for it.
+        let quoted = (current.quote != Quote::None)
+            .then(|| {
+                let (raw_at, value_at) = current.quote_at;
+                let before_raw = current.raw.get(..raw_at)?;
+                let before_value = current.value.get(..value_at)?;
+                let rest = full.strip_prefix(before_value)?;
+                let opener = &current.raw[raw_at..];
+                let (open, close) = if opener.starts_with("$'") {
+                    ("$'", '\'')
+                } else if current.quote == Quote::Single {
+                    ("'", '\'')
+                } else {
+                    ("\"", '"')
+                };
+                let mut raw = format!(
+                    "{before_raw}{open}{}",
+                    self.dialect.escape(rest, current.quote)
+                );
+                if ends_word {
+                    raw.push(close);
                 }
-            }
+                Some(raw)
+            })
+            .flatten();
+        let mut raw = quoted.unwrap_or_else(|| self.dialect.escape(&full, Quote::None));
+        // Before other words there's already a blank after the cursor.
+        if ends_word && self.at_end {
+            raw.push(' ');
+        }
+        match raw.strip_prefix(current.raw.as_str()) {
+            Some(rest) => Edit {
+                erase: 0,
+                text: rest.to_owned(),
+            },
+            None => Edit {
+                erase: current.raw.chars().count(),
+                text: raw,
+            },
         }
     }
-    words
-}
 
-/// The command on a prompt line: the text after the prompt, without a
-/// right-hand prompt (zsh `RPROMPT`) separated by a wide gap.
-pub fn command_at_prompt(line: &str) -> &str {
-    let line = match line.find("    ") {
-        Some(gap) => &line[..gap],
-        None => line,
-    };
-    line.trim()
-}
+    fn finish(mut self) -> Completion {
+        self.items
+            .sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| a.label.cmp(&b.label)));
+        self.items.truncate(MAX_ITEMS);
+        let ghost = self.ghost();
+        Completion {
+            items: self.items,
+            ghost,
+            needs: self.needs,
+        }
+    }
 
-/// Whether a command may be saved in history. Commands starting with a space
-/// are private (as with `HISTCONTROL=ignorespace`), and anything that looks
-/// like it carries a secret is never stored.
-pub fn should_record(raw: &str) -> bool {
-    let command = raw.trim();
-    if command.is_empty()
-        || raw.starts_with(' ')
-        || command.len() > MAX_COMMAND
-        || command.contains(['\n', '\r'])
-    {
-        return false;
+    /// The inline suggestion: the best history line, or else the only
+    /// completion that just extends the word.
+    fn ghost(&self) -> Option<String> {
+        // Mid-line, the hint would cover what's after the cursor.
+        if !self.at_end {
+            return None;
+        }
+        let first = self.items.first()?;
+        if first.rank.1 {
+            return Some(first.edit.text.clone());
+        }
+        let mut extending = self.items.iter().filter(|i| i.prefix && i.edit.erase == 0);
+        let only = extending.next()?;
+        (extending.next().is_none() && !self.line.current.value.is_empty())
+            .then(|| only.edit.text.clone())
     }
-    let lower = command.to_lowercase();
-    const SECRET_HINTS: &[&str] = &[
-        "passw",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "api-key",
-        "_key=",
-        "authorization:",
-        "bearer ",
-        "sshpass",
-        "private_key",
-        "-----begin",
-    ];
-    if SECRET_HINTS.iter().any(|hint| lower.contains(hint)) {
-        return false;
-    }
-    // `mysql -psecret`: a password glued to -p.
-    let mut words = command.split_whitespace();
-    if let Some(program) = words.next()
-        && ["mysql", "mysqldump", "mariadb", "mysqladmin"].contains(&program)
-        && words.any(|w| w.starts_with("-p") && w.len() > 2)
-    {
-        return false;
-    }
-    true
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(command: &str, uses: u32, last_used: i64, this_host: bool) -> HistoryEntry {
-        HistoryEntry {
-            command: command.into(),
-            uses,
-            last_used,
-            this_host,
-        }
-    }
-
-    fn labels(suggestions: &[Suggestion]) -> Vec<&str> {
-        suggestions.iter().map(|s| s.label.as_str()).collect()
-    }
-
-    #[test]
-    fn history_extends_the_input_with_this_host_first() {
-        let history = [
-            entry("systemctl status nginx", 9, 10, false),
-            entry("systemctl restart nginx", 1, 5, true),
-            entry("systemctl status nginx", 1, 20, true),
-            entry("sys", 50, 1, true),
-        ];
-        let got = suggest("sys", &history, "");
-        assert_eq!(
-            labels(&got[..2]),
-            ["systemctl status nginx", "systemctl restart nginx"]
-        );
-        assert_eq!(got[0].insert, "temctl status nginx");
-        assert_eq!(got[0].kind, Kind::History);
-        // The exact input isn't offered again.
-        assert!(!labels(&got).contains(&"sys"));
-    }
-
-    #[test]
-    fn subcommands_follow_known_commands() {
-        let got = suggest("git che", &[], "");
-        assert_eq!(labels(&got), ["checkout", "cherry-pick"]);
-        assert_eq!(got[0].insert, "ckout");
-
-        let got = suggest("sudo systemctl res", &[], "");
-        assert_eq!(labels(&got), ["restart"]);
-
-        let got = suggest("docker compose u", &[], "");
-        assert_eq!(labels(&got), ["up"]);
-
-        assert_eq!(labels(&suggest("syst", &[], "")), ["systemctl"]);
-    }
-
-    #[test]
-    fn arguments_complete_from_words_on_screen() {
-        let screen = "root@box:~# ls /etc\napache2  apparmor  apt\nnginx.conf\n";
-        let got = suggest("cat /etc/ap", &[], screen);
-        assert_eq!(labels(&got), ["apt", "apparmor", "apache2"]);
-        assert_eq!(got[0].insert, "t");
-        assert!(got.iter().all(|s| s.kind == Kind::Screen));
-        // The first word only completes to commands, not screen words.
-        assert!(
-            suggest("ngi", &[], screen)
-                .iter()
-                .all(|s| s.kind != Kind::Screen)
-        );
-    }
-
-    #[test]
-    fn nothing_for_empty_or_huge_input_and_never_more_than_the_limit() {
-        assert!(suggest("", &[], "").is_empty());
-        assert!(suggest("   ", &[], "").is_empty());
-        assert!(suggest(&"x".repeat(MAX_INPUT + 1), &[], "").is_empty());
-        let history: Vec<_> = (0..50)
-            .map(|i| entry(&format!("ls {i}"), 1, i, true))
-            .collect();
-        let screen = (0..50)
-            .map(|i| format!("lsfile{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(suggest("ls", &history, &screen).len() <= LIMIT);
-    }
-
-    #[test]
-    fn secrets_and_private_commands_are_not_recorded() {
-        assert!(should_record("systemctl restart nginx"));
-        assert!(should_record("ls -la /var/log"));
-        for private in [
-            " ls -la",
-            "export GITHUB_TOKEN=abc",
-            "mysql -u root -phunter2",
-            "curl -H 'Authorization: Bearer x' https://api",
-            "AWS_SECRET_ACCESS_KEY=x aws s3 ls",
-            "sshpass -p x ssh host",
-            "echo hunter2 | passwd --stdin bob",
-            "",
-            "a\nb",
-        ] {
-            assert!(!should_record(private), "{private:?}");
-        }
-        assert!(!should_record(&"x".repeat(MAX_COMMAND + 1)));
-    }
-
-    #[test]
-    fn the_right_prompt_is_cut_off() {
-        assert_eq!(command_at_prompt("ls -la          ~/src 12:04"), "ls -la");
-        assert_eq!(command_at_prompt("  git status  "), "git status");
-    }
-}
+mod tests;

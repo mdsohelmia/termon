@@ -1,21 +1,19 @@
-use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString, Task};
+use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use termon_core::{CoreError, HostCatalog, HostService, PasswordChange};
 use termon_hosts::{GroupId, Host, HostDraft, HostGroup, HostId};
 
-/// Load state of the host catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LoadState {
-    Loading,
-    Ready,
-    Failed(SharedString),
-}
+use crate::store::LoadState;
 
 /// Something changed in the catalog. Views use this to keep selection and
-/// focus on the affected host.
+/// focus on the affected host; stores that refer to hosts or groups use it to
+/// drop references to ones that are gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostStoreEvent {
     Saved(HostId),
     Deleted(HostId),
+    GroupDeleted(GroupId),
+    /// The whole catalog was re-read; any host or group may have changed.
+    Reloaded,
 }
 
 /// The application's host catalog: a single shared snapshot that every host
@@ -75,7 +73,8 @@ impl HostStore {
     }
 
     /// Reloads the catalog from storage, keeping the previous snapshot visible
-    /// until the new one arrives.
+    /// until the new one arrives. Also used after something outside the store
+    /// changed hosts (for example deleting a key, which unlinks it from its hosts).
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         if self.state != LoadState::Ready {
             self.state = LoadState::Loading;
@@ -88,6 +87,7 @@ impl HostStore {
                     Ok(catalog) => {
                         store.catalog = catalog;
                         store.state = LoadState::Ready;
+                        cx.emit(HostStoreEvent::Reloaded);
                     }
                     Err(error) => {
                         tracing::error!(%error, "loading hosts failed");
@@ -167,12 +167,6 @@ impl HostStore {
         })
     }
 
-    /// Re-reads the catalog after something outside the store changed hosts
-    /// (for example deleting a key, which unlinks it from its hosts).
-    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.reload(cx);
-    }
-
     pub(crate) fn delete(
         &mut self,
         id: HostId,
@@ -228,6 +222,7 @@ impl HostStore {
                         host.group_id = None;
                     }
                 }
+                cx.emit(HostStoreEvent::GroupDeleted(id));
                 cx.notify();
             })
             .ok();

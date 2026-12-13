@@ -3,7 +3,18 @@
 //! Each command is modeled once as an action. Menu items, buttons and key
 //! bindings dispatch the same action so their behavior cannot drift apart.
 
-use gpui_kit::{App, KeyBinding};
+use gpui_kit::{App, KeyBinding, SharedString};
+
+/// A tooltip naming the platform's shortcut: `mac` on macOS, `other`
+/// elsewhere.
+pub(crate) fn with_keys(text: &str, mac: &str, other: &str) -> SharedString {
+    let key = if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    };
+    format!("{text} ({key})").into()
+}
 
 /// Snippet commands, for the menu bar.
 pub use crate::snippets::{RunSnippet, RunSnippetOnAllPanes};
@@ -26,14 +37,22 @@ gpui_kit::actions!(
         ShowHosts,
         /// Show the Favorites destination.
         ShowFavorites,
+        /// Show the Keys destination.
         ShowKeys,
         /// Show the SFTP destination.
         ShowFiles,
         /// Show the Snippets destination.
         ShowSnippets,
+        /// Show the Fleet agent destination.
+        ShowFleet,
+        /// Stop every running fleet command and the fleet agent's turn.
+        StopAll,
         /// Show the Settings destination.
         OpenSettings,
-        /// Focus the host search field.
+        /// Show Settings → AI agent.
+        OpenAgentSettings,
+        /// Focus the search field of the Keys or Snippets page, otherwise
+        /// the host search (going to Hosts if needed).
         FocusSearch,
         /// Open the command palette.
         OpenPalette,
@@ -69,6 +88,17 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new(keys!("3"), ShowKeys, ctx),
         KeyBinding::new(keys!("4"), ShowFiles, ctx),
         KeyBinding::new(keys!("5"), ShowSnippets, ctx),
+        KeyBinding::new(keys!("6"), ShowFleet, ctx),
+        // Anywhere in the window, whatever has focus.
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-escape"
+            } else {
+                "ctrl-alt-shift-escape"
+            },
+            StopAll,
+            None,
+        ),
         KeyBinding::new(keys!(","), OpenSettings, ctx),
         KeyBinding::new(keys!("f"), FocusSearch, ctx),
         KeyBinding::new(keys!("k"), OpenPalette, ctx),

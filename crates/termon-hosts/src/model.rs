@@ -1,71 +1,18 @@
-use std::fmt;
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 use termon_keys::KeyId;
 use time::OffsetDateTime;
-use uuid::Uuid;
 
-/// Stable identity of a [`Host`]. UUIDv7, so ids sort by creation time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HostId(Uuid);
+termon_keys::uuid_id!(
+    /// Stable identity of a [`Host`].
+    HostId
+);
 
-impl HostId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-
-    pub fn from_uuid(uuid: Uuid) -> Self {
-        Self(uuid)
-    }
-
-    pub fn as_uuid(&self) -> Uuid {
-        self.0
-    }
-}
-
-impl Default for HostId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for HostId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-/// Stable identity of a [`HostGroup`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct GroupId(Uuid);
-
-impl GroupId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-
-    pub fn from_uuid(uuid: Uuid) -> Self {
-        Self(uuid)
-    }
-
-    pub fn as_uuid(&self) -> Uuid {
-        self.0
-    }
-}
-
-impl Default for GroupId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for GroupId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
+termon_keys::uuid_id!(
+    /// Stable identity of a [`HostGroup`].
+    GroupId
+);
 
 /// How Termon authenticates to a host.
 ///
@@ -278,6 +225,35 @@ pub struct ConnectionSettings {
 impl ConnectionSettings {
     pub const DEFAULT_CONNECT_TIMEOUT_SECS: u16 = 15;
     pub const DEFAULT_KEEPALIVE_INTERVAL_SECS: u16 = 30;
+    /// Accepted connect timeouts, in seconds.
+    pub const CONNECT_TIMEOUT_SECS: RangeInclusive<u16> = 1..=600;
+    /// Accepted keepalive intervals, in seconds.
+    pub const KEEPALIVE_INTERVAL_SECS: RangeInclusive<u16> = 0..=3600;
+
+    /// Settings from elsewhere (another device): a value out of range is
+    /// replaced by its default rather than refused.
+    pub fn or_defaults(
+        connect_timeout_secs: u16,
+        keepalive_interval_secs: u16,
+        forward_agent: bool,
+    ) -> Self {
+        let defaults = Self::default();
+        Self {
+            connect_timeout_secs: if Self::CONNECT_TIMEOUT_SECS.contains(&connect_timeout_secs) {
+                connect_timeout_secs
+            } else {
+                defaults.connect_timeout_secs
+            },
+            keepalive_interval_secs: if Self::KEEPALIVE_INTERVAL_SECS
+                .contains(&keepalive_interval_secs)
+            {
+                keepalive_interval_secs
+            } else {
+                defaults.keepalive_interval_secs
+            },
+            forward_agent,
+        }
+    }
 }
 
 impl Default for ConnectionSettings {

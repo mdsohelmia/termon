@@ -118,7 +118,7 @@ impl ImportSheet {
                 sheet.importing = false;
                 match result {
                     Ok(result) => {
-                        HostStore::global(cx).update(cx, |store, cx| store.refresh(cx));
+                        HostStore::global(cx).update(cx, |store, cx| store.reload(cx));
                         window.close_sheet(cx);
                         window.push_notification(Notification::success(summary(&result)), cx);
                     }

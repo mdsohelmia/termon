@@ -1,0 +1,33 @@
+[
+  {
+    "name": ["dnf", "yum"],
+    "description": "RPM packages",
+    "options": [{ "name": ["-y", "--assumeyes"], "description": "Answer yes", "persistent": true }],
+    "subcommands": [
+      { "name": "install", "description": "Install packages", "args": { "name": "package", "variadic": true } },
+      { "name": "remove", "description": "Remove packages", "args": { "name": "package", "variadic": true } },
+      { "name": "update", "description": "Update packages", "args": { "name": "package", "variadic": true, "optional": true } },
+      { "name": "upgrade", "description": "Upgrade packages", "args": { "name": "package", "variadic": true, "optional": true } },
+      { "name": "check-update", "description": "List updates", "args": [] },
+      { "name": "search", "description": "Search packages", "args": { "name": "query" } },
+      { "name": "info", "description": "Package details", "args": { "name": "package", "variadic": true } },
+      { "name": "list", "description": "List packages", "args": [] },
+      { "name": "clean", "description": "Clean caches", "args": { "suggestions": ["all", "metadata", "packages"] } }
+    ],
+    "args": []
+  },
+  {
+    "name": "ufw",
+    "description": "Firewall",
+    "subcommands": [
+      { "name": "status", "description": "Show rules", "args": { "suggestions": ["verbose", "numbered"], "optional": true } },
+      { "name": "enable", "description": "Turn the firewall on", "args": [] },
+      { "name": "disable", "description": "Turn the firewall off", "args": [] },
+      { "name": "allow", "description": "Allow traffic", "args": { "name": "rule", "suggestions": ["ssh", "http", "https", "OpenSSH", "from"], "variadic": true } },
+      { "name": "deny", "description": "Block traffic", "args": { "name": "rule", "variadic": true } },
+      { "name": "delete", "description": "Delete a rule", "args": { "name": "rule", "variadic": true } },
+      { "name": "reload", "description": "Reload rules", "args": [] }
+    ],
+    "args": []
+  }
+]

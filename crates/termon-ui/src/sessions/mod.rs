@@ -2,6 +2,7 @@
 //! questions a connection asks along the way.
 
 mod element;
+mod prompt;
 mod stats;
 mod view;
 
@@ -36,6 +37,9 @@ gpui_kit::actions!(
         TerminalTab,
         /// Shift+Tab inside the terminal (sent as `CSI Z`).
         TerminalBackTab,
+        /// Open the completion list at the prompt (also after Esc, or with
+        /// the list set to open only on demand).
+        ShowCompletions,
         /// Select the whole terminal, history included.
         SelectAll,
         /// Clear the terminal's history (and the screen, at a prompt).
@@ -87,6 +91,7 @@ pub(crate) fn open_files(id: HostId, window: &mut Window, cx: &mut App) {
 
 pub(crate) fn init(cx: &mut App) {
     stats::init(cx);
+    init_completion(cx);
     let workspace = Some(crate::actions::WORKSPACE_CONTEXT);
     let terminal = Some(TERMINAL_CONTEXT);
     // GPUI Kit moves focus on Tab; in the terminal Tab belongs to the shell.
@@ -118,6 +123,9 @@ pub(crate) fn init(cx: &mut App) {
             KeyBinding::new("cmd--", DecreaseFontSize, terminal),
             KeyBinding::new("cmd-0", ResetFontSize, terminal),
             KeyBinding::new("cmd-f", Find, terminal),
+            // Ctrl+Space is macOS's input-source switch unless turned off;
+            // when it does arrive, the view takes it too.
+            KeyBinding::new("cmd-i", ShowCompletions, terminal),
             KeyBinding::new("cmd-w", CloseTab, workspace),
             KeyBinding::new("cmd-shift-]", NextTab, workspace),
             KeyBinding::new("cmd-shift-[", PreviousTab, workspace),
@@ -153,5 +161,32 @@ pub(crate) fn init(cx: &mut App) {
             ]
             .map(|keys| KeyBinding::new(keys, gpui_kit::NoAction, terminal)),
         );
+    }
+}
+
+/// The completion engine every terminal shares: built-in specs and the
+/// user's, read once at startup.
+struct CompletionEngine(std::sync::Arc<termon_suggest::Engine>);
+
+impl Global for CompletionEngine {}
+
+/// Reads the completion specs (logging files that can't be used).
+fn init_completion(cx: &mut App) {
+    let (specs, problems) = crate::core(cx).completion_specs();
+    for problem in problems {
+        tracing::warn!(file = %problem.file.display(), reason = %problem.reason, "completion spec skipped");
+    }
+    cx.set_global(CompletionEngine(std::sync::Arc::new(
+        termon_suggest::Engine::new(specs),
+    )));
+}
+
+/// The shared completion engine (the built-in one before `init`).
+pub(super) fn completion_engine(cx: &App) -> std::sync::Arc<termon_suggest::Engine> {
+    static DEFAULT: std::sync::OnceLock<std::sync::Arc<termon_suggest::Engine>> =
+        std::sync::OnceLock::new();
+    match cx.try_global::<CompletionEngine>() {
+        Some(engine) => engine.0.clone(),
+        None => DEFAULT.get_or_init(Default::default).clone(),
     }
 }

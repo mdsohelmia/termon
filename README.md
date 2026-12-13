@@ -24,13 +24,14 @@ Phases 1–4, 6 and 7 are complete, and Phase 5 has begun: you can connect to yo
 | SFTP page (`⌘4`): pick an open session or a host to see only its files, this Mac beside the server; sortable Name/Size/Modified columns, dot-file toggle (`⌘⇧.`), multi-select, keyboard in both panes (Tab switches), type a path (`⌘L`); copy by dragging, Enter or the `→`/`←` buttons | Folder transfers; dragging rows out to the Finder |
 | Edit a server text file in its own tab (`⌘E` or **Edit**): highlighting for Bash, YAML, JSON, TOML, Markdown, Python, JavaScript; `⌘S` saves by swapping in a new copy that keeps permissions and owner; a change made on the server meanwhile is never overwritten without asking | Find and replace across files; files over 2 MB |
 | Dropped connections reconnect in the background; the tab and scrollback stay, nothing typed is replayed | |
-| Completion menu at shell prompts (history, commands, words on screen); Tab completes | Shell-integration (OSC 133) prompts |
+| Shell completion for Bash, Zsh and Fish: commands, subcommands, options, paths, git branches, containers, systemd units and more from the server; fuzzy matching, a grey inline hint (→), history; your own JSON specs ([docs/COMPLETION.md](docs/COMPLETION.md)). Optional shell integration (OSC 7/133) | Fish checked against a real Fish shell (unit-tested so far) |
 | Host OS detected on first connect and shown as its logo | |
-| Snippets (`⌘5`): saved commands with `{{placeholders}}` (`{{name:default}}`), tags, and per-host or per-group scope listed first; `⌘⇧S` types one at the prompt (or runs it, if set to), `⌘⌥⇧S` sends it to every pane of the tab after asking | Snippet sync |
+| Snippets (`⌘5`): saved commands with `{{placeholders}}` (`{{name:default}}`; spaces inside like `{{ host }}` are fine, and the form says what a command will ask for, or what's wrong, as you type), a library of ready-made packs added in one click (system, systemd, Docker, Compose, Kubernetes, nginx, install scripts, Go, Rust, network, Git, databases), and Draft with AI, tags, and per-host or per-group scope listed first; `⌘⇧S` types one at the prompt (or runs it, if set to), `⌘⌥⇧S` sends it to every pane of the tab after asking | Snippet sync |
 | Status bar under the terminal: CPU, memory, load, disk use on `/`, network in/out per second; click it for uptime, five-minute graphs, every local disk and interface, and the busiest processes. Host cards show a health dot while connected (Linux servers; Settings → Terminal turns it off) | macOS/BSD servers; alerts |
 | Hosts: add, edit, duplicate, favorite, delete; groups, tags, search (`tag:prod`); Enter in the search connects to the first match, or adds a typed `user@host` | |
 | Sync (Settings → Sync): hosts, groups, tags, snippets and trusted host keys through a folder you pick (iCloud Drive, Dropbox, Syncthing…), encrypted with your passphrase before they leave the computer; devices listed and removable | Settings sync; a Termon sync server |
 | Keys: import or generate Ed25519, all secrets in the OS keychain; **Copy Public Key to Server…** appends one to the server's `authorized_keys` after asking | Linux in-window menu bar |
+| Fleet agent (`⌘6`, off until AI agent is on): ask Claude about a scope of servers (`all`, `tag:web`, host names); it runs read-only checks on many hosts in parallel, changes one host at a time under that host's level (Off, Read-only, Ask, Autonomous, set per host or tag in Settings → AI agent), and changes several only through a plan Termon checks and runs: canary first, a read-only check after every step, rollback and stop on failure. Forbidden commands never run; **Stop all** cancels. Each thread is kept as a job with a per-host audit; **Write report** saves Claude's report with it, and **Check all servers** asks Claude for a read-only health check of the scope, saved as a report. [Details](docs/AI_AGENT.md#fleet-agent) | Plans not yet run against real servers (tests only); Kubernetes |
 | Agent forwarding per host (host sheet → Advanced; off by default, with a warning) | |
 | Light/dark/system theme; 4 families, 19 bundled Warp themes, Warp theme import | |
 | SQLite persistence (WAL, private file permissions); native macOS menus | |
@@ -41,7 +42,7 @@ Packages are attached to each [GitHub release](https://github.com/mdsohelmia/ter
 
 | Platform | File | Notes |
 | --- | --- | --- |
-| macOS 12+ (Apple silicon and Intel) | `Termon-<version>-macos-universal.dmg` | Not notarized yet: the first time, right-click Termon in Applications and choose **Open**. |
+| macOS 12+ (Apple silicon and Intel) | `Termon-<version>-macos-universal.dmg` | Not notarized yet: see [First open on macOS](#first-open-on-macos). |
 | Debian, Ubuntu (x86_64) | `termon_<version>-1_amd64.deb` | `sudo apt install ./termon_*.deb` |
 | Other Linux (x86_64) | `Termon-<version>-linux-x86_64.AppImage` | `chmod +x` it and run |
 | Other Linux (x86_64) | `termon-<version>-linux-x86_64.tar.gz` | See `INSTALL.txt` inside |
@@ -49,6 +50,32 @@ Packages are attached to each [GitHub release](https://github.com/mdsohelmia/ter
 Linux needs a Wayland or X11 desktop with a working Vulkan driver, and a
 Secret Service keyring (GNOME Keyring, KWallet) for saved passwords and keys.
 Each file has a `.sha256` beside it.
+
+### First open on macOS
+
+Termon isn't signed with an Apple Developer ID or notarized yet, so macOS
+warns the first time you open it ("Apple could not verify Termon…").
+
+1. Open the DMG and drag **Termon** to **Applications**.
+2. Open Termon once. macOS refuses; click **Done**.
+3. **macOS 15 or later:** System Settings → Privacy & Security, scroll to
+   Security, click **Open Anyway** next to Termon, and confirm.
+   **macOS 12–14:** right-click Termon in Applications, choose **Open**, then
+   **Open** again.
+
+After that it opens normally. If macOS says the app "is damaged", or you
+prefer the terminal, remove the download flag instead:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Termon.app
+```
+
+Each new version is a new app to macOS: the first time it reads a saved
+password or key, the keychain asks again. Choose **Always Allow**.
+
+The AI agent needs Node.js 22 or later (it starts Claude Code's adapter with
+`npx`) and a Claude login or API key; see [docs/AI_AGENT.md](docs/AI_AGENT.md).
+Termon reads your login shell's `PATH` to find Node.
 
 ## Run
 
@@ -84,6 +111,7 @@ TERMON_DATA_DIR=/tmp/termon-dev cargo run
 | `⌘⇧]` `⌘⇧[` / `Ctrl+PgDn` `Ctrl+PgUp` | Next / previous tab |
 | `⌘C` `⌘V` / `Ctrl+Shift+C` `Ctrl+Shift+V` | Copy / paste in the terminal |
 | `⌘⇧E` / `Ctrl+Shift+E` | Show or hide the Files panel |
+| `⌘⇧I` / `Ctrl+Shift+I` | Show or hide Ask AI (the agent panel, in progress) |
 | `⌘E` / `Ctrl+E` (Files) | Edit the selected server file in a tab |
 | `⌘S` / `Ctrl+S` (editor) | Save the file to the server |
 | `⌘Q` / `Ctrl+Q` | Quit |
@@ -96,6 +124,7 @@ TERMON_DATA_DIR=/tmp/termon-dev cargo run
 - [docs/UI_DESIGN_SYSTEM.md](docs/UI_DESIGN_SYSTEM.md): GPUI Kit usage rules
 - [docs/SSH_ENGINE.md](docs/SSH_ENGINE.md), [docs/TERMINAL_ENGINE.md](docs/TERMINAL_ENGINE.md), [docs/SFTP.md](docs/SFTP.md), [docs/SYNC.md](docs/SYNC.md): SSH, terminal, file-transfer and sync engines as built
 - [docs/ROADMAP.md](docs/ROADMAP.md): phases, checklist, risks
+- [docs/AI_AGENT.md](docs/AI_AGENT.md): Claude Code as an agent over ACP (in progress; not in the app yet)
 
 ## License
 

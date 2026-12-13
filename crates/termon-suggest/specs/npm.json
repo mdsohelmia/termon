@@ -1,0 +1,28 @@
+[
+  {
+    "name": ["npm", "pnpm"],
+    "description": "Node.js packages",
+    "options": [{ "name": ["-v", "--version"], "description": "Print the version" }, { "name": ["-g", "--global"], "description": "Global packages", "persistent": true }],
+    "subcommands": [
+      { "name": ["install", "i", "add"], "description": "Install packages", "options": [{ "name": ["-D", "--save-dev"], "description": "As a dev dependency" }, { "name": "--production", "description": "No dev dependencies" }], "args": { "name": "package", "variadic": true, "optional": true } },
+      { "name": "ci", "description": "Clean install from the lock file", "args": [] },
+      { "name": ["uninstall", "remove", "rm"], "description": "Remove packages", "args": { "name": "package", "variadic": true } },
+      { "name": ["run", "run-script"], "description": "Run a package script", "args": [{ "name": "script" }, { "name": "args", "variadic": true, "optional": true }] },
+      { "name": "start", "description": "Run the start script", "args": [] },
+      { "name": "test", "description": "Run the test script", "args": [] },
+      { "name": ["list", "ls"], "description": "List installed packages", "args": [] },
+      { "name": "outdated", "description": "Packages with updates", "args": [] },
+      { "name": "update", "description": "Update packages", "args": { "name": "package", "variadic": true, "optional": true } },
+      { "name": "init", "description": "Create package.json", "args": [] },
+      { "name": "exec", "description": "Run a package's command", "args": { "name": "command", "command": true } },
+      { "name": "audit", "description": "Check for vulnerabilities", "args": [] },
+      { "name": "publish", "description": "Publish the package", "args": [] }
+    ],
+    "args": []
+  },
+  {
+    "name": "npx",
+    "description": "Run a package's command",
+    "args": { "name": "command", "variadic": true }
+  }
+]

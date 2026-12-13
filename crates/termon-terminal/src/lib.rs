@@ -9,31 +9,37 @@
 //! Clipboard access from the remote side (OSC 52) is disabled: a server can
 //! neither read nor silently replace the user's clipboard.
 
+mod find;
 mod keys;
+mod links;
+mod marks;
 mod mouse;
 mod palette;
+mod screen;
 
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
-    index::{Boundary, Direction},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::{
         Config, Osc52, Term, TermMode,
-        cell::Flags,
-        search::{Match, RegexSearch},
+        cell::{Cell, Flags},
     },
-    vte::ansi::{Color, CursorShape as VteCursor, NamedColor, Processor},
+    vte::ansi::{NamedColor, Processor},
 };
 
+use find::Search;
+
 pub use keys::{Key, Mods, encode as encode_key, paste as encode_paste};
+pub use marks::ShellMark;
 pub use mouse::{
     MouseButton, MouseEncoding, MouseEvent, MouseReport, MouseTracking, encode as encode_mouse,
 };
 pub use palette::{Palette, Rgb};
+pub use screen::{CursorShape, CursorView, Run, Screen, ScreenLine, Style};
 
 /// Lines of history kept by default.
 pub const DEFAULT_SCROLLBACK: usize = 10_000;
@@ -70,58 +76,6 @@ impl Dimensions for GridSize {
     }
 }
 
-fn is_openable(uri: &str) -> bool {
-    let lower = uri.to_ascii_lowercase();
-    ["http://", "https://", "mailto:"]
-        .iter()
-        .any(|scheme| lower.starts_with(scheme))
-        && !uri.chars().any(char::is_control)
-}
-
-/// The `http(s)://` URL covering column `col` of a row, without trailing
-/// punctuation (and a closing bracket only if the URL opened one).
-fn url_at(text: &[char], col: usize) -> Option<String> {
-    let line: String = text.iter().collect();
-    let mut from = 0;
-    while let Some(found) = line[from..].find("http") {
-        let start = from + found;
-        from = start + 4;
-        let rest = &line[start..];
-        if !(rest.starts_with("http://") || rest.starts_with("https://")) {
-            continue;
-        }
-        let mut end = start
-            + rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
-                .unwrap_or(rest.len());
-        while end > start {
-            let last = line[..end].chars().next_back()?;
-            let unbalanced = match last {
-                ')' => {
-                    line[start..end].matches('(').count() < line[start..end].matches(')').count()
-                }
-                ']' => {
-                    line[start..end].matches('[').count() < line[start..end].matches(']').count()
-                }
-                '.' | ',' | ';' | ':' | '!' | '?' => true,
-                _ => false,
-            };
-            if !unbalanced {
-                break;
-            }
-            end -= last.len_utf8();
-        }
-        // Columns are chars here (one per cell).
-        let start_col = line[..start].chars().count();
-        let end_col = line[..end].chars().count();
-        if (start_col..end_col).contains(&col) {
-            let url = &line[start..end];
-            return (url.len() > "https://".len()).then(|| url.to_owned());
-        }
-    }
-    None
-}
-
 /// Something the UI has to do in response to output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -130,6 +84,27 @@ pub enum Effect {
     /// The title the application set; `None` resets it.
     Title(Option<String>),
     Bell,
+    /// A shell integration mark, with the cursor where it was found.
+    Shell {
+        mark: ShellMark,
+        col: u16,
+        row: u16,
+    },
+}
+
+/// The half of a wide character that holds no text.
+fn is_spacer(cell: &Cell) -> bool {
+    cell.flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+}
+
+/// Settings for `scrollback` lines of history, with OSC 52 off.
+fn config(scrollback: usize) -> Config {
+    Config {
+        scrolling_history: scrollback.min(MAX_SCROLLBACK),
+        osc52: Osc52::Disabled,
+        ..Config::default()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -161,53 +136,27 @@ pub struct Terminal {
     palette: Palette,
     cell_pixels: (u16, u16),
     search: Option<Search>,
-}
-
-/// The current find: its text, compiled, and the match last shown.
-struct Search {
-    query: String,
-    regex: RegexSearch,
-    found: Option<Match>,
-}
-
-/// Escapes text for a literal regex match.
-fn literal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+    marks: marks::Scanner,
 }
 
 impl Terminal {
     pub fn new(size: GridSize, scrollback: usize, palette: Palette) -> Self {
         let events = Listener::default();
-        let config = Config {
-            scrolling_history: scrollback.min(MAX_SCROLLBACK),
-            osc52: Osc52::Disabled,
-            ..Config::default()
-        };
         Self {
-            term: Term::new(config, &size, events.clone()),
+            term: Term::new(config(scrollback), &size, events.clone()),
             parser: Processor::new(),
             events,
             size,
             palette,
             cell_pixels: (0, 0),
             search: None,
+            marks: marks::Scanner::default(),
         }
     }
 
     /// Changes how many lines of history are kept; shrinking drops the oldest.
     pub fn set_scrollback(&mut self, lines: usize) {
-        self.term.set_options(Config {
-            scrolling_history: lines.min(MAX_SCROLLBACK),
-            osc52: Osc52::Disabled,
-            ..Config::default()
-        });
+        self.term.set_options(config(lines));
     }
 
     pub fn size(&self) -> GridSize {
@@ -229,6 +178,23 @@ impl Terminal {
 
     /// Parses output from the server.
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let mut fed = 0;
+        // Feed up to each shell mark, so it carries the cursor of its place.
+        for (end, mark) in self.marks.scan(bytes) {
+            self.feed(&bytes[fed..end], &mut effects);
+            fed = end;
+            let (col, row) = self.cursor_position();
+            effects.push(Effect::Shell { mark, col, row });
+        }
+        self.feed(&bytes[fed..], &mut effects);
+        effects
+    }
+
+    fn feed(&mut self, bytes: &[u8], effects: &mut Vec<Effect>) {
+        if bytes.is_empty() {
+            return;
+        }
         self.parser.advance(&mut self.term, bytes);
         let events = self
             .events
@@ -236,10 +202,21 @@ impl Terminal {
             .lock()
             .map(|mut events| std::mem::take(&mut *events))
             .unwrap_or_default();
-        events
-            .into_iter()
-            .filter_map(|event| self.effect(event))
-            .collect()
+        effects.extend(events.into_iter().filter_map(|event| self.effect(event)));
+    }
+
+    /// Removes the `count` lines above the cursor's, pulling its line and
+    /// those below up; the cursor moves with its line. Used to take a line
+    /// Termon typed for the shell (its integration hook) off the screen.
+    pub fn remove_lines_above(&mut self, count: u16) {
+        let (_, row) = self.cursor_position();
+        let count = count.min(row);
+        if count == 0 {
+            return;
+        }
+        // Up to the first line to remove, then delete lines there.
+        let local = format!("\x1b[{count}A\x1b[{count}M");
+        self.parser.advance(&mut self.term, local.as_bytes());
     }
 
     fn effect(&self, event: Event) -> Option<Effect> {
@@ -341,24 +318,60 @@ impl Terminal {
     pub fn cursor_position(&self) -> (u16, u16) {
         let point = self.term.grid().cursor.point;
         (
-            point.column.0.min(usize::from(self.size.cols - 1)) as u16,
-            point.line.0.clamp(0, i32::from(self.size.rows - 1)) as u16,
+            point
+                .column
+                .0
+                .min(usize::from(self.size.cols.saturating_sub(1))) as u16,
+            point
+                .line
+                .0
+                .clamp(0, i32::from(self.size.rows.saturating_sub(1))) as u16,
         )
+    }
+
+    /// Live-screen `row` ran out of room and its text goes on at the start
+    /// of the next row (a soft wrap, not a line break).
+    pub fn wraps(&self, row: u16) -> bool {
+        if row >= self.size.rows || self.size.cols == 0 {
+            return false;
+        }
+        let line = &self.term.grid()[Line(i32::from(row))];
+        line[Column(usize::from(self.size.cols - 1))]
+            .flags
+            .contains(Flags::WRAPLINE)
+    }
+
+    /// Whether two live-screen cells, as `(column, row)`, are drawn alike:
+    /// the same colours and attributes. Shells draw typed text and their
+    /// own suggestions differently (Fish's autosuggestion).
+    pub fn same_look(&self, a: (u16, u16), b: (u16, u16)) -> bool {
+        let cell = |(col, row): (u16, u16)| {
+            (row < self.size.rows && col < self.size.cols).then(|| {
+                let cell = &self.term.grid()[Line(i32::from(row))][Column(usize::from(col))];
+                let style =
+                    Flags::BOLD | Flags::DIM | Flags::ITALIC | Flags::UNDERLINE | Flags::INVERSE;
+                (cell.fg, cell.bg, cell.flags & style)
+            })
+        };
+        matches!((cell(a), cell(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    /// The cursor is past the last column, waiting for the next character
+    /// to wrap ([`Terminal::cursor_position`] reports the last column).
+    pub fn cursor_at_margin(&self) -> bool {
+        self.term.grid().cursor.input_needs_wrap
     }
 
     /// The text of live-screen `row` from column `from` up to `to`
     /// (exclusive). Wide characters count once; trailing blanks are kept.
     pub fn row_text(&self, row: u16, from: u16, to: u16) -> String {
-        let row = row.min(self.size.rows - 1);
+        let row = row.min(self.size.rows.saturating_sub(1));
         let to = to.min(self.size.cols);
         let line = &self.term.grid()[Line(i32::from(row))];
         let mut text = String::new();
         for col in from..to {
             let cell = &line[Column(usize::from(col))];
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
+            if is_spacer(cell) {
                 continue;
             }
             text.push(if cell.c == '\t' { ' ' } else { cell.c });
@@ -410,98 +423,6 @@ impl Terminal {
         })
     }
 
-    /// The link under a visible cell, for ⌘-click: an OSC 8 hyperlink, or a
-    /// plain `http(s)://` URL in the row's text. Only web and mail links are
-    /// returned, so a server can't make a click launch other handlers.
-    pub fn link_at(&self, col: u16, row: u16) -> Option<String> {
-        let point = self.point(col, row);
-        let line = &self.term.grid()[point.line];
-        if let Some(link) = line[point.column].hyperlink() {
-            let uri = link.uri();
-            return is_openable(uri).then(|| uri.to_owned());
-        }
-        let text: Vec<char> = (0..self.size.cols)
-            .map(|c| {
-                let cell = &line[Column(usize::from(c))];
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    ' '
-                } else {
-                    cell.c
-                }
-            })
-            .collect();
-        url_at(&text, usize::from(col))
-    }
-
-    /// Finds `query` as plain text (case-insensitive unless it has capitals,
-    /// as in Alacritty), selects the match and scrolls to it. A new query
-    /// starts from the bottom; then `older` moves up through the history and
-    /// `!older` back down, wrapping around. Returns whether anything matched.
-    pub fn find(&mut self, query: &str, older: bool) -> bool {
-        if query.is_empty() {
-            self.end_find();
-            return false;
-        }
-        if self.search.as_ref().is_none_or(|s| s.query != query) {
-            let Ok(regex) = RegexSearch::new(&literal(query)) else {
-                self.end_find();
-                return false;
-            };
-            self.search = Some(Search {
-                query: query.to_owned(),
-                regex,
-                found: None,
-            });
-        }
-        let search = self.search.as_mut().expect("set above");
-        let (origin, side, direction) = match &search.found {
-            Some(found) if older => (
-                found.start().sub(&self.term, Boundary::None, 1),
-                Side::Right,
-                Direction::Left,
-            ),
-            Some(found) => (
-                found.end().add(&self.term, Boundary::None, 1),
-                Side::Left,
-                Direction::Right,
-            ),
-            None => {
-                let grid = self.term.grid();
-                (
-                    Point::new(grid.bottommost_line(), grid.last_column()),
-                    Side::Right,
-                    Direction::Left,
-                )
-            }
-        };
-        let found = self
-            .term
-            .search_next(&mut search.regex, origin, direction, side, None);
-        search.found = found.clone();
-        match found {
-            Some(found) => {
-                let mut selection =
-                    Selection::new(SelectionType::Simple, *found.start(), Side::Left);
-                selection.update(*found.end(), Side::Right);
-                self.term.selection = Some(selection);
-                self.term.scroll_to_point(*found.start());
-                true
-            }
-            None => {
-                self.term.selection = None;
-                false
-            }
-        }
-    }
-
-    /// Forgets the find; the last match stays selected.
-    pub fn end_find(&mut self) {
-        self.search = None;
-    }
-
     /// Selects everything: history and screen.
     pub fn select_all(&mut self) {
         let grid = self.term.grid();
@@ -524,8 +445,8 @@ impl Terminal {
     }
 
     fn point(&self, col: u16, row: u16) -> Point {
-        let col = usize::from(col.min(self.size.cols - 1));
-        let row = i32::from(row.min(self.size.rows - 1));
+        let col = usize::from(col.min(self.size.cols.saturating_sub(1)));
+        let row = i32::from(row.min(self.size.rows.saturating_sub(1)));
         Point::new(Line(row - self.display_offset() as i32), Column(col))
     }
 
@@ -558,192 +479,6 @@ impl Terminal {
             .selection_to_string()
             .filter(|text| !text.is_empty())
     }
-
-    /// Everything visible, one line per row with trailing spaces trimmed.
-    pub fn visible_text(&self) -> String {
-        self.screen()
-            .lines
-            .iter()
-            .map(|line| {
-                line.runs
-                    .iter()
-                    .map(|run| run.text.as_str())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// A render snapshot of the visible rows.
-    pub fn screen(&self) -> Screen {
-        let content = self.term.renderable_content();
-        let offset = content.display_offset as i32;
-        let palette = &self.palette;
-        let colors = content.colors;
-        let resolve = |color: Color, bold: bool| -> Rgb {
-            match color {
-                Color::Spec(rgb) => rgb.into(),
-                Color::Indexed(i) => {
-                    let i = if bold && i < 8 { i + 8 } else { i };
-                    colors[usize::from(i)]
-                        .map(Rgb::from)
-                        .unwrap_or_else(|| palette.indexed(i))
-                }
-                Color::Named(name) => {
-                    let index = name as usize;
-                    let index = if bold && index < 8 { index + 8 } else { index };
-                    if let Some(rgb) = colors[index] {
-                        return rgb.into();
-                    }
-                    match name {
-                        NamedColor::Foreground | NamedColor::BrightForeground => palette.foreground,
-                        NamedColor::Background => palette.background,
-                        NamedColor::Cursor => palette.cursor,
-                        NamedColor::DimForeground => palette.foreground.dim(),
-                        n if (n as usize) < 16 => palette.ansi[index.min(15)],
-                        // DimBlack … DimWhite follow the dim foreground.
-                        n => palette.ansi[(n as usize - NamedColor::DimBlack as usize) % 8].dim(),
-                    }
-                }
-            }
-        };
-
-        let mut lines: Vec<ScreenLine> =
-            (0..self.size.rows).map(|_| ScreenLine::default()).collect();
-        for indexed in content.display_iter {
-            let row = indexed.point.line.0 + offset;
-            let Some(line) = usize::try_from(row).ok().and_then(|r| lines.get_mut(r)) else {
-                continue;
-            };
-            let cell = indexed.cell;
-            let flags = cell.flags;
-            if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let bold = flags.contains(Flags::BOLD);
-            let mut fg = resolve(cell.fg, bold);
-            let mut bg = resolve(cell.bg, false);
-            if flags.contains(Flags::DIM) {
-                fg = fg.dim();
-            }
-            if flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if flags.contains(Flags::HIDDEN) {
-                fg = bg;
-            }
-            if content.selection.is_some_and(|s| s.contains(indexed.point)) {
-                bg = palette.selection;
-            }
-            let style = Style {
-                fg,
-                bg,
-                bold,
-                italic: flags.contains(Flags::ITALIC),
-                underline: flags.intersects(Flags::ALL_UNDERLINES),
-                strike: flags.contains(Flags::STRIKEOUT),
-            };
-            let wide = flags.contains(Flags::WIDE_CHAR);
-            let col = indexed.point.column.0 as u16;
-            let extends = line.runs.last().is_some_and(|run| {
-                !wide && !run.wide && run.style == style && run.col + run.cols == col
-            });
-            if !extends {
-                line.runs.push(Run {
-                    col,
-                    cols: 0,
-                    // Most runs are short; avoid regrowing for typical words.
-                    text: String::with_capacity(16),
-                    style,
-                    wide,
-                });
-            }
-            if let Some(run) = line.runs.last_mut() {
-                run.text.push(if cell.c == '\t' { ' ' } else { cell.c });
-                if let Some(extra) = cell.zerowidth() {
-                    run.text.extend(extra);
-                }
-                run.cols += if wide { 2 } else { 1 };
-            }
-        }
-
-        let cursor = content.cursor;
-        let cursor_row = cursor.point.line.0 + offset;
-        let cursor = (cursor.shape != VteCursor::Hidden
-            && (0..i32::from(self.size.rows)).contains(&cursor_row))
-        .then(|| CursorView {
-            col: cursor.point.column.0 as u16,
-            row: cursor_row as u16,
-            shape: match cursor.shape {
-                VteCursor::Underline => CursorShape::Underline,
-                VteCursor::Beam => CursorShape::Beam,
-                VteCursor::HollowBlock => CursorShape::Hollow,
-                _ => CursorShape::Block,
-            },
-            color: colors[NamedColor::Cursor as usize]
-                .map(Rgb::from)
-                .unwrap_or(palette.cursor),
-        });
-
-        Screen {
-            size: self.size,
-            background: palette.background,
-            lines,
-            cursor,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Style {
-    pub fg: Rgb,
-    pub bg: Rgb,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub strike: bool,
-}
-
-/// Consecutive cells with one style. A wide (CJK, emoji) character is always
-/// its own run, two cells wide.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Run {
-    pub col: u16,
-    pub cols: u16,
-    pub text: String,
-    pub style: Style,
-    pub wide: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScreenLine {
-    pub runs: Vec<Run>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorShape {
-    Block,
-    Underline,
-    Beam,
-    Hollow,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CursorView {
-    pub col: u16,
-    pub row: u16,
-    pub shape: CursorShape,
-    pub color: Rgb,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Screen {
-    pub size: GridSize,
-    pub background: Rgb,
-    pub lines: Vec<ScreenLine>,
-    pub cursor: Option<CursorView>,
 }
 
 #[cfg(test)]
@@ -959,5 +694,39 @@ mod tests {
         // A full-screen program isn't a prompt.
         term.advance(b"\x1b[?1049h");
         assert!(!term.at_prompt());
+    }
+
+    #[test]
+    fn shell_marks_come_with_the_cursor_where_they_were() {
+        let mut t = term(20, 4);
+        let effects = t.advance(b"$ \x1b]133;B\x07ls\r\n\x1b]7;file://h/tmp\x07");
+        assert_eq!(
+            effects,
+            [
+                Effect::Shell {
+                    mark: ShellMark::InputStart,
+                    col: 2,
+                    row: 0
+                },
+                Effect::Shell {
+                    mark: ShellMark::Folder("/tmp".into()),
+                    col: 0,
+                    row: 1
+                },
+            ]
+        );
+        assert_eq!(t.visible_text(), "$ ls\n\n\n");
+    }
+
+    #[test]
+    fn lines_above_the_cursor_can_be_taken_off_the_screen() {
+        let mut t = term(20, 5);
+        t.advance(b"motd\r\n$ hook part 1\r\nhook part 2\r\n$ ");
+        t.remove_lines_above(2);
+        assert_eq!(t.visible_text().trim_end(), "motd\n$");
+        assert_eq!(t.cursor_position(), (2, 1));
+        // Never past the top.
+        t.remove_lines_above(9);
+        assert_eq!(t.visible_text().trim_end(), "$");
     }
 }

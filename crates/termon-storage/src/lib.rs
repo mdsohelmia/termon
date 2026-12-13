@@ -6,6 +6,7 @@
 
 mod database;
 mod error;
+mod fleet;
 mod history;
 mod hosts;
 mod keys;
@@ -18,6 +19,10 @@ mod sync;
 
 pub use database::Database;
 pub use error::StorageError;
+pub use fleet::{
+    AUDIT_TEXT, AuditKind, AuditOutcome, AuditRow, FleetRepository, Job, JobId, JobKind, JobStatus,
+    NewAudit, NewJob,
+};
 pub use history::{HISTORY_PER_HOST, HistoryRecord, HistoryRepository};
 pub use hosts::HostRepository;
 pub use keys::{KeyRepository, NewKey};
@@ -26,5 +31,6 @@ pub use layouts::LayoutRepository;
 pub use settings::SettingsRepository;
 pub use snippets::SnippetRepository;
 pub use sync::{
-    DeletedRecord, GroupRecord, SyncApply, SyncRepository, SyncState, SyncedHost, SyncedSnippet,
+    DeletedRecord, RecordKind, StoredGroup, SyncApply, SyncRepository, SyncState, SyncedHost,
+    SyncedSnippet,
 };

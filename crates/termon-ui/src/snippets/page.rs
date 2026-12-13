@@ -10,7 +10,6 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
-    spinner::Spinner,
     tag::Tag,
     v_flex,
 };
@@ -21,8 +20,10 @@ use gpui_kit::{
 };
 use termon_core::{Snippet, SnippetId, placeholders};
 
-use super::{confirm_delete_snippet, open_snippet_sheet, store::SnippetStore};
-use crate::hosts::{HostStore, LoadState};
+use super::{confirm_delete_snippet, open_library_sheet, open_snippet_sheet, store::SnippetStore};
+use crate::feedback::load_state_view;
+use crate::hosts::HostStore;
+use crate::theme::colors::colors;
 
 pub(crate) fn snippet_element_id(prefix: &str, id: SnippetId) -> ElementId {
     SharedString::from(format!("{prefix}-{id}")).into()
@@ -39,7 +40,9 @@ pub(crate) struct SnippetsPage {
 impl SnippetsPage {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = SnippetStore::global(cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a snippet"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search snippets by name, command or tag")
+        });
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             // Scope labels name hosts and groups.
@@ -108,15 +111,21 @@ impl SnippetsPage {
             .py_3()
             .gap_2()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(colors(cx).border)
             .child(
                 div().flex_1().child(
                     Input::new(&self.search)
                         .id("snippet-search")
                         .prefix(Icon::new(IconName::Search).small())
                         .cleanable(true)
-                        .aria_label("Find a snippet"),
+                        .aria_label("Search snippets"),
                 ),
+            )
+            .child(
+                Button::new("snippet-library")
+                    .icon(IconName::BookOpen)
+                    .label("Library")
+                    .on_click(|_, window, cx| open_library_sheet(window, cx)),
             )
             .child(
                 Button::new("new-snippet")
@@ -130,7 +139,8 @@ impl SnippetsPage {
 
     fn snippet_row(&self, snippet: &Snippet, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (border, hover, muted) = (theme.border, theme.secondary, theme.muted_foreground);
+        let border = colors(cx).border;
+        let (hover, muted) = (theme.secondary, theme.muted_foreground);
         let id = snippet.id;
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             menu.item(
@@ -260,7 +270,25 @@ impl SnippetsPage {
         div().child(row).context_menu(menu).into_any_element()
     }
 
-    fn render_empty(&self, searching: bool) -> AnyElement {
+    /// Empties the search box and shows everything again.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.query.clear();
+        cx.notify();
+    }
+
+    fn clear_search_button(page: gpui_kit::WeakEntity<Self>) -> Button {
+        Button::new("empty-clear-search")
+            .outline()
+            .icon(IconName::Close)
+            .label("Clear search")
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| page.clear_search(window, cx));
+            })
+    }
+
+    fn render_empty(&self, searching: bool, page: gpui_kit::WeakEntity<Self>) -> AnyElement {
         let hint = if cfg!(target_os = "macos") {
             "⌘⇧S"
         } else {
@@ -292,15 +320,29 @@ impl SnippetsPage {
                     .title(EmptyTitle::new().child(title))
                     .description(EmptyDescription::new().child(description)),
             )
+            .when(searching, |this| {
+                this.content(EmptyContent::new().child(Self::clear_search_button(page)))
+            })
             .when(!searching, |this| {
                 this.content(
                     EmptyContent::new().child(
-                        Button::new("empty-new-snippet")
-                            .icon(IconName::Plus)
-                            .label("New snippet")
-                            .on_click(|_, window, cx| {
-                                open_snippet_sheet(None, None, window, cx);
-                            }),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("empty-library")
+                                    .primary()
+                                    .icon(IconName::BookOpen)
+                                    .label("Browse the library")
+                                    .on_click(|_, window, cx| open_library_sheet(window, cx)),
+                            )
+                            .child(
+                                Button::new("empty-new-snippet")
+                                    .icon(IconName::Plus)
+                                    .label("New snippet")
+                                    .on_click(|_, window, cx| {
+                                        open_snippet_sheet(None, None, window, cx);
+                                    }),
+                            ),
                     ),
                 )
             })
@@ -310,43 +352,32 @@ impl SnippetsPage {
 
 impl Render for SnippetsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = cx.entity().downgrade();
         let store = self.store.read(cx);
-        let body: AnyElement = match store.state().clone() {
-            LoadState::Loading => h_flex()
-                .p_6()
-                .justify_center()
-                .child(Spinner::new())
-                .into_any_element(),
-            LoadState::Failed(error) => div()
-                .p_6()
-                .text_color(cx.theme().danger)
-                .child(SharedString::from(format!(
-                    "Couldn’t load snippets. {error}"
-                )))
-                .into_any_element(),
-            LoadState::Ready => {
-                let snippets: Vec<Snippet> = store
-                    .snippets()
-                    .iter()
-                    .filter(|s| self.matches(s))
-                    .cloned()
-                    .collect();
-                if snippets.is_empty() {
-                    self.render_empty(!self.query.trim().is_empty())
-                } else {
-                    let count = snippets.len();
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("SNIPPETS · {count}")),
-                        )
-                        .children(snippets.iter().map(|s| self.snippet_row(s, cx)))
-                        .into_any_element()
-                }
+        let body: AnyElement = if let Some(view) = load_state_view(store.state(), "snippets", cx) {
+            view
+        } else {
+            let snippets: Vec<Snippet> = store
+                .snippets()
+                .iter()
+                .filter(|s| self.matches(s))
+                .cloned()
+                .collect();
+            if snippets.is_empty() {
+                self.render_empty(!self.query.trim().is_empty(), page)
+            } else {
+                let count = snippets.len();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("SNIPPETS · {count}")),
+                    )
+                    .children(snippets.iter().map(|s| self.snippet_row(s, cx)))
+                    .into_any_element()
             }
         };
         v_flex()

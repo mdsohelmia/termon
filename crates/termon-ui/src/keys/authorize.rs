@@ -8,20 +8,21 @@ use std::rc::Rc;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     button::ButtonVariant,
-    command::{Command, CommandGroup, CommandItem, CommandState},
+    command::{CommandGroup, CommandItem},
     h_flex,
     notification::Notification,
     v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Entity, Focusable as _, ParentElement as _, SharedString, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    App, Entity, Focusable as _, ParentElement as _, SharedString, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use termon_core::{Authorized, SftpError};
 use termon_keys::{KeyId, SshKey};
 
 use super::KeyStore;
 use crate::hosts::HostStore;
+use crate::picker::open_command_picker;
 use crate::sessions::SessionView;
 
 /// Keys for the picker: the host's own key first, then by name.
@@ -111,55 +112,26 @@ pub(crate) fn open_authorize_picker(pane: Entity<SessionView>, window: &mut Wind
         .iter()
         .map(|key| key_row(key, Some(key.id) == host_key))
         .collect();
-    let keys = Rc::new(keys);
-    let state = cx.new(|cx| CommandState::new(window, cx));
-    let focused_once = Rc::new(std::cell::Cell::new(false));
+    let keys: Rc<[SshKey]> = keys.into();
     let title = "Copy a public key to this server";
-    window.open_dialog(cx, move |dialog, _, _| {
-        let (state, items, keys, focused_once, pane) = (
-            state.clone(),
-            items.clone(),
-            keys.clone(),
-            focused_once.clone(),
-            pane.clone(),
-        );
-        dialog
-            .close_button(false)
-            .p_0()
-            .width(px(620.))
-            .margin_top(px(72.))
-            .content(move |content, window, cx| {
-                if !focused_once.replace(true) {
-                    let state = state.clone();
-                    window.defer(cx, move |window, cx| {
-                        state.read(cx).focus_handle(cx).focus(window, cx);
-                    });
-                }
-                let (keys, pane) = (keys.clone(), pane.clone());
-                content.child(
-                    Command::new(&state)
-                        .bordered(false)
-                        .rounded(crate::theme::tokens::RADIUS_LG)
-                        .placeholder(title)
-                        .aria_label(title)
-                        .max_h(gpui_kit::rems(28.))
-                        .group(CommandGroup::new().label("Keys").items(items.clone()))
-                        .empty(|state, _, cx| {
-                            v_flex()
-                                .py_8()
-                                .items_center()
-                                .text_sm()
-                                .child(format!("No key matches “{}”", state.query(cx).trim()))
-                        })
-                        .on_confirm(move |index, window, cx| {
-                            let Some(key) = keys.get(index.row).cloned() else {
-                                return;
-                            };
-                            window.close_dialog(cx);
-                            let pane = pane.clone();
-                            window.defer(cx, move |window, cx| confirm(key, pane, window, cx));
-                        }),
-                )
+    open_command_picker(title, title, window, cx, move |command, _, _, _| {
+        let (keys, pane) = (keys.clone(), pane.clone());
+        command
+            .group(CommandGroup::new().label("Keys").items(items.clone()))
+            .empty(|state, _, cx| {
+                v_flex()
+                    .py_8()
+                    .items_center()
+                    .text_sm()
+                    .child(format!("No key matches “{}”", state.query(cx).trim()))
+            })
+            .on_confirm(move |index, window, cx| {
+                let Some(key) = keys.get(index.row).cloned() else {
+                    return;
+                };
+                window.close_dialog(cx);
+                let pane = pane.clone();
+                window.defer(cx, move |window, cx| confirm(key, pane, window, cx));
             })
     });
 }

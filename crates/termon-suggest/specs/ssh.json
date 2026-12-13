@@ -1,0 +1,67 @@
+[
+  {
+    "name": "ssh",
+    "description": "Connect to another server",
+    "options": [
+      { "name": "-p", "description": "Port", "args": { "name": "port" } },
+      { "name": "-i", "description": "Identity file", "args": { "name": "file", "template": "files" } },
+      { "name": "-l", "description": "User name", "args": { "name": "user", "generators": ["users"] } },
+      { "name": "-J", "description": "Jump through this host", "args": { "name": "host", "generators": ["ssh-hosts"] } },
+      { "name": "-L", "description": "Forward a local port", "args": { "name": "port:host:hostport" }, "repeatable": true },
+      { "name": "-R", "description": "Forward a remote port", "args": { "name": "port:host:hostport" }, "repeatable": true },
+      { "name": "-D", "description": "A SOCKS proxy on this port", "args": { "name": "port" } },
+      { "name": "-o", "description": "An option", "args": { "name": "option", "suggestions": ["StrictHostKeyChecking=", "UserKnownHostsFile=", "ServerAliveInterval=", "ConnectTimeout="] }, "repeatable": true },
+      { "name": "-F", "description": "Config file", "args": { "name": "file", "template": "files" } },
+      { "name": "-A", "description": "Forward the agent" },
+      { "name": "-N", "description": "No command" },
+      { "name": "-T", "description": "No terminal" },
+      { "name": "-t", "description": "Force a terminal" },
+      { "name": "-v", "description": "Verbose", "repeatable": true },
+      { "name": "-q", "description": "Quiet" },
+      { "name": "-C", "description": "Compress" }
+    ],
+    "args": [{ "name": "destination", "generators": ["ssh-hosts"] }, { "name": "command", "command": true, "optional": true }]
+  },
+  {
+    "name": ["scp", "rsync"],
+    "description": "Copy files between servers",
+    "options": [
+      { "name": "-r", "description": "Folders too" },
+      { "name": "-P", "description": "Port (scp)", "args": { "name": "port" } },
+      { "name": "-i", "description": "Identity file (scp)", "args": { "name": "file", "template": "files" } },
+      { "name": "-p", "description": "Keep times and modes" },
+      { "name": "-a", "description": "Archive mode (rsync)" },
+      { "name": "-v", "description": "Verbose", "repeatable": true },
+      { "name": "-z", "description": "Compress (rsync)" },
+      { "name": "--progress", "description": "Show progress (rsync)" },
+      { "name": "--delete", "description": "Delete extra files at the destination (rsync)" },
+      { "name": "--exclude", "description": "Skip matching files (rsync)", "args": { "name": "pattern" }, "repeatable": true },
+      { "name": ["-n", "--dry-run"], "description": "Show what would be copied (rsync)" },
+      { "name": "-e", "description": "Remote shell (rsync)", "args": { "name": "command" } }
+    ],
+    "args": { "name": "source or destination", "template": "files", "generators": ["ssh-hosts"], "variadic": true }
+  },
+  {
+    "name": "ssh-copy-id",
+    "description": "Install your key on a server",
+    "options": [
+      { "name": "-i", "description": "Identity file", "args": { "name": "file", "template": "files" } },
+      { "name": "-p", "description": "Port", "args": { "name": "port" } }
+    ],
+    "args": { "name": "destination", "generators": ["ssh-hosts"] }
+  },
+  {
+    "name": "ssh-keygen",
+    "description": "Create and manage SSH keys",
+    "options": [
+      { "name": "-t", "description": "Key type", "args": { "name": "type", "suggestions": ["ed25519", "rsa", "ecdsa"] } },
+      { "name": "-b", "description": "Bits", "args": { "name": "bits" } },
+      { "name": "-C", "description": "Comment", "args": { "name": "comment" } },
+      { "name": "-f", "description": "Key file", "args": { "name": "file", "template": "files" } },
+      { "name": "-l", "description": "Show the fingerprint" },
+      { "name": "-R", "description": "Remove a host from known_hosts", "args": { "name": "host", "generators": ["ssh-hosts"] } },
+      { "name": "-p", "description": "Change the passphrase" }
+    ],
+    "args": []
+  }
+]

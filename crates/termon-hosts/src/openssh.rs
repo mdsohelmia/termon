@@ -2,7 +2,7 @@
 //! `~/.ssh/config` and trusted keys from `~/.ssh/known_hosts`. Read-only;
 //! nothing here writes or changes those files.
 
-use termon_keys::{PublicKeyInfo, parse_public_key};
+use termon_keys::{PublicKeyInfo, normalize_host, parse_public_key};
 
 use crate::{AuthMethod, HostDraft};
 
@@ -272,7 +272,7 @@ pub fn parse_known_hosts(text: &str) -> KnownHostsScan {
             }
             any = true;
             scan.entries.push(KnownHostEntry {
-                host: name.to_lowercase(),
+                host: normalize_host(name),
                 port,
                 key: key.clone(),
             });

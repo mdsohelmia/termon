@@ -1,11 +1,4 @@
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use std::{ops::Range, path::PathBuf, time::Instant};
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
@@ -21,26 +14,23 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, DispatchPhase,
-    DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    AnyElement, AnyWindowHandle, App, AppContext as _, ClickEvent, ClipboardItem, Context,
+    DispatchPhase, DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseUpEvent,
-    ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement as _, PathPromptOptions, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
-use termon_core::{
-    Cancel, Entry, EntryKind, RemoteFiles, RemotePath, SessionInput, SftpError, check_name,
-};
+use termon_core::{Entry, EntryKind, RemoteFiles, RemotePath, SessionInput, SftpError, check_name};
 
 use super::listing::{Column, Item, Listing, Pick};
-use super::local::{DragChip, DraggedFile, LocalPane};
+use super::local::{DragChip, DraggedFile, LocalPane, read_folder};
+use super::transfers::{Transfers, TransfersEvent};
 use super::{
     ShowHidden, download_folder, human_size, local_start, resolve_remote, short_date, show_hidden,
 };
 
 const WIDTH: f32 = 340.;
-/// Redraw rate while transfers run, for their progress.
-const PROGRESS_TICK: Duration = Duration::from_millis(200);
 const ROW_HEIGHT: f32 = 28.;
 const SIZE_WIDTH: f32 = 72.;
 const DATE_WIDTH: f32 = 132.;
@@ -99,36 +89,6 @@ impl Side {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum TransferState {
-    Running,
-    Done,
-    Failed(String),
-    /// An upload found a file of that name; the user decides.
-    Exists,
-}
-
-enum Direction {
-    /// `saved` is where it landed, once done.
-    Down {
-        saved: Option<PathBuf>,
-    },
-    Up {
-        local: PathBuf,
-        into: RemotePath,
-    },
-}
-
-struct Transfer {
-    id: u64,
-    name: String,
-    direction: Direction,
-    total: u64,
-    done: Arc<AtomicU64>,
-    cancel: Cancel,
-    state: TransferState,
-}
-
 /// One tab's Files panel.
 pub(crate) struct FilesPanel {
     input: Option<SessionInput>,
@@ -145,9 +105,8 @@ pub(crate) struct FilesPanel {
     path_edit: Option<(Side, Entity<InputState>)>,
     /// The pane keyboard commands go to.
     active: Side,
-    transfers: Vec<Transfer>,
-    next_transfer: u64,
-    scroll: ScrollHandle,
+    transfers: Entity<Transfers>,
+    scroll: UniformListScrollHandle,
     focus: FocusHandle,
     /// Files being dragged in from the Finder, and whether they're over the
     /// server pane.
@@ -155,9 +114,15 @@ pub(crate) struct FilesPanel {
     /// Full width, with this computer's files beside the server's.
     wide: bool,
     local: Option<LocalPane>,
+    /// The window the panel is drawn in, for its notifications.
+    window: Option<AnyWindowHandle>,
+    /// The server folder being listed; a newer listing replaces it.
     _load: Option<Task<()>>,
-    _ticker: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
+    /// The local folder being read, and the read; a newer one replaces it.
+    local_load: Option<(PathBuf, Task<()>)>,
+    _transfers_subscription: Subscription,
+    /// Enter and Escape in the new-folder or rename field.
+    _edit_subscription: Option<Subscription>,
     _path_subscription: Option<Subscription>,
 }
 
@@ -184,19 +149,10 @@ fn item_of(entry: &Entry) -> Item {
     }
 }
 
-/// ⌘ on macOS, Ctrl elsewhere.
-fn secondary(m: &Modifiers) -> bool {
-    if cfg!(target_os = "macos") {
-        m.platform
-    } else {
-        m.control
-    }
-}
-
-fn pick_of(m: Modifiers) -> Pick {
+fn pick_of(m: Modifiers, cx: &App) -> Pick {
     if m.shift {
         Pick::Range
-    } else if secondary(&m) {
+    } else if m.secondary(cx) {
         Pick::Toggle
     } else {
         Pick::Only
@@ -206,6 +162,22 @@ fn pick_of(m: Modifiers) -> Pick {
 impl FilesPanel {
     pub(crate) fn new(input: Option<SessionInput>, cx: &mut Context<Self>) -> Self {
         let hidden = show_hidden(cx);
+        let transfers = cx.new(|_| Transfers::default());
+        let transfers_subscription = cx.subscribe(&transfers, |this, _, event, cx| match event {
+            TransfersEvent::Downloaded(into) => {
+                if this.local.as_ref().is_some_and(|local| local.dir == *into) {
+                    this.refresh_local(cx);
+                }
+            }
+            TransfersEvent::Uploaded(into) => {
+                if this.dir.as_ref() == Some(into) {
+                    this.refresh(cx);
+                }
+            }
+            TransfersEvent::Replace { local, into, total } => {
+                this.start_upload(local.clone(), *total, into.clone(), true, cx)
+            }
+        });
         let mut panel = Self {
             input: None,
             files: None,
@@ -217,16 +189,17 @@ impl FilesPanel {
             editing: None,
             path_edit: None,
             active: Side::Remote,
-            transfers: Vec::new(),
-            next_transfer: 0,
-            scroll: ScrollHandle::new(),
+            transfers,
+            scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             dragging: None,
             wide: false,
             local: None,
+            window: None,
             _load: None,
-            _ticker: None,
-            _subscriptions: Vec::new(),
+            local_load: None,
+            _transfers_subscription: transfers_subscription,
+            _edit_subscription: None,
             _path_subscription: None,
         };
         if let Some(input) = input {
@@ -282,7 +255,8 @@ impl FilesPanel {
             let start = local_start(cx)
                 .or_else(local_home)
                 .unwrap_or_else(|| download_folder(cx));
-            self.local = Some(LocalPane::new(start, self.listing.show_hidden()));
+            self.local = Some(LocalPane::new(start.clone(), self.listing.show_hidden()));
+            self.open_local(start, None, true, cx);
         }
         if !wide {
             self.active = Side::Remote;
@@ -301,7 +275,7 @@ impl FilesPanel {
     fn show(&mut self, dir: RemotePath, entries: Vec<Entry>) {
         if self.dir.as_ref() != Some(&dir) {
             self.listing.clear();
-            self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+            super::scroll_to_top(&self.scroll);
         }
         self.listing
             .set_items(entries.iter().map(item_of).collect());
@@ -332,7 +306,7 @@ impl FilesPanel {
                     Err(error) => {
                         // Stay where we were and say why.
                         this.status = Status::Ready;
-                        notify(cx, format!("Couldn’t open {dir}. {error}"));
+                        this.notify_error(format!("Couldn’t open {dir}. {error}"), cx);
                     }
                 }
                 cx.notify();
@@ -342,9 +316,7 @@ impl FilesPanel {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if let Some(local) = self.local.as_mut() {
-            local.refresh();
-        }
+        self.refresh_local(cx);
         match (&self.files, self.dir.clone(), self.input.clone()) {
             (Some(_), Some(dir), _) => self.load(dir, None, cx),
             (None, _, Some(input)) => self.connected(input, cx),
@@ -409,6 +381,60 @@ impl FilesPanel {
         }
     }
 
+    // This computer's pane
+
+    /// Reads local folder `dir` off the UI thread, then shows it; a newer
+    /// read replaces this one. `reveal` selects that name once shown. A
+    /// `quiet` read (a refresh) says nothing when it fails.
+    fn open_local(
+        &mut self,
+        dir: PathBuf,
+        reveal: Option<String>,
+        quiet: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let read = cx.background_spawn({
+            let dir = dir.clone();
+            async move { read_folder(&dir) }
+        });
+        let task = cx.spawn({
+            let dir = dir.clone();
+            async move |this, cx| {
+                let result = read.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.local_load = None;
+                    match result {
+                        Ok(items) => {
+                            if let Some(local) = this.local.as_mut() {
+                                local.show(dir, items, reveal.as_deref());
+                            }
+                            if reveal.is_some() {
+                                this.scroll_to_cursor(Side::Local);
+                            }
+                        }
+                        // On failure, the folder shown stays.
+                        Err(error) if !quiet => this
+                            .notify_error(format!("Couldn’t open {}: {error}", dir.display()), cx),
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self.local_load = Some((dir, task));
+    }
+
+    /// Reads the local folder shown again, unless another one is on its way.
+    fn refresh_local(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.local.as_ref().map(|local| local.dir.clone()) else {
+            return;
+        };
+        match &self.local_load {
+            Some((loading, _)) if *loading != dir => {}
+            _ => self.open_local(dir, None, true, cx),
+        }
+    }
+
     // Panes
 
     fn listing(&self, side: Side) -> Option<&Listing> {
@@ -436,17 +462,14 @@ impl FilesPanel {
         else {
             return;
         };
-        let (scroll, offset) = match side {
-            Side::Remote => (
-                &self.scroll,
-                usize::from(matches!(self.editing, Some(Editing::NewFolder(_)))),
-            ),
+        let scroll = match side {
+            Side::Remote => &self.scroll,
             Side::Local => match &self.local {
-                Some(local) => (&local.scroll, 0),
+                Some(local) => &local.scroll,
                 None => return,
             },
         };
-        scroll.scroll_to_item(at + offset);
+        scroll.scroll_to_item(at, ScrollStrategy::Nearest);
     }
 
     fn activate(&mut self, side: Side, cx: &mut Context<Self>) {
@@ -516,16 +539,7 @@ impl FilesPanel {
             }
         }
         if skipped > 0 {
-            notify(cx, skipped_message(skipped));
-        }
-    }
-
-    /// Uploads local files; folders are skipped (and said so).
-    fn upload_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let (files, folders): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_file());
-        self.upload(files, cx);
-        if !folders.is_empty() {
-            notify(cx, skipped_message(folders.len()));
+            self.notify_error(skipped_message(skipped), cx);
         }
     }
 
@@ -552,7 +566,7 @@ impl FilesPanel {
             .into_iter()
             .map(|i| local.path_of(&i.name))
             .collect();
-        self.upload_files(paths, cx);
+        self.upload(paths, cx);
     }
 
     /// Enter or a double-click: a folder opens; files are copied to the
@@ -568,9 +582,8 @@ impl FilesPanel {
             match side {
                 Side::Remote => self.open_entry(&only.name, cx),
                 Side::Local => {
-                    if let Some(local) = self.local.as_mut() {
-                        let path = local.path_of(&only.name);
-                        local.open(path);
+                    if let Some(path) = self.local.as_ref().map(|l| l.path_of(&only.name)) {
+                        self.open_local(path, None, false, cx);
                     }
                 }
             }
@@ -587,10 +600,9 @@ impl FilesPanel {
         match side {
             Side::Remote => self.go_up(cx),
             Side::Local => {
-                if let Some(local) = self.local.as_mut() {
-                    local.up();
+                if let Some((parent, from)) = self.local.as_ref().and_then(LocalPane::parent) {
+                    self.open_local(parent, from, false, cx);
                 }
-                self.scroll_to_cursor(Side::Local);
             }
         }
         cx.notify();
@@ -653,16 +665,19 @@ impl FilesPanel {
                     .and_then(|dir| resolve_remote(&typed, dir, self.home.as_ref()));
                 match target {
                     Some(path) => self.load(path, None, cx),
-                    None => notify(cx, format!("“{}” isn’t a folder path.", typed.trim())),
+                    None => {
+                        self.notify_error(format!("“{}” isn’t a folder path.", typed.trim()), cx)
+                    }
                 }
             }
             Side::Local => {
                 let home = local_home();
-                if let Some(local) = self.local.as_mut()
-                    && !local.go_to(&typed, home.as_deref())
-                    && let Some(error) = local.error.take()
+                if let Some(path) = self
+                    .local
+                    .as_ref()
+                    .and_then(|local| local.resolve(&typed, home.as_deref()))
                 {
-                    notify(cx, error);
+                    self.open_local(path, None, false, cx);
                 }
             }
         }
@@ -672,94 +687,19 @@ impl FilesPanel {
 
     // Transfers
 
-    fn add_transfer(
-        &mut self,
-        name: String,
-        direction: Direction,
-        total: u64,
-    ) -> (u64, Arc<AtomicU64>, Cancel) {
-        self.next_transfer += 1;
-        let id = self.next_transfer;
-        let done = Arc::new(AtomicU64::new(0));
-        let cancel = Cancel::default();
-        self.transfers.push(Transfer {
-            id,
-            name,
-            direction,
-            total,
-            done: done.clone(),
-            cancel: cancel.clone(),
-            state: TransferState::Running,
-        });
-        (id, done, cancel)
-    }
-
-    fn transfer_mut(&mut self, id: u64) -> Option<&mut Transfer> {
-        self.transfers.iter_mut().find(|t| t.id == id)
-    }
-
-    /// Redraws while anything is moving, for the progress bars.
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        if self._ticker.is_some() {
-            return;
-        }
-        self._ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(PROGRESS_TICK).await;
-                let running = this.update(cx, |this, cx| {
-                    cx.notify();
-                    let running = this
-                        .transfers
-                        .iter()
-                        .any(|t| t.state == TransferState::Running);
-                    if !running {
-                        this._ticker = None;
-                    }
-                    running
-                });
-                if !matches!(running, Ok(true)) {
-                    break;
-                }
-            }
-        }));
-    }
-
     fn download(&mut self, name: &str, into: PathBuf, cx: &mut Context<Self>) {
         let (Some(files), Some(dir)) = (self.files.clone(), self.dir.clone()) else {
             return;
         };
-        let Some(entry) = self.entry(name).cloned() else {
+        let Some(size) = self.entry(name).map(|entry| entry.size) else {
             return;
         };
         let Ok(path) = dir.join(name) else {
             return;
         };
-        let (id, done, cancel) =
-            self.add_transfer(entry.name, Direction::Down { saved: None }, entry.size);
-        let task = files.download(path, into.clone(), cancel, done);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(local) = this.local.as_mut()
-                    && local.dir == into
-                {
-                    local.refresh();
-                }
-                if let Some(transfer) = this.transfer_mut(id) {
-                    match result {
-                        Ok(saved) => {
-                            transfer.direction = Direction::Down { saved: Some(saved) };
-                            transfer.state = TransferState::Done;
-                        }
-                        Err(error) => transfer.state = TransferState::Failed(error.to_string()),
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        self.tick(cx);
-        cx.notify();
+        self.transfers.update(cx, |transfers, cx| {
+            transfers.download(&files, path, size, into, cx)
+        });
     }
 
     fn download_to(&mut self, name: String, cx: &mut Context<Self>) {
@@ -779,18 +719,47 @@ impl FilesPanel {
         .detach();
     }
 
+    /// Uploads local files into the server folder shown; folders are
+    /// skipped (and said so). What each path is, and its size, is read off
+    /// the UI thread.
     fn upload(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(into) = self.dir.clone() else {
             return;
         };
-        for path in paths {
-            self.start_upload(path, into.clone(), false, cx);
-        }
+        let sizes = cx.background_spawn(async move {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let size = std::fs::metadata(&path)
+                        .ok()
+                        .filter(|meta| meta.is_file())
+                        .map(|meta| meta.len());
+                    (path, size)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let sizes = sizes.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut skipped = 0;
+                for (path, size) in sizes {
+                    match size {
+                        Some(total) => this.start_upload(path, total, into.clone(), false, cx),
+                        None => skipped += 1,
+                    }
+                }
+                if skipped > 0 {
+                    this.notify_error(skipped_message(skipped), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_upload(
         &mut self,
         local: PathBuf,
+        total: u64,
         into: RemotePath,
         replace: bool,
         cx: &mut Context<Self>,
@@ -798,39 +767,9 @@ impl FilesPanel {
         let Some(files) = self.files.clone() else {
             return;
         };
-        let name = local
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let total = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
-        let (id, done, cancel) = self.add_transfer(
-            name,
-            Direction::Up {
-                local: local.clone(),
-                into: into.clone(),
-            },
-            total,
-        );
-        let task = files.upload(local, into.clone(), replace, cancel, done);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(transfer) = this.transfer_mut(id) {
-                    transfer.state = match result {
-                        Ok(_) => TransferState::Done,
-                        Err(SftpError::Exists(_)) => TransferState::Exists,
-                        Err(error) => TransferState::Failed(error.to_string()),
-                    };
-                }
-                if this.dir.as_ref() == Some(&into) {
-                    this.refresh(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        self.tick(cx);
-        cx.notify();
+        self.transfers.update(cx, |transfers, cx| {
+            transfers.upload(&files, local, total, into, replace, cx)
+        });
     }
 
     fn pick_uploads(&mut self, cx: &mut Context<Self>) {
@@ -846,34 +785,6 @@ impl FilesPanel {
             }
         })
         .detach();
-    }
-
-    /// Uploads again over the existing file, after the user said so.
-    fn replace(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(at) = self.transfers.iter().position(|t| t.id == id) else {
-            return;
-        };
-        let transfer = self.transfers.remove(at);
-        if let Direction::Up { local, into } = transfer.direction {
-            self.start_upload(local, into, true, cx);
-        }
-    }
-
-    fn cancel(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(transfer) = self.transfer_mut(id) {
-            transfer.cancel.cancel();
-        }
-        cx.notify();
-    }
-
-    fn dismiss(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.transfers.retain(|t| t.id != id);
-        cx.notify();
-    }
-
-    fn clear_finished(&mut self, cx: &mut Context<Self>) {
-        self.transfers.retain(|t| t.state == TransferState::Running);
-        cx.notify();
     }
 
     /// The mouse was released: if files were dragged over the panel, they're
@@ -900,16 +811,15 @@ impl FilesPanel {
             state.set_value(text.to_owned(), window, cx);
             state
         });
-        self._subscriptions =
-            vec![
-                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-                    match event {
-                        InputEvent::PressEnter { .. } => this.commit_edit(window, cx),
-                        InputEvent::Blur => this.cancel_edit(cx),
-                        _ => {}
-                    }
-                }),
-            ];
+        self._edit_subscription = Some(cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_edit(window, cx),
+                InputEvent::Blur => this.cancel_edit(cx),
+                _ => {}
+            },
+        ));
         input.update(cx, |state, cx| {
             state.focus(window, cx);
             state.select_all(window, cx);
@@ -923,7 +833,7 @@ impl FilesPanel {
         }
         let input = self.edit_input("New folder", window, cx);
         self.editing = Some(Editing::NewFolder(input));
-        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        super::scroll_to_top(&self.scroll);
         cx.notify();
     }
 
@@ -935,7 +845,7 @@ impl FilesPanel {
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
         if self.editing.take().is_some() {
-            self._subscriptions.clear();
+            self._edit_subscription = None;
             cx.notify();
         }
     }
@@ -947,7 +857,7 @@ impl FilesPanel {
         let Some(editing) = self.editing.take() else {
             return;
         };
-        self._subscriptions.clear();
+        self._edit_subscription = None;
         let (input, from) = match editing {
             Editing::NewFolder(input) => (input, None),
             Editing::Rename { from, input } => (input, Some(from)),
@@ -977,7 +887,7 @@ impl FilesPanel {
             let result = task.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => this.load(dir, Some(name), cx),
-                Err(error) => notify(cx, error.to_string()),
+                Err(error) => this.notify_error(error.to_string(), cx),
             });
         })
         .detach();
@@ -1034,7 +944,10 @@ impl FilesPanel {
                         }
                         let _ = this.update(cx, |this, cx| {
                             if !failed.is_empty() {
-                                notify(cx, format!("Couldn’t delete. {}", failed.join("; ")));
+                                this.notify_error(
+                                    format!("Couldn’t delete. {}", failed.join("; ")),
+                                    cx,
+                                );
                             }
                             this.load(dir, None, cx);
                         });
@@ -1070,28 +983,28 @@ impl FilesPanel {
         let key = event.keystroke.key.as_str();
         let plain = !m.modified();
         let handled = match key {
-            "down" | "up" if !secondary(&m) && !m.alt => {
+            "down" | "up" if !m.secondary(cx) && !m.alt => {
                 if let Some(listing) = self.listing_mut(side) {
                     listing.step(if key == "down" { 1 } else { -1 }, m.shift);
                 }
                 self.scroll_to_cursor(side);
                 true
             }
-            "a" if secondary(&m) && !m.shift => {
+            "a" if m.secondary(cx) && !m.shift => {
                 if let Some(listing) = self.listing_mut(side) {
                     listing.select_all();
                 }
                 true
             }
-            "l" if secondary(&m) && !m.shift => {
+            "l" if m.secondary(cx) && !m.shift => {
                 self.start_path_edit(side, window, cx);
                 true
             }
-            "g" if secondary(&m) && m.shift => {
+            "g" if m.secondary(cx) && m.shift => {
                 self.start_path_edit(side, window, cx);
                 true
             }
-            "." | ">" if secondary(&m) && m.shift => {
+            "." | ">" if m.secondary(cx) && m.shift => {
                 self.toggle_hidden(cx);
                 true
             }
@@ -1099,13 +1012,13 @@ impl FilesPanel {
                 self.open_selection(side, cx);
                 true
             }
-            "e" if secondary(&m) && !m.shift && side == Side::Remote => {
+            "e" if m.secondary(cx) && !m.shift && side == Side::Remote => {
                 if let Some(name) = self.listing.cursor().map(str::to_owned) {
                     self.edit(&name, cx);
                 }
                 true
             }
-            "backspace" if secondary(&m) => {
+            "backspace" if m.secondary(cx) => {
                 if side == Side::Remote {
                     let names: Vec<String> = self
                         .listing
@@ -1141,7 +1054,7 @@ impl FilesPanel {
                 // Letters jump to a name, as in the Finder.
                 match &event.keystroke.key_char {
                     Some(text)
-                        if !secondary(&m)
+                        if !m.secondary(cx)
                             && !m.control
                             && !m.alt
                             && !text.trim().is_empty()
@@ -1557,6 +1470,7 @@ impl FilesPanel {
                 side.row_prefix(),
                 item.name
             )))
+            .w_full()
             .h(px(ROW_HEIGHT))
             .flex_none()
             .px_3()
@@ -1612,7 +1526,7 @@ impl FilesPanel {
                         this.listing.pick(&name, Pick::Only);
                         this.open_selection(Side::Remote, cx);
                     } else {
-                        this.listing.pick(&name, pick_of(event.modifiers()));
+                        this.listing.pick(&name, pick_of(event.modifiers(), cx));
                     }
                     cx.notify();
                 }
@@ -1730,7 +1644,7 @@ impl FilesPanel {
                     if event.click_count() >= 2 {
                         local.listing.pick(&name, Pick::Only);
                     } else {
-                        local.listing.pick(&name, pick_of(event.modifiers()));
+                        local.listing.pick(&name, pick_of(event.modifiers(), cx));
                     }
                 }
                 if event.click_count() >= 2 {
@@ -1747,11 +1661,22 @@ impl FilesPanel {
         let Some(local) = &self.local else {
             return div().into_any_element();
         };
-        let rows: Vec<AnyElement> = local
-            .listing
-            .visible()
-            .map(|item| self.render_local_row(item, cx))
-            .collect();
+        let list = file_list(
+            "local-list",
+            local.listing.len(),
+            &local.scroll,
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let this = &*this;
+                let Some(local) = &this.local else {
+                    return Vec::new();
+                };
+                local
+                    .listing
+                    .visible_in(range)
+                    .map(|item| this.render_local_row(item, cx))
+                    .collect()
+            }),
+        );
         let drop_bg = theme.drop_target;
         v_flex()
             .id("files-local")
@@ -1784,26 +1709,23 @@ impl FilesPanel {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(
-                        v_flex()
-                            .id("local-scroll")
-                            .test_support()
-                            .size_full()
-                            .py_1()
-                            .overflow_y_scroll()
-                            .track_scroll(&local.scroll)
-                            .children(rows)
-                            .when(local.listing.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .p_6()
-                                        .text_sm()
-                                        .text_center()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Empty folder"),
-                                )
-                            }),
-                    )
+                    .id("local-scroll")
+                    .test_support()
+                    .child(list)
+                    .when(local.listing.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .p_6()
+                                .text_sm()
+                                .text_center()
+                                .text_color(theme.muted_foreground)
+                                .child("Empty folder"),
+                        )
+                    })
                     .vertical_scrollbar(&local.scroll),
             )
             .into_any_element()
@@ -1892,213 +1814,85 @@ impl FilesPanel {
             ),
             _ => None,
         };
-        let items: Vec<Item> = self.listing.visible().cloned().collect();
-        let rows: Vec<AnyElement> = items.iter().map(|item| self.render_row(item, cx)).collect();
-        let empty = rows.is_empty() && new_folder.is_none();
-        div()
+        let empty = self.listing.is_empty() && new_folder.is_none();
+        // Only the rows in view are built: a folder can hold thousands.
+        let list = file_list(
+            "files-list",
+            self.listing.len(),
+            &self.scroll,
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let this = &*this;
+                this.listing
+                    .visible_in(range)
+                    .map(|item| this.render_row(item, cx))
+                    .collect()
+            }),
+        );
+        v_flex()
             .flex_1()
             .min_h_0()
-            .relative()
+            .children(new_folder)
             .child(
-                v_flex()
+                div()
                     .id("files-scroll")
                     .test_support()
-                    .size_full()
-                    .py_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(new_folder)
-                    .children(rows)
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(list)
                     .when(empty, |this| {
                         this.child(
                             div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
                                 .p_6()
                                 .text_sm()
                                 .text_center()
                                 .text_color(theme.muted_foreground)
                                 .child("This folder is empty. Drop files here to upload."),
                         )
-                    }),
+                    })
+                    .vertical_scrollbar(&self.scroll),
             )
-            .vertical_scrollbar(&self.scroll)
             .into_any_element()
     }
+}
 
-    fn render_transfer(&self, transfer: &Transfer, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let id = transfer.id;
-        let done = transfer.done.load(Ordering::Relaxed);
-        let fraction = if transfer.total == 0 {
-            if transfer.state == TransferState::Done {
-                1.
-            } else {
-                0.
-            }
-        } else {
-            (done as f32 / transfer.total as f32).clamp(0., 1.)
-        };
-        let upload = matches!(transfer.direction, Direction::Up { .. });
-        let detail: SharedString = match &transfer.state {
-            TransferState::Running => {
-                format!("{} of {}", human_size(done), human_size(transfer.total)).into()
-            }
-            TransferState::Done if upload => "Uploaded".into(),
-            TransferState::Done => "Downloaded".into(),
-            TransferState::Failed(reason) => reason.clone().into(),
-            TransferState::Exists => "A file with this name exists.".into(),
-        };
-        let failed = matches!(transfer.state, TransferState::Failed(_));
-        let saved = match &transfer.direction {
-            Direction::Down { saved: Some(path) } => Some(path.clone()),
-            _ => None,
-        };
-        v_flex()
-            .id(("transfer", id as usize))
-            .test_support()
-            .gap_1()
-            .px_3()
-            .py_1p5()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .child(
-                        Icon::new(if upload {
-                            IconName::ArrowUp
-                        } else {
-                            IconName::ArrowDown
-                        })
-                        .xsmall()
-                        .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(transfer.name.clone()),
-                    )
-                    .map(|this| match &transfer.state {
-                        TransferState::Running => this.child(
-                            Button::new(("transfer-cancel", id as usize))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::X))
-                                .tooltip("Cancel")
-                                .on_click(cx.listener(move |this, _, _, cx| this.cancel(id, cx))),
-                        ),
-                        TransferState::Exists => this
-                            .child(
-                                Button::new(("transfer-replace", id as usize))
-                                    .xsmall()
-                                    .label("Replace")
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.replace(id, cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new(("transfer-skip", id as usize))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Skip")
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.dismiss(id, cx)),
-                                    ),
-                            ),
-                        _ => this
-                            .children(saved.map(|path| {
-                                Button::new(("transfer-reveal", id as usize))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Show")
-                                    .tooltip("Show in Finder")
-                                    .on_click(move |_, _, cx| cx.reveal_path(&path))
-                            }))
-                            .child(
-                                Button::new(("transfer-dismiss", id as usize))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::X))
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.dismiss(id, cx)),
-                                    ),
-                            ),
-                    }),
-            )
-            .child(
-                div()
-                    .h(px(3.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(theme.border)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui_kit::relative(fraction))
-                            .rounded_full()
-                            .bg(if failed { theme.danger } else { theme.primary }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .truncate()
-                    .text_color(if failed {
-                        theme.danger
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .child(detail),
-            )
+/// A file list that builds only the rows in view.
+fn file_list(
+    id: &'static str,
+    rows: usize,
+    scroll: &UniformListScrollHandle,
+    render: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
+) -> gpui_kit::UniformList {
+    uniform_list(id, rows, render)
+        .size_full()
+        .py_1()
+        .track_scroll(scroll)
+}
+
+impl FilesPanel {
+    /// Shows an error in the panel's window.
+    fn notify_error(&self, message: String, cx: &mut App) {
+        if let Some(window) = self.window {
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(Notification::error(message), cx);
+            });
+        }
     }
 
-    fn render_transfers(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.transfers.is_empty() {
-            return None;
-        }
-        let finished = self
-            .transfers
-            .iter()
-            .any(|t| t.state != TransferState::Running);
-        let rows: Vec<AnyElement> = self
-            .transfers
-            .iter()
-            .rev()
-            .take(5)
-            .map(|t| self.render_transfer(t, cx).into_any_element())
-            .collect();
-        Some(
-            v_flex()
-                .flex_none()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .py_1()
-                .child(
-                    h_flex()
-                        .px_3()
-                        .h(px(24.))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(div().flex_1().child("Transfers"))
-                        .when(finished, |this| {
-                            this.child(
-                                Button::new("transfers-clear")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Clear")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.clear_finished(cx)),
-                                    ),
-                            )
-                        }),
-                )
-                .children(rows),
-        )
+    /// The panel's box: its root's layout, and where the session embeds it.
+    pub(crate) fn cached_style(&self) -> gpui_kit::StyleRefinement {
+        crate::theme::components::side_panel_box(self.wide, WIDTH)
     }
 }
 
 impl Render for FilesPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Where its notifications go: not whichever window is active.
+        self.window = Some(window.window_handle());
         if self.dragging.is_some() && !cx.has_active_drag() {
             // The drag left the window without a drop.
             self.dragging = None;
@@ -2142,7 +1936,7 @@ impl Render for FilesPanel {
             })
             .on_drop(cx.listener(|this, dragged: &DraggedFile, _, cx| {
                 if let DraggedFile::Local(paths) = dragged {
-                    this.upload_files(paths.clone(), cx);
+                    this.upload(paths.clone(), cx);
                 }
             }))
             .when(self.wide, |this| {
@@ -2174,18 +1968,13 @@ impl Render for FilesPanel {
             .test_support()
             .track_focus(&self.focus)
             .key_context(crate::sessions::FILES_CONTEXT)
-            .map(|this| {
-                if self.wide {
-                    this.flex_1().w_full()
-                } else {
-                    this.w(px(WIDTH))
-                        .flex_none()
-                        .border_l_1()
-                        .border_color(theme.border)
-                }
+            .map(|mut this| {
+                gpui_kit::Refineable::refine(this.style(), &self.cached_style());
+                this
             })
-            .h_full()
-            .min_h_0()
+            .when(!self.wide, |this| {
+                this.border_l_1().border_color(theme.border)
+            })
             .overflow_hidden()
             .bg(crate::theme::colors::colors(cx).surface)
             .on_action(cx.listener(Self::switch_pane))
@@ -2210,15 +1999,7 @@ impl Render for FilesPanel {
             })
             .child(self.render_header(cx))
             .child(body)
-            .children(self.render_transfers(cx))
-    }
-}
-
-fn notify(cx: &mut App, message: String) {
-    if let Some(window) = cx.active_window() {
-        let _ = window.update(cx, |_, window, cx| {
-            window.push_notification(Notification::error(message), cx);
-        });
+            .child(self.transfers.clone())
     }
 }
 
@@ -2233,4 +2014,68 @@ fn skipped_message(folders: usize) -> String {
 /// The user's home folder on this computer.
 fn local_home() -> Option<PathBuf> {
     directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+
+    impl FilesPanel {
+        /// The local folder shown and its rows.
+        fn local_rows(&self) -> (PathBuf, Vec<String>) {
+            let local = self.local.as_ref().expect("a local pane");
+            let rows = local.listing.visible().map(|i| i.name.clone()).collect();
+            (local.dir.clone(), rows)
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn local_folders_are_read_off_the_ui_thread_and_the_newest_read_wins(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch =
+            std::env::temp_dir().join(format!("termon-local-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        for (folder, file) in [("a", "one.txt"), ("b", "two.txt")] {
+            std::fs::create_dir_all(scratch.join(folder)).unwrap();
+            std::fs::write(scratch.join(folder).join(file), b"x").unwrap();
+        }
+        cx.update(|cx| cx.set_global(super::super::LocalFolder(scratch.clone())));
+        let panel = cx.new(|cx| FilesPanel::new(None, cx));
+
+        cx.update(|cx| panel.update(cx, |panel, cx| panel.set_wide(true, cx)));
+        let (dir, rows) = cx.update(|cx| panel.read(cx).local_rows());
+        assert_eq!(dir, scratch);
+        assert!(rows.is_empty(), "nothing is read on the UI thread");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| panel.read(cx).local_rows()).1, ["a", "b"]);
+
+        // Two folders opened before either read is back: the last one shows.
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_local(scratch.join("a"), None, false, cx);
+                panel.open_local(scratch.join("b"), None, false, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| panel.read(cx).local_rows()),
+            (scratch.join("b"), vec!["two.txt".to_owned()])
+        );
+
+        // Up selects the folder left.
+        cx.update(|cx| panel.update(cx, |panel, cx| panel.go_up_in(Side::Local, cx)));
+        cx.run_until_parked();
+        let selected = cx.update(|cx| {
+            panel
+                .read(cx)
+                .local
+                .as_ref()
+                .is_some_and(|local| local.listing.is_selected("b"))
+        });
+        assert!(selected);
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
 }

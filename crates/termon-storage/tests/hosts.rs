@@ -3,6 +3,10 @@ use termon_settings::{Settings, ThemePreference};
 use termon_storage::{Database, StorageError};
 
 fn validated(hostname: &str, tags: &str) -> ValidatedHost {
+    draft(hostname, tags).validate().expect("valid draft")
+}
+
+fn draft(hostname: &str, tags: &str) -> HostDraft {
     HostDraft {
         hostname: hostname.into(),
         username: "deploy".into(),
@@ -12,8 +16,6 @@ fn validated(hostname: &str, tags: &str) -> ValidatedHost {
         notes: "primary".into(),
         ..HostDraft::default()
     }
-    .validate()
-    .expect("valid draft")
 }
 
 #[tokio::test]
@@ -33,9 +35,14 @@ async fn host_crud_round_trip() {
     let listed = repo.list_hosts().await.unwrap();
     assert_eq!(listed, vec![created.clone()]);
 
-    let mut changed = validated("b.example.com", "web, db");
-    changed.name = "Renamed".into();
-    let updated = repo.update_host(created.id, &changed).await.unwrap();
+    let changed = HostDraft {
+        name: "Renamed".into(),
+        ..draft("b.example.com", "web, db")
+    };
+    let updated = repo
+        .update_host(created.id, &changed.validate().unwrap())
+        .await
+        .unwrap();
     assert_eq!(updated.id, created.id);
     assert_eq!(updated.name, "Renamed");
     assert_eq!(updated.tags, vec!["web", "db"]);
@@ -56,9 +63,11 @@ async fn host_crud_round_trip() {
 async fn duplicate_copies_fields_and_tags_but_not_favorite() {
     let db = Database::open_in_memory().await.unwrap();
     let repo = db.hosts();
-    let mut input = validated("a.example.com", "prod");
-    input.favorite = true;
-    let source = repo.create_host(&input).await.unwrap();
+    let input = HostDraft {
+        favorite: true,
+        ..draft("a.example.com", "prod")
+    };
+    let source = repo.create_host(&input.validate().unwrap()).await.unwrap();
 
     let copy = repo.duplicate_host(source.id).await.unwrap();
     assert_ne!(copy.id, source.id);
@@ -96,9 +105,11 @@ async fn groups_reject_duplicates_and_deleting_ungroups_hosts() {
         Err(StorageError::DuplicateGroup(_))
     ));
 
-    let mut input = validated("a", "");
-    input.group_id = Some(group.id);
-    let host = repo.create_host(&input).await.unwrap();
+    let input = HostDraft {
+        group_id: Some(group.id),
+        ..draft("a", "")
+    };
+    let host = repo.create_host(&input.validate().unwrap()).await.unwrap();
     assert_eq!(host.group_id, Some(group.id));
 
     repo.delete_group(group.id).await.unwrap();
@@ -172,11 +183,17 @@ async fn keys_are_unique_by_fingerprint_and_unlink_from_hosts_on_delete() {
         Err(StorageError::DuplicateKey(name)) if name == "laptop"
     ));
 
-    let mut input = validated("a.example.com", "");
-    input.auth_method = AuthMethod::PublicKey;
-    input.key_id = Some(key.id);
-    input.os = termon_hosts::HostOs::Debian;
-    let host = db.hosts().create_host(&input).await.unwrap();
+    let input = HostDraft {
+        auth_method: AuthMethod::PublicKey,
+        key_id: Some(key.id),
+        os: termon_hosts::HostOs::Debian,
+        ..draft("a.example.com", "")
+    };
+    let host = db
+        .hosts()
+        .create_host(&input.validate().unwrap())
+        .await
+        .unwrap();
     assert_eq!(host.key_id, Some(key.id));
     assert_eq!(host.os, termon_hosts::HostOs::Debian);
     assert!(!host.password_saved);
@@ -184,7 +201,11 @@ async fn keys_are_unique_by_fingerprint_and_unlink_from_hosts_on_delete() {
     db.hosts().set_password_saved(host.id, true).await.unwrap();
     assert!(db.hosts().get_host(host.id).await.unwrap().password_saved);
     // Editing other fields leaves the saved-password flag alone.
-    let updated = db.hosts().update_host(host.id, &input).await.unwrap();
+    let updated = db
+        .hosts()
+        .update_host(host.id, &input.validate().unwrap())
+        .await
+        .unwrap();
     assert!(updated.password_saved);
 
     keys.delete_key(key.id).await.unwrap();
@@ -218,4 +239,25 @@ async fn agent_forwarding_is_off_unless_turned_on_and_survives_edits() {
     );
     let copy = repo.duplicate_host(host.id).await.unwrap();
     assert!(copy.connection.forward_agent, "a copy keeps it");
+}
+
+#[tokio::test]
+async fn creating_the_same_group_or_key_at_once_reports_a_duplicate() {
+    let db = Database::open_in_memory().await.unwrap();
+    let repo = db.hosts();
+    let (a, b) = tokio::join!(repo.create_group("Prod"), repo.create_group("prod"));
+    assert!(a.is_ok() != b.is_ok(), "exactly one wins: {a:?} / {b:?}");
+    assert!(matches!(
+        a.err().or(b.err()),
+        Some(StorageError::DuplicateGroup(_))
+    ));
+
+    let keys = db.keys();
+    let (one, two) = (new_key("SHA256:same"), new_key("SHA256:same"));
+    let (a, b) = tokio::join!(keys.create_key(&one), keys.create_key(&two));
+    assert!(a.is_ok() != b.is_ok(), "exactly one wins: {a:?} / {b:?}");
+    assert!(matches!(
+        a.err().or(b.err()),
+        Some(StorageError::DuplicateKey(name)) if name == "laptop"
+    ));
 }

@@ -19,7 +19,13 @@ pub use termon_sftp::{
     TextFile, check_name,
 };
 
-use crate::AppCore;
+use crate::{AppCore, ShutDown};
+
+impl From<ShutDown> for SftpError {
+    fn from(_: ShutDown) -> Self {
+        SftpError::Closed
+    }
+}
 
 /// A session's remote file system. Cheap to clone.
 #[derive(Clone)]
@@ -33,19 +39,10 @@ impl RemoteFiles {
         Self { fs, core }
     }
 
-    fn run<T, F>(&self, future: F) -> impl Future<Output = Result<T, SftpError>> + use<T, F>
-    where
-        T: Send + 'static,
-        F: Future<Output = Result<T, SftpError>> + Send + 'static,
-    {
-        let handle = self.core.runtime().spawn(future);
-        async move { handle.await.map_err(|_| SftpError::Closed)? }
-    }
-
     /// The folder the server starts in, usually the home folder.
     pub fn home(&self) -> impl Future<Output = Result<RemotePath, SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move { fs.home().await })
+        self.core.run(async move { fs.home().await })
     }
 
     pub fn list(
@@ -53,7 +50,7 @@ impl RemoteFiles {
         dir: RemotePath,
     ) -> impl Future<Output = Result<Vec<Entry>, SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move { fs.list(&dir).await })
+        self.core.run(async move { fs.list(&dir).await })
     }
 
     pub fn create_folder(
@@ -62,7 +59,8 @@ impl RemoteFiles {
         name: String,
     ) -> impl Future<Output = Result<RemotePath, SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move { fs.create_folder(&dir, &name).await })
+        self.core
+            .run(async move { fs.create_folder(&dir, &name).await })
     }
 
     pub fn rename(
@@ -72,7 +70,8 @@ impl RemoteFiles {
         to: String,
     ) -> impl Future<Output = Result<(), SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move { fs.rename(&dir, &from, &to).await })
+        self.core
+            .run(async move { fs.rename(&dir, &from, &to).await })
     }
 
     pub fn delete(
@@ -81,7 +80,7 @@ impl RemoteFiles {
         entry: Entry,
     ) -> impl Future<Output = Result<(), SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move { fs.delete(&dir, &entry).await })
+        self.core.run(async move { fs.delete(&dir, &entry).await })
     }
 
     /// Downloads `file` into the local folder `into` without replacing
@@ -94,7 +93,7 @@ impl RemoteFiles {
         done: Arc<AtomicU64>,
     ) -> impl Future<Output = Result<PathBuf, SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move {
+        self.core.run(async move {
             fs.download(&file, &into, &cancel, |n| done.store(n, Ordering::Relaxed))
                 .await
         })
@@ -111,7 +110,7 @@ impl RemoteFiles {
         done: Arc<AtomicU64>,
     ) -> impl Future<Output = Result<RemotePath, SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move {
+        self.core.run(async move {
             fs.upload(&file, &into, replace, &cancel, |n| {
                 done.store(n, Ordering::Relaxed)
             })
@@ -125,7 +124,19 @@ impl RemoteFiles {
         file: RemotePath,
     ) -> impl Future<Output = Result<TextFile, SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move { fs.read_text(&file, TEXT_LIMIT).await })
+        self.core
+            .run(async move { fs.read_text(&file, TEXT_LIMIT).await })
+    }
+
+    /// Reads a text file of at most `limit` bytes.
+    pub fn read_text_within(
+        &self,
+        file: RemotePath,
+        limit: u64,
+    ) -> impl Future<Output = Result<TextFile, SftpError>> + use<> {
+        let fs = self.fs.clone();
+        self.core
+            .run(async move { fs.read_text(&file, limit).await })
     }
 
     /// Saves edited text; [`SftpError::Changed`] if the file changed on the
@@ -138,7 +149,20 @@ impl RemoteFiles {
         force: bool,
     ) -> impl Future<Output = Result<Saved, SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move { fs.save_text(&file, &text, expected, force).await })
+        self.core
+            .run(async move { fs.save_text(&file, &text, expected, force).await })
+    }
+
+    /// Creates a text file; [`SftpError::Exists`] if anything is already
+    /// there. Never replaces a file.
+    pub fn create_text(
+        &self,
+        file: RemotePath,
+        text: String,
+    ) -> impl Future<Output = Result<Stamp, SftpError>> + use<> {
+        let fs = self.fs.clone();
+        self.core
+            .run(async move { fs.create_text(&file, &text).await })
     }
 
     /// Adds a public key to the signed-in user's `~/.ssh/authorized_keys`,
@@ -149,6 +173,7 @@ impl RemoteFiles {
         public_key: String,
     ) -> impl Future<Output = Result<Authorized, SftpError>> + use<> {
         let fs = self.fs.clone();
-        self.run(async move { fs.authorize_key(&public_key).await })
+        self.core
+            .run(async move { fs.authorize_key(&public_key).await })
     }
 }

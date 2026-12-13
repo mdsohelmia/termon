@@ -9,8 +9,12 @@
 //! the core's Tokio runtime, so it can be awaited from any executor (including
 //! GPUI's) without the caller depending on Tokio.
 
+mod agent;
+mod completion;
 mod error;
 mod files;
+mod fleet;
+mod fleet_jobs;
 mod history;
 mod hosts;
 mod keys;
@@ -29,11 +33,20 @@ use termon_secrets::{KeyringStore, MemoryStore, SecretStore};
 use termon_storage::Database;
 use tokio::runtime::Runtime;
 
+pub use agent::{
+    ADAPTER_ENV, AGENT_COMMAND_TIMEOUT, AGENT_OUTPUT_LIMIT, AgentService, ServerTools, SnippetIdea,
+    parse_snippet_idea,
+};
+pub use completion::{COMPLETIONS_DIR, SpecProblem, load_specs};
 pub use error::CoreError;
 pub use files::{
     Authorized, Cancel, Entry, EntryKind, RemoteFiles, RemotePath, Saved, SftpError, Stamp,
     TEXT_LIMIT, TextFile, check_name,
 };
+pub use fleet::{
+    FLEET_COMMAND_TIMEOUT, FLEET_OUTPUT_LIMIT, FleetRules, FleetServers, fleet_levels, fleet_rules,
+};
+pub use fleet_jobs::{FleetJobs, MAX_JOBS, job_markdown};
 pub use history::{HistoryEntry, HistoryService};
 pub use hosts::{HostCatalog, HostService, PasswordChange};
 pub use keys::{KeyImport, KeyService};
@@ -41,15 +54,15 @@ pub use layout::{
     Layout, LayoutNode, LayoutService, MAX_PANES_PER_TAB, MAX_TABS, SplitAxis, normalized,
 };
 pub use sessions::{
-    KnownHostService, SessionEvent, SessionFailure, SessionGroup, SessionHandle, SessionInput,
-    SessionService, ShellId,
+    CommandError, KnownHostService, SessionEvent, SessionFailure, SessionGroup, SessionHandle,
+    SessionInput, SessionService, ShellId,
 };
 pub use stats::{
     Disk, Load, Memory, Mount, Process, STATS_COMMAND, ServerStats, StatsUpdate, Traffic,
 };
 pub use termon_secrets::{Secret, SecretError};
 pub use termon_ssh::{
-    ChallengeField, PtySize, SecretRequest, ServerKey, ShellInput, SshError, Stage,
+    ChallengeField, CommandOutput, PtySize, SecretRequest, ServerKey, ShellInput, SshError, Stage,
 };
 /// Reply channels carried by [`SessionEvent`] questions.
 pub use tokio::sync::oneshot;
@@ -59,12 +72,14 @@ pub use tokio::sync::oneshot;
 pub const SECRET_STORE_ENV: &str = "TERMON_SECRET_STORE";
 pub use openssh_import::{ImportCandidate, ImportPreview, ImportResult, OpenSshImport};
 pub use settings::SettingsService;
-pub use snippets::SnippetService;
+pub use snippets::{PackAdded, SnippetService};
 pub use sync::{DeviceInfo, SyncReport, SyncService, SyncSetup, SyncStatus, folder_has_vault};
 pub use termon_snippets::{
-    FieldError as SnippetFieldError, FillError, Placeholder, Relevance, Snippet, SnippetDraft,
-    SnippetField, SnippetId, fill, for_host, placeholders,
+    FieldError as SnippetFieldError, FillError, LIBRARY, Pack as SnippetPack, Placeholder,
+    Relevance, Snippet, SnippetDraft, SnippetField, SnippetId, fill, for_host, placeholders,
+    problem as placeholder_problem,
 };
+pub use termon_storage::{AuditKind, AuditOutcome, AuditRow, Job, JobId, JobKind, JobStatus};
 pub use termon_sync::{MIN_PASSPHRASE_CHARS, SyncError, VAULT_DIR as SYNC_FOLDER_NAME};
 
 /// The running application core. Cheap to clone.
@@ -79,6 +94,7 @@ struct Inner {
     secrets: Arc<dyn SecretStore>,
     paths: AppPaths,
     sync: Arc<sync::Shared>,
+    agent: Arc<agent::Shared>,
 }
 
 impl AppCore {
@@ -86,54 +102,70 @@ impl AppCore {
     ///
     /// Blocks the calling thread until the database is migrated.
     pub fn start(paths: AppPaths) -> Result<Self, CoreError> {
+        let in_memory = std::env::var(SECRET_STORE_ENV).is_ok_and(|value| value == "memory");
+        if in_memory {
+            tracing::warn!("secrets are kept in memory only ({SECRET_STORE_ENV}=memory)");
+            return Self::start_with_memory_secrets(paths);
+        }
+        let core = Self::start_with(paths, Arc::new(KeyringStore::default()))?;
+        core.spawn(move_legacy_secrets(
+            core.inner.database.clone(),
+            core.inner.paths.clone(),
+        ));
+        Ok(core)
+    }
+
+    /// Like [`AppCore::start`], with secrets kept in process memory: for
+    /// tests and UI review, over a real data folder.
+    pub fn start_with_memory_secrets(paths: AppPaths) -> Result<Self, CoreError> {
+        Self::start_with(paths, Arc::new(MemoryStore::new()))
+    }
+
+    fn start_with(paths: AppPaths, secrets: Arc<dyn SecretStore>) -> Result<Self, CoreError> {
         if paths.ensure_data_dir()? {
             tracing::info!("moved data from before the rename to Termon");
         }
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("termon-io")
-            .enable_all()
-            .build()
-            .map_err(CoreError::Runtime)?;
+        let runtime = io_runtime(2)?;
         let database = runtime.block_on(Database::open(&paths.database_file()))?;
-        let in_memory = std::env::var(SECRET_STORE_ENV).is_ok_and(|value| value == "memory");
-        let secrets: Arc<dyn SecretStore> = if in_memory {
-            tracing::warn!("secrets are kept in memory only ({SECRET_STORE_ENV}=memory)");
-            Arc::new(MemoryStore::new())
-        } else {
-            Arc::new(KeyringStore::default())
-        };
-        if !in_memory {
-            runtime.spawn(move_legacy_secrets(database.clone(), paths.clone()));
+        Ok(Self::assemble(runtime, database, secrets, paths))
+    }
+
+    /// Starts a core over an in-memory database, for tests.
+    pub fn start_in_memory() -> Result<Self, CoreError> {
+        let runtime = io_runtime(1)?;
+        let database = runtime.block_on(Database::open_in_memory())?;
+        let paths = AppPaths::at(std::env::temp_dir());
+        Ok(Self::assemble(
+            runtime,
+            database,
+            Arc::new(MemoryStore::new()),
+            paths,
+        ))
+    }
+
+    fn assemble(
+        runtime: Runtime,
+        database: Database,
+        secrets: Arc<dyn SecretStore>,
+        paths: AppPaths,
+    ) -> Self {
+        // Jobs still running were left so when Termon last quit; mark them
+        // before any new one starts.
+        match runtime.block_on(database.fleet().interrupt_running()) {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "fleet jobs marked interrupted"),
+            Err(error) => tracing::warn!(%error, "couldn't mark unfinished fleet jobs"),
         }
-        Ok(Self {
+        Self {
             inner: Arc::new(Inner {
                 runtime,
                 database,
                 secrets,
                 paths,
                 sync: Arc::default(),
+                agent: Arc::default(),
             }),
-        })
-    }
-
-    /// Starts a core over an in-memory database, for tests.
-    pub fn start_in_memory() -> Result<Self, CoreError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .map_err(CoreError::Runtime)?;
-        let database = runtime.block_on(Database::open_in_memory())?;
-        Ok(Self {
-            inner: Arc::new(Inner {
-                runtime,
-                database,
-                secrets: Arc::new(MemoryStore::new()),
-                paths: AppPaths::at(std::env::temp_dir()),
-                sync: Arc::default(),
-            }),
-        })
+        }
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -164,6 +196,21 @@ impl AppCore {
         SnippetService::new(self.clone(), self.inner.database.snippets())
     }
 
+    /// Completion specs: built-in, plus the user's in the data folder's
+    /// [`COMPLETIONS_DIR`]. Reads files; call once at startup.
+    pub fn completion_specs(&self) -> (termon_suggest::Specs, Vec<SpecProblem>) {
+        load_specs(&self.inner.paths.data_dir().join(COMPLETIONS_DIR))
+    }
+
+    /// Fleet jobs and their audit.
+    pub fn fleet_jobs(&self) -> FleetJobs {
+        FleetJobs::new(self.clone(), self.fleet_repo())
+    }
+
+    pub(crate) fn fleet_repo(&self) -> termon_storage::FleetRepository {
+        self.inner.database.fleet()
+    }
+
     pub fn history(&self) -> HistoryService {
         HistoryService::new(self.clone(), self.inner.database.history())
     }
@@ -192,22 +239,27 @@ impl AppCore {
         )
     }
 
+    pub fn agent(&self) -> AgentService {
+        AgentService::new(self.clone(), self.inner.agent.clone())
+    }
+
     pub fn settings(&self) -> SettingsService {
         SettingsService::new(self.clone(), self.inner.database.settings())
     }
 
     /// Runs `future` on the I/O runtime and returns a handle that can be
     /// awaited from any executor.
-    pub(crate) fn run<T, F>(
+    pub(crate) fn run<T, E, F>(
         &self,
         future: F,
-    ) -> impl Future<Output = Result<T, CoreError>> + use<T, F>
+    ) -> impl Future<Output = Result<T, E>> + use<T, E, F>
     where
         T: Send + 'static,
-        F: Future<Output = Result<T, CoreError>> + Send + 'static,
+        E: From<ShutDown> + Send + 'static,
+        F: Future<Output = Result<T, E>> + Send + 'static,
     {
         let handle = self.inner.runtime.spawn(future);
-        async move { handle.await.map_err(|_| CoreError::ShutDown)? }
+        async move { handle.await.map_err(|_| ShutDown)? }
     }
 
     pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
@@ -234,12 +286,38 @@ impl AppCore {
     }
 
     /// Closes the database and stops the runtime. Call once, on quit.
+    ///
+    /// Fleet audit records still queued for a job's writer (see
+    /// `fleet_jobs::JobRecorder`) may be lost here: the database closes
+    /// without waiting for them, and a job whose thread was still open is
+    /// never ended. The next start marks it interrupted
+    /// ([`FleetRepository::interrupt_running`](termon_storage::FleetRepository::interrupt_running)),
+    /// so the history says it was cut short rather than showing it complete.
     pub fn shutdown(&self) {
         let database = self.inner.database.clone();
         self.inner.runtime.block_on(async move {
             let _ = tokio::time::timeout(Duration::from_secs(2), database.close()).await;
         });
         tracing::info!("core shut down");
+    }
+}
+
+/// The I/O runtime, with `workers` threads.
+fn io_runtime(workers: usize) -> Result<Runtime, CoreError> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name("termon-io")
+        .enable_all()
+        .build()
+        .map_err(CoreError::Runtime)
+}
+
+/// The runtime stopped before a task on it finished.
+pub(crate) struct ShutDown;
+
+impl From<ShutDown> for CoreError {
+    fn from(_: ShutDown) -> Self {
+        CoreError::ShutDown
     }
 }
 

@@ -15,12 +15,15 @@ use std::{
     sync::Arc,
 };
 
-use termon_hosts::{AuthMethod, GroupId, HostDraft, HostGroup, HostId, HostOs, KeyId};
+use termon_hosts::{
+    AuthMethod, ConnectionSettings, GroupId, HostDraft, HostGroup, HostId, HostOs, KeyId,
+    normalize_host,
+};
 use termon_secrets::{Secret, SecretSlot};
 use termon_snippets::{SnippetDraft, SnippetId};
 use termon_storage::{
-    Database, DeletedRecord, GroupRecord as StoredGroup, KnownHost, SyncApply, SyncState,
-    SyncedHost, SyncedSnippet,
+    Database, DeletedRecord, KnownHost, RecordKind, StoredGroup, SyncApply, SyncState, SyncedHost,
+    SyncedSnippet,
 };
 use termon_sync::{
     Device, FolderVault, GroupRecord, HostRecord, Kind, KnownHostRecord, Plan, Snapshot,
@@ -500,12 +503,14 @@ impl SyncService {
             .deletions()
             .await?
             .into_iter()
-            .filter_map(|d| {
-                Some(Tombstone {
-                    kind: Kind::from_key(&d.kind)?,
-                    id: d.id,
-                    deleted_at: d.deleted_at,
-                })
+            .map(|d| Tombstone {
+                kind: match d.kind {
+                    RecordKind::Host => Kind::Host,
+                    RecordKind::Group => Kind::Group,
+                    RecordKind::Snippet => Kind::Snippet,
+                },
+                id: d.id,
+                deleted_at: d.deleted_at,
             })
             .collect();
         Ok(snapshot)
@@ -520,7 +525,11 @@ impl SyncService {
                 .tombstones
                 .iter()
                 .map(|t| DeletedRecord {
-                    kind: t.kind.as_key().into(),
+                    kind: match t.kind {
+                        Kind::Host => RecordKind::Host,
+                        Kind::Group => RecordKind::Group,
+                        Kind::Snippet => RecordKind::Snippet,
+                    },
                     id: t.id,
                     deleted_at: t.deleted_at,
                 })
@@ -613,6 +622,13 @@ impl SyncService {
                 skipped += 1;
                 continue;
             };
+            // Out of range here (a newer version's limits) isn't worth
+            // skipping the host over: those values fall back to defaults.
+            let connection = ConnectionSettings::or_defaults(
+                record.connect_timeout_secs,
+                record.keepalive_interval_secs,
+                record.forward_agent,
+            );
             let draft = HostDraft {
                 name: record.name.clone(),
                 hostname: record.hostname.clone(),
@@ -642,19 +658,15 @@ impl SyncService {
                 tags: record.tags.join(", "),
                 notes: record.notes.clone(),
                 favorite: record.favorite,
-                forward_agent: record.forward_agent,
+                forward_agent: connection.forward_agent,
+                connect_timeout_secs: connection.connect_timeout_secs,
+                keepalive_interval_secs: connection.keepalive_interval_secs,
             };
-            let Ok(mut host) = draft.validate() else {
+            let Ok(host) = draft.validate() else {
                 tracing::warn!(id = %record.id, "a synced host failed validation; skipped");
                 skipped += 1;
                 continue;
             };
-            if (1..=600).contains(&record.connect_timeout_secs) {
-                host.connection.connect_timeout_secs = record.connect_timeout_secs;
-            }
-            if record.keepalive_interval_secs <= 3600 {
-                host.connection.keepalive_interval_secs = record.keepalive_interval_secs;
-            }
             host_ids.insert(record.id);
             apply.hosts.push(SyncedHost {
                 id: HostId::from_uuid(record.id),
@@ -696,7 +708,7 @@ impl SyncService {
         }
 
         for record in &plan.known_hosts {
-            let host = record.host.trim().to_lowercase();
+            let host = normalize_host(&record.host);
             let parsed = termon_keys::parse_public_key(&record.public_key);
             let valid = !host.is_empty()
                 && host.len() <= 253

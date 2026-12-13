@@ -40,11 +40,13 @@ Keepalives use `keepalive_interval_secs` (3 missed = disconnected).
 
 Errors are `SshError` variants, each with a user-facing message:
 `DnsFailed`, `ConnectTimeout`, `Network`, `HostKeyRejected`,
-`HostKeyMismatch { expected, actual }`, `AuthFailed { tried }`, `Cancelled`,
-`Key`, `Agent`, `Disconnected`, `ChannelRefused`, `Protocol`.
-`is_final()` marks the ones a retry can't fix; `is_transient()` marks network
-trouble (`DnsFailed`, `ConnectTimeout`, `Network`, `Disconnected`) that an
-established session retries on its own.
+`HostKeyMismatch { expected, actual }`, `AuthFailed { tried }`, `NoUsername`,
+`Cancelled`, `Key`, `Agent`, `Disconnected`, `Misbehaved`, `ChannelRefused`,
+`Protocol`. `Disconnected` is a lost link; `Misbehaved` is a server breaking
+the protocol (closing a channel before answering, or sending more than 1 MiB
+before the shell starts). `is_final()` marks the ones a retry can't fix;
+`is_transient()` marks network trouble (`DnsFailed`, `ConnectTimeout`,
+`Network`, `Disconnected`) that an established session retries on its own.
 
 ## Host keys
 

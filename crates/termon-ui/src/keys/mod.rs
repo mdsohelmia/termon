@@ -20,6 +20,7 @@ pub(crate) use import::open_import_sheet;
 pub(crate) use page::KeysPage;
 pub(crate) use store::KeyStore;
 
+use crate::feedback::report_err;
 use crate::hosts::HostStore;
 
 pub(crate) fn init(cx: &mut App) {
@@ -75,21 +76,7 @@ pub(crate) fn confirm_delete_key(id: KeyId, window: &mut Window, cx: &mut App) {
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, window, cx| {
                 let task = KeyStore::global(cx).update(cx, |store, cx| store.delete(id, cx));
-                window
-                    .spawn(cx, async move |cx| {
-                        if let Err(error) = task.await {
-                            cx.update(|window, cx| {
-                                window.push_notification(
-                                    Notification::error(format!(
-                                        "Couldn’t delete the key. {error}"
-                                    )),
-                                    cx,
-                                )
-                            })
-                            .ok();
-                        }
-                    })
-                    .detach();
+                report_err(task, "delete the key", window, cx);
                 true
             })
     });

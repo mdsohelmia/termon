@@ -1,6 +1,8 @@
 //! The main window: title bar, navigation sidebar, the active destination and
 //! the status bar. The shell composes features; it holds no feature logic.
 
+use std::collections::HashMap;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar,
@@ -22,17 +24,19 @@ use termon_hosts::HostId;
 use termon_settings::{HostLayout, ThemePreference};
 
 use crate::actions::{
-    FocusSearch, NewGroup, NewHost, OpenPalette, OpenSettings, ShowFavorites, ShowFiles, ShowHosts,
-    ShowKeys, ShowSnippets, ToggleTheme, WORKSPACE_CONTEXT,
+    FocusSearch, NewGroup, NewHost, OpenPalette, OpenSettings, ShowFavorites, ShowFiles, ShowFleet,
+    ShowHosts, ShowKeys, ShowSnippets, StopAll, ToggleTheme, WORKSPACE_CONTEXT,
 };
 use crate::editor::{FileEditor, FileEditorEvent};
 use crate::files::FilesPanel;
-use crate::hosts::{self, HostScope, HostStore, HostsPage, LoadState};
+use crate::fleet::FleetPage;
+use crate::hosts::{self, HostScope, HostStore, HostsPage};
 use crate::keys::{self, KeysPage};
 use crate::panes::{DraggedTab, TabPanes, TabPanesEvent};
 use crate::sessions::{self, SessionView, WorkspaceHandle};
-use crate::settings::{SettingsModel, SettingsPage};
+use crate::settings::{SettingsModel, SettingsPage, SettingsSection};
 use crate::snippets::{self, Reach, RunSnippet, RunSnippetOnAllPanes, SnippetsPage};
+use crate::store::LoadState;
 
 mod palette;
 mod sidebar;
@@ -41,7 +45,7 @@ use palette::{PaletteChoice, PaletteCommand};
 use sidebar::Sidebar;
 
 use crate::theme::colors::colors;
-use crate::theme::components::tab;
+use crate::theme::components::{status_dot, tab};
 use crate::theme::tokens::{COMPACT_BELOW, TEXT_MICRO};
 
 pub(crate) fn init(cx: &mut gpui_kit::App) {
@@ -56,7 +60,58 @@ pub enum Destination {
     Keys,
     Files,
     Snippets,
+    Fleet,
     Settings,
+}
+
+impl Destination {
+    /// Sidebar order, top to bottom; the last (Settings) is pinned to the bottom.
+    pub(crate) const ALL: [Destination; 7] = [
+        Destination::Hosts,
+        Destination::Favorites,
+        Destination::Keys,
+        Destination::Files,
+        Destination::Snippets,
+        Destination::Fleet,
+        Destination::Settings,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Destination::Hosts => "Hosts",
+            Destination::Favorites => "Favorites",
+            Destination::Keys => "Keys",
+            Destination::Files => "SFTP",
+            Destination::Snippets => "Snippets",
+            Destination::Fleet => "Fleet agent",
+            Destination::Settings => "Settings",
+        }
+    }
+
+    pub(crate) fn icon(self) -> Icon {
+        match self {
+            Destination::Hosts => Icon::new(gpui_kit::assets::IconName::Server),
+            Destination::Favorites => Icon::new(IconName::Star),
+            Destination::Keys => Icon::new(gpui_kit::assets::IconName::KeyRound),
+            Destination::Files => Icon::new(gpui_kit::assets::IconName::FolderOpen),
+            Destination::Snippets => Icon::new(gpui_kit::assets::IconName::SquareTerminal),
+            Destination::Fleet => Icon::new(gpui_kit::assets::IconName::Sparkles),
+            Destination::Settings => Icon::new(IconName::Settings),
+        }
+    }
+
+    /// The action that opens this destination, for showing its key binding.
+    pub(crate) fn action(self) -> Box<dyn gpui_kit::Action> {
+        match self {
+            Destination::Hosts => Box::new(ShowHosts),
+            Destination::Favorites => Box::new(ShowFavorites),
+            Destination::Keys => Box::new(ShowKeys),
+            Destination::Files => Box::new(ShowFiles),
+            Destination::Snippets => Box::new(ShowSnippets),
+            Destination::Fleet => Box::new(ShowFleet),
+            Destination::Settings => Box::new(OpenSettings),
+        }
+    }
 }
 
 /// A tab after the library: terminal panes (SSH sessions), or a file from
@@ -103,6 +158,7 @@ pub struct Workspace {
     keys: Entity<KeysPage>,
     files: Entity<crate::files::FilesPage>,
     snippets: Entity<SnippetsPage>,
+    fleet: Entity<FleetPage>,
     settings: Entity<SettingsPage>,
     /// Open sessions and editors, in tab order.
     tabs: Vec<Tab>,
@@ -113,6 +169,8 @@ pub struct Workspace {
     /// Set once the saved layout was restored: saving before would wipe it.
     restored: bool,
     _save_layout: Option<gpui_kit::Task<()>>,
+    /// Each tab's subscription, by tab entity; closing the tab drops it.
+    tab_subscriptions: HashMap<gpui_kit::EntityId, Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -123,6 +181,7 @@ impl Workspace {
         let keys = cx.new(|cx| KeysPage::new(window, cx));
         let files = cx.new(|cx| crate::files::FilesPage::new(window, cx));
         let snippets = cx.new(|cx| SnippetsPage::new(window, cx));
+        let fleet = cx.new(|cx| FleetPage::new(window, cx));
         let settings = cx.new(|cx| SettingsPage::new(window, cx));
 
         let subscriptions = vec![
@@ -161,12 +220,14 @@ impl Workspace {
             keys,
             files,
             snippets,
+            fleet,
             settings,
             tabs: Vec::new(),
             active_tab: 0,
             saved_layout: None,
             restored: false,
             _save_layout: None,
+            tab_subscriptions: HashMap::new(),
             _subscriptions: subscriptions,
         }
         .restoring(window, cx)
@@ -272,7 +333,8 @@ impl Workspace {
             this.save_layout(cx);
             cx.notify();
         });
-        self._subscriptions.push(subscription);
+        self.tab_subscriptions
+            .insert(panes.entity_id(), subscription);
     }
 
     /// Moves every pane of tab `from` into `into`, beside pane `target`.
@@ -417,18 +479,24 @@ impl Workspace {
             self.select_tab(position + 1, window, cx);
             return;
         }
-        let editor = cx.new(|cx| FileEditor::new(source, host, path, window, cx));
-        let subscription =
-            cx.subscribe_in(
-                &editor,
-                window,
-                |this, editor, event, window, cx| match event {
-                    FileEditorEvent::Close => {
-                        this.close_tab(editor.entity_id(), window, cx);
+        let editor = cx.new(|cx| FileEditor::new(source.clone(), host, path, window, cx));
+        let subscription = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, editor, event, window, cx| match event {
+                FileEditorEvent::Close => {
+                    this.close_tab(editor.entity_id(), window, cx);
+                }
+                // The Files panel it came from shows the new size and date.
+                FileEditorEvent::Saved(dir) => {
+                    if let Some(panel) = source.upgrade() {
+                        panel.update(cx, |panel, cx| panel.saved_in(dir, cx));
                     }
-                },
-            );
-        self._subscriptions.push(subscription);
+                }
+            },
+        );
+        self.tab_subscriptions
+            .insert(editor.entity_id(), subscription);
         self.tabs.push(Tab::Editor(editor));
         self.select_tab(self.tabs.len(), window, cx);
     }
@@ -493,6 +561,12 @@ impl Workspace {
         session.update(cx, |view, cx| view.show_files(window, cx));
     }
 
+    /// Subscriptions held, so tests can see closed tabs release theirs.
+    #[cfg(test)]
+    pub(crate) fn subscription_count(&self) -> usize {
+        self._subscriptions.len() + self.tab_subscriptions.len()
+    }
+
     /// Closes the tab showing entity `id` (a session or an editor).
     fn close_tab(&mut self, id: gpui_kit::EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|t| t.entity_id() == id) else {
@@ -500,6 +574,7 @@ impl Workspace {
         };
         // Dropping a session view drops its connection.
         self.tabs.remove(index);
+        self.tab_subscriptions.remove(&id);
         self.save_layout(cx);
         let tab = index + 1;
         let next = if self.active_tab > tab || (self.active_tab == tab && tab > self.tabs.len()) {
@@ -571,6 +646,27 @@ impl Workspace {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn fleet_page(&self) -> &Entity<FleetPage> {
+        &self.fleet
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_page(&self) -> Entity<SettingsPage> {
+        self.settings.clone()
+    }
+
+    /// Opens Settings on one of its pages.
+    pub(crate) fn open_settings(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(Destination::Settings, window, cx);
+        self.settings.update(cx, |page, cx| page.show(section, cx));
+    }
+
     pub(crate) fn navigate(
         &mut self,
         destination: Destination,
@@ -595,17 +691,7 @@ impl Workspace {
 
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode.is_dark();
-        let (title, icon): (&'static str, Icon) = match self.destination {
-            Destination::Hosts => ("Hosts", Icon::new(gpui_kit::assets::IconName::Server)),
-            Destination::Favorites => ("Favorites", Icon::new(IconName::Star)),
-            Destination::Keys => ("Keys", Icon::new(gpui_kit::assets::IconName::KeyRound)),
-            Destination::Files => ("SFTP", Icon::new(gpui_kit::assets::IconName::FolderOpen)),
-            Destination::Snippets => (
-                "Snippets",
-                Icon::new(gpui_kit::assets::IconName::SquareTerminal),
-            ),
-            Destination::Settings => ("Settings", Icon::new(IconName::Settings)),
-        };
+        let (title, icon) = (self.destination.label(), self.destination.icon());
         let palette_hint = Kbd::binding_for_action(&OpenPalette, Some(WORKSPACE_CONTEXT), window);
         TitleBar::new().child(
             h_flex()
@@ -705,14 +791,7 @@ impl Workspace {
                                     }
                                 }))
                                 .when(rang, |this| {
-                                    this.child(
-                                        div()
-                                            .id(("tab-bell", i))
-                                            .test_support()
-                                            .size(gpui_kit::px(6.))
-                                            .rounded_full()
-                                            .bg(muted),
-                                    )
+                                    this.child(status_dot(muted).id(("tab-bell", i)).test_support())
                                 })
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tooltip.clone()).build(window, cx)
@@ -815,14 +894,7 @@ impl Workspace {
             .child(Icon::new(gpui_kit::assets::IconName::FileText).small())
             .child(view.name())
             .when(dirty, |this| {
-                this.child(
-                    div()
-                        .id(("tab-edited", i))
-                        .test_support()
-                        .size(gpui_kit::px(6.))
-                        .rounded_full()
-                        .bg(fg),
-                )
+                this.child(status_dot(fg).id(("tab-edited", i)).test_support())
             })
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .child(
@@ -873,12 +945,7 @@ impl Workspace {
             PaletteChoice::Command(command) => match command {
                 PaletteCommand::NewHost => self.new_host(window, cx),
                 PaletteCommand::NewGroup => hosts::open_group_dialog(window, cx),
-                PaletteCommand::ShowHosts => self.navigate(Destination::Hosts, window, cx),
-                PaletteCommand::ShowFavorites => self.navigate(Destination::Favorites, window, cx),
-                PaletteCommand::OpenSettings => self.navigate(Destination::Settings, window, cx),
-                PaletteCommand::ShowKeys => self.navigate(Destination::Keys, window, cx),
-                PaletteCommand::ShowFiles => self.navigate(Destination::Files, window, cx),
-                PaletteCommand::ShowSnippets => self.navigate(Destination::Snippets, window, cx),
+                PaletteCommand::Go(destination) => self.navigate(destination, window, cx),
                 PaletteCommand::NewSnippet => {
                     let host = self.active_session(cx).map(|s| s.read(cx).host_id());
                     snippets::open_snippet_sheet(None, host, window, cx);
@@ -938,6 +1005,7 @@ impl Workspace {
             Destination::Keys => self.keys.clone().into_any_element(),
             Destination::Files => self.files.clone().into_any_element(),
             Destination::Snippets => self.snippets.clone().into_any_element(),
+            Destination::Fleet => self.fleet.clone().into_any_element(),
             Destination::Settings => self.settings.clone().into_any_element(),
         }
     }
@@ -988,9 +1056,14 @@ impl Workspace {
                     .when(badge == crate::sync::Badge::Attention, |this| {
                         this.text_color(c.warn)
                     })
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(c.fg))
                     .child(Icon::new(icon).xsmall())
                     .child(label)
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(SettingsSection::Sync, window, cx)
+                    }))
             })
     }
 }
@@ -1039,6 +1112,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.navigate(Destination::Settings, window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::OpenAgentSettings, window, cx| {
+                    this.open_settings(SettingsSection::Agent, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &ShowKeys, window, cx| {
                 this.navigate(Destination::Keys, window, cx)
             }))
@@ -1047,6 +1125,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ShowSnippets, window, cx| {
                 this.navigate(Destination::Snippets, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowFleet, window, cx| {
+                this.navigate(Destination::Fleet, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &StopAll, _, cx| {
+                this.fleet.update(cx, |page, cx| page.stop_all(cx))
             }))
             // Deferred: the picker reads the workspace, which is being updated here.
             .on_action(cx.listener(|_, _: &RunSnippet, window, cx| {

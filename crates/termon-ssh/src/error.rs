@@ -25,6 +25,10 @@ pub enum SshError {
     #[error("Authentication failed ({})", tried.join(", "))]
     AuthFailed { tried: Vec<&'static str> },
 
+    /// The host has no username to sign in as.
+    #[error("No username is set for this host")]
+    NoUsername,
+
     /// The user dismissed a prompt.
     #[error("Cancelled")]
     Cancelled,
@@ -35,8 +39,13 @@ pub enum SshError {
     #[error("The SSH agent is unavailable: {0}")]
     Agent(String),
 
+    /// The link to the server was lost.
     #[error("Disconnected: {0}")]
     Disconnected(String),
+
+    /// The server broke the protocol. Retrying on its own won't help.
+    #[error("The server misbehaved: {0}")]
+    Misbehaved(&'static str),
 
     #[error("The server refused the request")]
     ChannelRefused,
@@ -51,12 +60,13 @@ impl SshError {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            SshError::HostKeyMismatch { .. } | SshError::HostKeyRejected | SshError::Cancelled
+            SshError::HostKeyMismatch { .. }
+                | SshError::HostKeyRejected
+                | SshError::Cancelled
+                | SshError::NoUsername
         )
     }
-}
 
-impl SshError {
     /// `true` for network trouble that may clear up by itself, so an
     /// established session keeps trying to reconnect. Authentication,
     /// host-key and setup problems need the user and stop it.

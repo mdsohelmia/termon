@@ -110,7 +110,11 @@ Known gaps carried forward:
 - [x] Completion menu at shell prompts: history, common commands and subcommands, words on screen; Tab completes, ↑↓/Enter pick, Esc closes (`termon-suggest`, migration 4)
 - [x] Tab and Shift+Tab reach the shell (GPUI Kit's focus navigation took them before)
 - [x] Settings → Terminal: suggestions on/off, clear command history
+- [x] Shell completion engine (`termon-suggest`): Bash/Zsh tokenizer and escaping, declarative JSON specs (built-in and user), context resolver, providers (specs, commands, paths over SFTP, 16 allow-listed read-only queries, history, screen), prefix + fuzzy matching, grey inline hint, async fetching with a cache, opt-in shell integration (OSC 7/133), nested-shell guard; see docs/COMPLETION.md
 - [x] Tests: 120 total; checked on Ubuntu bash (menu, Tab, history, bash's own Tab completion after Esc)
+- [x] Completion learns and explains (2026-12-12): what was used before in the same place ranks first (values by their stem, `ssh` → `ssh.service`), each command of a piped line counts; completing before text after the cursor; kind icons, matched letters highlighted, `N× · 2h ago` on history, a preview line for cut-off descriptions; programs only on `PATH` rank after known ones
+- [x] Long commands and risky lines (2026-12-12): completion follows a command wrapping onto more rows (soft-wrap flags, scroll-proof anchor); history lines that are hard to undo (`rm -r`, `git reset --hard`, `dd of=`, `kubectl delete`…) are marked with the reason, and Enter only types them
+- [x] Fish and menu polish (2026-12-12): Fish quoting, parsing and integration hook, Fish's own autosuggestion left alone (unit-tested; no real Fish to check against); the list waits for an 80 ms pause; ⌘I / Ctrl+Space opens it (also after Esc); Settings → Menu only when asked; `--opt=` offered as used; `exclusiveOn` in specs (tar, git reset, merge/pull)
 - [ ] Network-change notifications (reconnect at once when the Wi-Fi changes, not at the next ping)
 - [ ] Paint-side benchmark and damage-driven shaping
 
@@ -223,13 +227,24 @@ Decided: ad-hoc signed DMG for now (no Developer ID yet); Linux as .deb, AppImag
 
 Not started: parser fuzzing, a security review of sync, imports and SFTP, a terminal benchmark.
 
+## Phase 9: AI agent, Claude Code over ACP (in progress, 2026-12-12)
+
+Plan: [AI_AGENT.md](AI_AGENT.md). Claude runs locally through `claude-agent-acp`. It works on the server only through Termon's own tools, served over ACP, which run on the tab's SSH connection and are gated by approvals.
+
+- [x] Spike: spawn the adapter, prompt, stream updates; MCP-over-ACP tools; built-in tools off (run by hand against adapter 0.117.1 with a real Claude login)
+- [x] `termon-agent` crate: adapter process, sessions, tool server, permission gate (tested against a scripted in-process ACP agent and a fake server)
+- [x] Remote tools: `run_command`, `read_file`, `list_dir`, `write_file` on the tab's connection (`termon_core::ServerTools`, tested against the SSH/SFTP test server)
+- [x] Agent panel (`⌘⇧I`), Zed-style: titled threads, model / effort / mode menus (incl. Bypass permissions), Ask AI in the bottom bar, fill-the-tab, chat, plan, Stop (and Esc), approval cards with diffs, ⌘Y / ⌘⌥Y / ⌘⌥Z answers, tool output in the thread (UI-tested with a scripted agent; run by hand with the real adapter, read-only)
+- [ ] Settings → AI agent (adapter path, on/off), "Explain this" / "Fix this error" with the selection
+- [ ] Audit log view, per-host policy, `read_screen` / `suggest_command`, SECURITY.md
+
 ## Risks
 
 | Risk | Mitigation |
 | --- | --- |
 | GPUI is pre-1.0; `gpui-pre` and GPUI Kit APIs churn between minors | Exact pins; UI integration tests on every upgrade; upgrade one minor at a time |
 | `alacritty_terminal` is built for Alacritty's PTY event loop | Use only `Term` + `vte` processor; own the loop; record-and-replay tests |
-| Terminal paint cost in GPUI | Canvas shapes one line per style run, relying on GPUI's frame-to-frame layout cache; damage-driven shaping and a benchmark are still open |
+| Terminal paint cost in GPUI | Canvas shapes one line per style run, relying on GPUI's frame-to-frame layout cache. Measured (release, 200×60): parsing 100–130 MB/s, a grid snapshot ~0.1 ms per frame. Side panels are cached views and long lists are virtualized, so they add little to a frame; damage-driven shaping is still open |
 | Tokio (russh, SQLx) vs GPUI executor | Already solved: core-owned runtime, `JoinHandle` futures (tested) |
 | Linux secret storage unavailable (headless, some Wayland sessions) | Prompt per use; never fall back to plaintext |
 | DockArea may not fit terminal split semantics | Phase 4 spike before committing |

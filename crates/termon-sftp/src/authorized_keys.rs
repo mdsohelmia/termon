@@ -47,27 +47,23 @@ fn key_line(public_key: &str) -> Option<(String, String)> {
 impl RemoteFs {
     /// Adds `public_key` to `~/.ssh/authorized_keys` for the signed-in user.
     pub async fn authorize_key(&self, public_key: &str) -> Result<Authorized, SftpError> {
-        let (line, blob) = key_line(public_key)
-            .ok_or_else(|| SftpError::Server("that isn’t an OpenSSH public key".into()))?;
+        let (line, blob) = key_line(public_key).ok_or(SftpError::NotPublicKey)?;
         let home = self.home().await?;
         let dir = home.join(".ssh")?;
-        match self.sftp.metadata(dir.as_str()).await {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(SftpError::Exists("~/.ssh".into())),
-            Err(error) => match SftpError::from(error) {
-                SftpError::NotFound => {
-                    self.sftp.create_dir(dir.as_str()).await?;
-                    // Some servers don't take a mode with mkdir; set it after.
-                    self.sftp.set_metadata(dir.as_str(), mode(0o700)).await?;
-                }
-                other => return Err(other),
-            },
+        match self.stat(&dir).await? {
+            Some(meta) if meta.is_dir() => {}
+            Some(_) => return Err(SftpError::Exists("~/.ssh".into())),
+            None => {
+                self.sftp.create_dir(dir.as_str()).await?;
+                // Some servers don't take a mode with mkdir; set it after.
+                self.sftp.set_metadata(dir.as_str(), mode(0o700)).await?;
+            }
         }
 
         let file: RemotePath = dir.join("authorized_keys")?;
-        match self.sftp.metadata(file.as_str()).await {
-            Ok(meta) if meta.is_dir() => Err(SftpError::IsFolder),
-            Ok(meta) => {
+        match self.stat(&file).await? {
+            Some(meta) if meta.is_dir() => Err(SftpError::IsFolder),
+            Some(meta) => {
                 let current = self.read_text(&file, READ_LIMIT).await?.text;
                 let present = current.lines().any(|l| {
                     !l.trim_start().starts_with('#') && l.split_whitespace().any(|f| f == blob)
@@ -95,26 +91,23 @@ impl RemoteFs {
                 handle.shutdown().await.map_err(remote_io)?;
                 Ok(Authorized::Added)
             }
-            Err(error) => match SftpError::from(error) {
-                SftpError::NotFound => {
-                    let mut handle = self
-                        .sftp
-                        .open_with_flags_and_attributes(
-                            file.as_str(),
-                            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-                            mode(0o600),
-                        )
-                        .await?;
-                    handle
-                        .write_all(format!("{line}\n").as_bytes())
-                        .await
-                        .map_err(remote_io)?;
-                    handle.shutdown().await.map_err(remote_io)?;
-                    self.sftp.set_metadata(file.as_str(), mode(0o600)).await?;
-                    Ok(Authorized::Added)
-                }
-                other => Err(other),
-            },
+            None => {
+                let mut handle = self
+                    .sftp
+                    .open_with_flags_and_attributes(
+                        file.as_str(),
+                        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                        mode(0o600),
+                    )
+                    .await?;
+                handle
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .map_err(remote_io)?;
+                handle.shutdown().await.map_err(remote_io)?;
+                self.sftp.set_metadata(file.as_str(), mode(0o600)).await?;
+                Ok(Authorized::Added)
+            }
         }
     }
 }

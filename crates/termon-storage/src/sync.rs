@@ -12,7 +12,7 @@ use termon_snippets::{SnippetId, ValidatedSnippet};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{KnownHost, error::Result, hosts, snippets, sql};
+use crate::{KnownHost, error::Result, hosts, known_hosts, snippets, sql};
 
 /// This device's sync settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,18 +26,53 @@ pub struct SyncState {
     pub last_synced_at: Option<OffsetDateTime>,
 }
 
+/// What kind of record a deletion is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RecordKind {
+    Host,
+    Group,
+    Snippet,
+}
+
+impl RecordKind {
+    /// Stored key (`sync_tombstones.kind`). Never change an existing value.
+    pub fn as_key(self) -> &'static str {
+        match self {
+            RecordKind::Host => "host",
+            RecordKind::Group => "group",
+            RecordKind::Snippet => "snippet",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "host" => Some(RecordKind::Host),
+            "group" => Some(RecordKind::Group),
+            "snippet" => Some(RecordKind::Snippet),
+            _ => None,
+        }
+    }
+
+    fn delete_query(self) -> &'static str {
+        match self {
+            RecordKind::Host => "DELETE FROM hosts WHERE id = ?",
+            RecordKind::Group => "DELETE FROM host_groups WHERE id = ?",
+            RecordKind::Snippet => "DELETE FROM snippets WHERE id = ?",
+        }
+    }
+}
+
 /// A deleted record, remembered for other devices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedRecord {
-    /// `host`, `group` or `snippet`.
-    pub kind: String,
+    pub kind: RecordKind,
     pub id: Uuid,
     pub deleted_at: OffsetDateTime,
 }
 
 /// A group with its timestamps.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GroupRecord {
+pub struct StoredGroup {
     pub id: GroupId,
     pub name: String,
     pub created_at: OffsetDateTime,
@@ -67,7 +102,7 @@ pub struct SyncApply {
     /// and snippets of `from` move to `into`, and `from` is deleted.
     pub group_merges: Vec<(GroupId, GroupId)>,
     pub deletions: Vec<DeletedRecord>,
-    pub groups: Vec<GroupRecord>,
+    pub groups: Vec<StoredGroup>,
     pub hosts: Vec<SyncedHost>,
     pub snippets: Vec<SyncedSnippet>,
     /// Added only where no key is saved for that host and port.
@@ -128,14 +163,14 @@ impl SyncRepository {
         Ok(())
     }
 
-    pub async fn groups(&self) -> Result<Vec<GroupRecord>> {
+    pub async fn groups(&self) -> Result<Vec<StoredGroup>> {
         let rows: Vec<(String, String, String, String)> =
             sqlx::query_as("SELECT id, name, created_at, updated_at FROM host_groups")
                 .fetch_all(&self.pool)
                 .await?;
         rows.into_iter()
             .map(|(id, name, created, updated)| {
-                Ok(GroupRecord {
+                Ok(StoredGroup {
                     id: GroupId::from_uuid(sql::parse_uuid(&id)?),
                     name,
                     created_at: sql::parse_time(&created)?,
@@ -151,6 +186,13 @@ impl SyncRepository {
                 .fetch_all(&self.pool)
                 .await?;
         rows.into_iter()
+            .filter_map(|(kind, id, at)| {
+                let Some(kind) = RecordKind::from_key(&kind) else {
+                    tracing::warn!(kind, "skipping a deletion of an unknown kind");
+                    return None;
+                };
+                Some((kind, id, at))
+            })
             .map(|(kind, id, at)| {
                 Ok(DeletedRecord {
                     kind,
@@ -193,13 +235,7 @@ impl SyncRepository {
                 .await?;
         }
         for deletion in &changes.deletions {
-            let query = match deletion.kind.as_str() {
-                "host" => "DELETE FROM hosts WHERE id = ?",
-                "group" => "DELETE FROM host_groups WHERE id = ?",
-                "snippet" => "DELETE FROM snippets WHERE id = ?",
-                _ => continue,
-            };
-            sqlx::query(query)
+            sqlx::query(deletion.kind.delete_query())
                 .bind(deletion.id.to_string())
                 .execute(&mut *tx)
                 .await?;
@@ -207,7 +243,7 @@ impl SyncRepository {
             sqlx::query(
                 "INSERT OR REPLACE INTO sync_tombstones (kind, id, deleted_at) VALUES (?, ?, ?)",
             )
-            .bind(&deletion.kind)
+            .bind(deletion.kind.as_key())
             .bind(deletion.id.to_string())
             .bind(sql::format_time(deletion.deleted_at)?)
             .execute(&mut *tx)
@@ -234,18 +270,7 @@ impl SyncRepository {
             upsert_snippet(&mut tx, synced).await?;
         }
         for key in &changes.known_hosts {
-            sqlx::query(
-                "INSERT INTO known_hosts (host, port, algorithm, public_key, fingerprint, added_at) \
-                 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (host, port) DO NOTHING",
-            )
-            .bind(key.host.trim().to_lowercase())
-            .bind(i64::from(key.port))
-            .bind(&key.algorithm)
-            .bind(&key.public_key)
-            .bind(&key.fingerprint)
-            .bind(sql::format_time(key.added_at)?)
-            .execute(&mut *tx)
-            .await?;
+            known_hosts::insert_if_absent(&mut *tx, key).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -253,8 +278,7 @@ impl SyncRepository {
 }
 
 async fn upsert_host(tx: &mut Transaction<'_, Sqlite>, synced: &SyncedHost) -> Result<()> {
-    let input = &synced.host;
-    sqlx::query(
+    let query = sqlx::query(
         "INSERT INTO hosts (id, name, hostname, port, username, auth_method, key_id, os, \
          group_id, notes, favorite, connect_timeout_secs, keepalive_interval_secs, \
          forward_agent, created_at, updated_at) \
@@ -267,25 +291,13 @@ async fn upsert_host(tx: &mut Transaction<'_, Sqlite>, synced: &SyncedHost) -> R
          keepalive_interval_secs = excluded.keepalive_interval_secs, \
          forward_agent = excluded.forward_agent, updated_at = excluded.updated_at",
     )
-    .bind(synced.id.to_string())
-    .bind(&input.name)
-    .bind(&input.hostname)
-    .bind(i64::from(input.port))
-    .bind(&input.username)
-    .bind(input.auth_method.as_key())
-    .bind(input.key_id.map(|id| id.to_string()))
-    .bind(input.os.as_key())
-    .bind(input.group_id.map(|id| id.to_string()))
-    .bind(&input.notes)
-    .bind(input.favorite)
-    .bind(i64::from(input.connection.connect_timeout_secs))
-    .bind(i64::from(input.connection.keepalive_interval_secs))
-    .bind(input.connection.forward_agent)
-    .bind(sql::format_time(synced.created_at)?)
-    .bind(sql::format_time(synced.updated_at)?)
-    .execute(&mut **tx)
-    .await?;
-    hosts::replace_tags(tx, synced.id, &input.tags).await
+    .bind(synced.id.to_string());
+    hosts::bind_host(query, &synced.host)
+        .bind(sql::format_time(synced.created_at)?)
+        .bind(sql::format_time(synced.updated_at)?)
+        .execute(&mut **tx)
+        .await?;
+    hosts::replace_tags(tx, synced.id, synced.host.tags()).await
 }
 
 async fn upsert_snippet(tx: &mut Transaction<'_, Sqlite>, synced: &SyncedSnippet) -> Result<()> {
@@ -304,15 +316,5 @@ async fn upsert_snippet(tx: &mut Transaction<'_, Sqlite>, synced: &SyncedSnippet
     .bind(sql::format_time(synced.updated_at)?)
     .execute(&mut **tx)
     .await?;
-    for query in [
-        "DELETE FROM snippet_tags WHERE snippet_id = ?",
-        "DELETE FROM snippet_hosts WHERE snippet_id = ?",
-        "DELETE FROM snippet_groups WHERE snippet_id = ?",
-    ] {
-        sqlx::query(query)
-            .bind(synced.id.to_string())
-            .execute(&mut **tx)
-            .await?;
-    }
-    snippets::write_links(tx, synced.id, input).await
+    snippets::replace_links(tx, synced.id, input).await
 }

@@ -1,0 +1,13 @@
+[package]
+name = "termon-fleet"
+description = "Termon's fleet rules: which hosts a target means, how much the agent may do on each, and which commands it may never run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

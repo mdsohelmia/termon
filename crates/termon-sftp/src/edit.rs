@@ -2,12 +2,15 @@
 //! without losing it to a dropped connection and without silently
 //! overwriting someone else's change.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
-use russh_sftp::{client::fs::Metadata, protocol::OpenFlags};
+use russh_sftp::{
+    client::fs::{File, Metadata},
+    protocol::OpenFlags,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::{RemoteFs, RemotePath, SftpError, check_name, remote_io};
+use crate::{RemoteFs, RemotePath, SftpError, check_name, modified, remote_io};
 
 /// Files larger than this aren't opened for editing.
 pub const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
@@ -24,9 +27,7 @@ impl Stamp {
     fn of(meta: &Metadata) -> Self {
         Self {
             size: meta.size.unwrap_or(0),
-            modified: meta
-                .mtime
-                .map(|secs| UNIX_EPOCH + Duration::from_secs(secs.into())),
+            modified: modified(meta),
         }
     }
 }
@@ -75,7 +76,7 @@ impl RemoteFs {
         }
         let size = meta.size.unwrap_or(0);
         if size > limit {
-            return Err(SftpError::TooLarge(size));
+            return Err(SftpError::TooLarge { size, limit });
         }
         let mut remote = self.sftp.open(file.as_str()).await?;
         let mut bytes = Vec::with_capacity(size as usize);
@@ -88,7 +89,8 @@ impl RemoteFs {
         let _ = remote.shutdown().await;
         read?;
         if bytes.len() as u64 > limit {
-            return Err(SftpError::TooLarge(bytes.len() as u64));
+            let size = bytes.len() as u64;
+            return Err(SftpError::TooLarge { size, limit });
         }
         Ok(TextFile {
             text: as_text(bytes)?,
@@ -106,22 +108,21 @@ impl RemoteFs {
         expected: Stamp,
         force: bool,
     ) -> Result<Saved, SftpError> {
-        let name = file.name().ok_or(SftpError::IsFolder)?.to_owned();
-        let link = self.sftp.symlink_metadata(file.as_str()).await;
-        let meta = match self.sftp.metadata(file.as_str()).await {
-            Ok(meta) => Some(meta),
-            Err(error) => match crate::SftpError::from(error) {
-                // Deleted meanwhile: a change too; with `force`, recreate it.
-                SftpError::NotFound => None,
-                other => return Err(other),
-            },
-        };
+        if file.name().is_none() {
+            return Err(SftpError::IsFolder);
+        }
+        let is_link = self.is_link(file).await;
+        // Deleted meanwhile: a change too; with `force`, recreate it.
+        let meta = self.stat(file).await?;
         if !force && meta.as_ref().map(Stamp::of) != Some(expected) {
             return Err(SftpError::Changed);
         }
-        let is_link = link.as_ref().is_ok_and(|l| l.is_symlink());
         if let (Some(meta), false) = (&meta, is_link)
-            && let Some(saved) = self.swap_in(file, &name, text, meta).await?
+            && let Some(saved) = self
+                .swap_in(file, meta, async |remote| {
+                    remote.write_all(text.as_bytes()).await.map_err(remote_io)
+                })
+                .await?
         {
             return Ok(Saved::Swapped(saved));
         }
@@ -130,17 +131,44 @@ impl RemoteFs {
         Ok(Saved::InPlace(Stamp::of(&after)))
     }
 
-    /// Writes a copy beside `file` with its permissions and owner, then
-    /// swaps it in. `None` when that can't be done here (no `posix-rename`,
-    /// the owner can't be kept, no room for the copy's name); nothing is
-    /// left behind then.
-    async fn swap_in(
+    /// Creates `file` holding `text`. Never replaces anything: a file
+    /// already there (even one created a moment ago) is an
+    /// [`SftpError::Exists`]. A failed write removes the new file.
+    pub async fn create_text(&self, file: &RemotePath, text: &str) -> Result<Stamp, SftpError> {
+        let name = file.name().ok_or(SftpError::IsFolder)?.to_owned();
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+        let mut remote = match self.sftp.open_with_flags(file.as_str(), flags).await {
+            Ok(remote) => remote,
+            Err(error) => {
+                let error = SftpError::from(error);
+                // SFTP v3 has no "already exists" code; look.
+                return Err(match error {
+                    SftpError::Server(_) if self.exists(file).await? => SftpError::Exists(name),
+                    other => other,
+                });
+            }
+        };
+        let written = remote.write_all(text.as_bytes()).await.map_err(remote_io);
+        let closed = remote.shutdown().await.map_err(remote_io);
+        if let Err(error) = written.and(closed) {
+            let _ = self.sftp.remove_file(file.as_str()).await;
+            return Err(error);
+        }
+        let after = self.sftp.metadata(file.as_str()).await?;
+        Ok(Stamp::of(&after))
+    }
+
+    /// Writes a copy beside `file` with `write`, gives it the file's
+    /// permissions and owner, then swaps it in. `None` when that can't be
+    /// done here (no `posix-rename`, the owner can't be kept, no room for
+    /// the copy's name); nothing is left behind then, nor after an error.
+    pub(crate) async fn swap_in(
         &self,
         file: &RemotePath,
-        name: &str,
-        text: &str,
         meta: &Metadata,
+        write: impl AsyncFnOnce(&mut File) -> Result<(), SftpError>,
     ) -> Result<Option<Stamp>, SftpError> {
+        let name = file.name().ok_or(SftpError::IsFolder)?;
         let dir = file.parent();
         let Some(temp) = self.free_temp(&dir, name).await? else {
             return Ok(None);
@@ -153,8 +181,9 @@ impl RemoteFs {
                     OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                 )
                 .await?;
-            remote.write_all(text.as_bytes()).await.map_err(remote_io)?;
-            remote.shutdown().await.map_err(remote_io)?;
+            let copied = write(&mut remote).await;
+            let closed = remote.shutdown().await.map_err(remote_io);
+            copied.and(closed)?;
             let mut keep = Metadata::empty();
             keep.permissions = meta.permissions.map(|mode| mode & 0o7777);
             if let (Some(uid), Some(gid)) = (meta.uid, meta.gid) {

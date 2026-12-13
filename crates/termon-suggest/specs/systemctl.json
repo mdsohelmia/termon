@@ -1,0 +1,45 @@
+[
+  {
+    "name": "systemctl",
+    "description": "Control systemd services",
+    "options": [
+      { "name": "--user", "description": "The user's service manager", "persistent": true },
+      { "name": "--now", "description": "Also start or stop it", "persistent": true },
+      { "name": "--no-pager", "description": "Don't page output", "persistent": true },
+      { "name": ["-a", "--all"], "description": "Every unit", "persistent": true },
+      { "name": ["-t", "--type"], "description": "Units of a type", "args": { "name": "type", "suggestions": ["service", "timer", "socket", "mount", "target", "path"] }, "persistent": true },
+      { "name": "--failed", "description": "Failed units", "persistent": true }
+    ],
+    "subcommands": [
+      { "name": "status", "description": "Show a unit's state", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true, "optional": true } },
+      { "name": "start", "description": "Start units", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "stop", "description": "Stop units", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "restart", "description": "Restart units", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "reload", "description": "Reload units' config", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "enable", "description": "Start at boot", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "disable", "description": "Don't start at boot", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "is-active", "description": "Whether units run", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "is-enabled", "description": "Whether units start at boot", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "mask", "description": "Make units impossible to start", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "unmask", "description": "Undo mask", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "cat", "description": "Show unit files", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true } },
+      { "name": "edit", "description": "Edit a unit", "args": { "name": "unit", "generators": ["systemd-units"] } },
+      { "name": "show", "description": "Show properties", "args": { "name": "unit", "generators": ["systemd-units"], "variadic": true, "optional": true } },
+      { "name": "daemon-reload", "description": "Reload unit files", "args": [] },
+      { "name": "list-units", "description": "List loaded units", "args": [] },
+      { "name": "list-unit-files", "description": "List installed unit files", "args": [] },
+      { "name": "list-timers", "description": "List timers", "args": [] },
+      { "name": "reboot", "description": "Restart the machine", "args": [] },
+      { "name": "poweroff", "description": "Turn the machine off", "args": [] }
+    ],
+    "args": []
+  },
+  {
+    "name": "service",
+    "description": "Run an init script",
+    "args": [
+      { "name": "service", "generators": ["systemd-units"] },
+      { "name": "action", "suggestions": ["start", "stop", "restart", "reload", "status"] }
+    ]
+  }
+]

@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `gpui-kit` | `=0.13.0` | Pins GPUI as `gpui-pre =0.3.16`. Never add `gpui` directly. |
 | `sqlx` | `0.9.1` | `runtime-tokio`, `sqlite`, `migrate`, `macros`, `derive` |
-| `tokio` | `1.54` | Owned by `termon-core` only |
+| `tokio` | `1.54` | The runtime is built by `termon-core` only; other crates use its types and tasks, never their own runtime (tests excepted) |
 
 `Cargo.lock` is committed. Upgrade GPUI Kit deliberately: read its release
 notes and re-run the UI tests. 0.13.0 has no `driver` feature (screenshot
@@ -60,7 +60,7 @@ Each file gets a `.sha256`.
 - **Why the local certificate matters:** the keychain lets an app read Termon's saved passwords and keys by matching its designated requirement.
   - Ad-hoc builds have a requirement of `cdhash …`, which is new on every build, so macOS asks again after each rebuild.
   - With the local certificate the requirement is `identifier "dev.termon.Termon" and certificate leaf = H"…"`, the same for every build, so **Always Allow** sticks. Checked by signing two different builds.
-- **Release builds:** CI builds (no certificate) are ad-hoc and not notarized; Gatekeeper asks on first open (right-click → Open). Builds from `cargo run` aren't bundled, so their keychain prompts don't carry over to the app.
+- **Release builds:** CI builds (no certificate) are ad-hoc and not notarized; Gatekeeper refuses the first open; users allow it once (README, "First open on macOS"). Each release is ad-hoc signed with a new `cdhash`, so the keychain asks again after every update. Builds from `cargo run` aren't bundled, so their keychain prompts don't carry over to the app.
 - **Adding a real certificate later:** swap the `codesign --sign -` line for a Developer ID identity with `--options runtime`, then notarize with `xcrun notarytool` and staple the DMG.
 
 **Linux** (`scripts/package-linux.sh`, metadata in `apps/desktop/Cargo.toml` under `[package.metadata.deb]`, assets in `assets/linux/`):

@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 russh-sftp.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 tracing.workspace = true
 
 [dev-dependencies]

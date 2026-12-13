@@ -20,6 +20,10 @@ Alacritty's `EventLoop` and PTY are not used: bytes come from SSH.
 
 ## Model (`termon-terminal`)
 
+`lib.rs` holds `Terminal` and its modes; `screen.rs` the render snapshot,
+`find.rs` search, `links.rs` link detection, and `keys.rs`, `mouse.rs`,
+`palette.rs` input encoding and colours.
+
 - `Terminal::new(GridSize, scrollback, Palette)`; scrollback defaults to
   10 000 lines, capped at 100 000.
 - `screen()` returns rows of styled `Run`s (resolved RGB colours, bold/italic/
@@ -81,34 +85,42 @@ Alacritty's `EventLoop` and PTY are not used: bytes come from SSH.
 
 ## Completion menu
 
-`termon-suggest` (pure, GPUI-free) ranks completions; the view decides when
-to show them. Nothing is installed or run on the server.
+The engine is `termon-suggest` (pure, GPUI-free); the view decides when to
+show its answers. Nothing is installed on the server. The full design (specs,
+providers, fetching, quoting, keys) is in [COMPLETION.md](COMPLETION.md).
 
 - **Prompt detection:** the shell's line editor turns bracketed paste on at a
-  prompt and off while a command runs (bash/readline, zsh/zle), so the menu
-  only appears with bracketed paste on, no alternate screen, and the view at
-  the bottom. It's never shown in vim/less or at password prompts.
+  prompt and off while a command runs (bash/readline, zsh/zle). So the menu
+  only appears with bracketed paste on, no alternate screen, and the view
+  at the bottom. It's never shown in vim or less, or at password prompts.
 - **Where input starts:** the cursor position when the shell draws its prompt
   (after Enter/Ctrl+C, from output). On the first prompt it's the cursor at
-  the first key. Input is the prompt row's text from there to the cursor,
-  and only when nothing follows the cursor. Commands spanning rows get no menu.
-- **Suggestions** only extend the input:
-  - history lines (this host first, then by uses and recency);
-  - common commands, then subcommands (`git`, `docker`/`docker compose`,
-    `systemctl`, `apt`, `kubectl`…; `sudo` is skipped over);
-  - words on screen for arguments (inside a path, the part after the last `/`).
-  At most 8.
-- **Keys:** the first item is highlighted. **Tab** or **→** types the rest of
-  it. **↑/↓** choose, after which **Enter** types it and runs the line.
-  **Esc** closes the menu until the input changes. With no menu, Tab and
-  Shift+Tab go to the shell (bound in the `Terminal` key context, since GPUI
-  Kit otherwise moves focus on Tab).
+  the first key. Input is the prompt row's text from there to the cursor;
+  text after the cursor counts too (up to a zsh right-hand prompt, cut at a
+  4-space gap), and the menu stays closed with the cursor inside a word.
+- **Long commands:** a command that wraps onto more rows is followed along
+  the terminal's soft-wrap flags. The anchor keeps the prompt's own text,
+  not a screen row, so it holds as the screen scrolls; input counts only
+  while the cursor's line still starts with that prompt (a `> `
+  continuation row doesn't).
+- **Shell marks:** `marks.rs` picks OSC 7 (folder) and OSC 133 A/B/C/D
+  (prompt, input, command, status) out of the output stream, across chunk
+  boundaries; the emulator itself ignores them. Each becomes
+  `Effect::Shell` with the cursor position where it ended. A body is capped
+  at 4 KiB; folders with control characters are dropped, and a shell name
+  must be alphanumeric (at most 16 characters). `Terminal::remove_lines_above`
+  deletes rows above the cursor locally; it scrubs the integration hook's echo.
+- **Keys:** Tab types the highlighted item, → or End types the grey hint, and
+  ↑/↓ (PgUp/PgDn) move the highlight, after which Enter types the item and
+  runs the line. Esc closes the menu until the input changes. With no menu,
+  Tab and Shift+Tab go to the shell (bound in the `Terminal` key context,
+  since GPUI Kit otherwise moves focus on Tab).
 - **History:** a command is read from the screen at the line break after
-  Enter, so it includes everything the shell echoed. Commands starting with a
-  space, or that look like they carry a secret, aren't saved
-  (`should_record`). Storage is `command_history` (migration 4), 500 per host,
-  deleted with the host. Settings → Terminal turns suggestions off (and stops
-  saving) and clears history.
+  Enter, so it includes everything the shell echoed. Commands starting with
+  a space, or that look like they carry a secret, aren't saved
+  (`should_record`). Storage is `command_history` (migration 4), 500 per
+  host, deleted with the host. Settings → Terminal turns suggestions off
+  (and stops saving), turns shell integration on, and clears history.
 
 ## Not yet
 
@@ -139,8 +151,8 @@ tab reconnects with its scrollback and accepts typing again.
 `the_completion_menu_completes_with_tab_and_learns_commands` completes a command
 and subcommand with Tab, records the command at Enter, offers it from history,
 closes on Esc, runs a chosen item with ↓/Enter, and sends Tab to the shell with
-no menu. `termon-suggest` has 6 unit tests (ranking, subcommands, screen
-words, limits, secret filtering, right prompt).
+no menu. `termon-suggest` and the prompt have their own tests; see
+[COMPLETION.md](COMPLETION.md#tests).
 `a_server_outage_keeps_the_tab_and_offers_reconnect_now` takes the server down,
 checks the retry bar, types while down, brings it back, and checks "Reconnect
 now" works and the offline keys were never sent. Manually checked against Ubuntu 24.04:

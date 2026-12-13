@@ -4,11 +4,11 @@ use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
-use termon_platform::restrict_to_owner;
+use termon_platform::{restrict_to_owner, sqlite_companions};
 
 use crate::{
-    HistoryRepository, HostRepository, KeyRepository, KnownHostRepository, LayoutRepository,
-    SettingsRepository, SnippetRepository, error::Result,
+    FleetRepository, HistoryRepository, HostRepository, KeyRepository, KnownHostRepository,
+    LayoutRepository, SettingsRepository, SnippetRepository, error::Result,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -40,10 +40,8 @@ impl Database {
         MIGRATOR.run(&pool).await?;
 
         // SQLite creates files with the process umask; keep them private.
-        for suffix in ["", "-wal", "-shm"] {
-            let mut file = path.as_os_str().to_owned();
-            file.push(suffix);
-            restrict_to_owner(Path::new(&file), false)?;
+        for file in sqlite_companions(path) {
+            restrict_to_owner(&file, false)?;
         }
         tracing::info!(path = %path.display(), "database opened");
         Ok(Self { pool })
@@ -87,6 +85,10 @@ impl Database {
 
     pub fn sync(&self) -> crate::SyncRepository {
         crate::SyncRepository::new(self.pool.clone())
+    }
+
+    pub fn fleet(&self) -> FleetRepository {
+        FleetRepository::new(self.pool.clone())
     }
 
     pub fn settings(&self) -> SettingsRepository {

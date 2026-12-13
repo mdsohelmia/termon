@@ -2,7 +2,8 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
 use termon_core::{CoreError, KeyImport, KeyService};
 use termon_keys::{KeyId, SshKey};
 
-use crate::hosts::{HostStore, LoadState};
+use crate::hosts::HostStore;
+use crate::store::LoadState;
 
 /// The saved SSH keys (public metadata only), shared by every view.
 pub(crate) struct KeyStore {
@@ -116,7 +117,7 @@ impl KeyStore {
             this.update(cx, |store, cx| {
                 store.keys.retain(|key| key.id != id);
                 cx.notify();
-                HostStore::global(cx).update(cx, |hosts, cx| hosts.refresh(cx));
+                HostStore::global(cx).update(cx, |hosts, cx| hosts.reload(cx));
             })
             .ok();
             Ok(())

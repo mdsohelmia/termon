@@ -1,0 +1,21 @@
+{
+  "name": "journalctl",
+  "description": "Read the systemd journal",
+  "options": [
+    { "name": ["-u", "--unit"], "description": "Messages of a unit", "args": { "name": "unit", "generators": ["systemd-units"] }, "repeatable": true },
+    { "name": ["-f", "--follow"], "description": "Follow new messages" },
+    { "name": ["-n", "--lines"], "description": "Lines from the end", "args": { "name": "lines" } },
+    { "name": ["-e", "--pager-end"], "description": "Jump to the end" },
+    { "name": ["-x", "--catalog"], "description": "Explain messages" },
+    { "name": ["-b", "--boot"], "description": "This boot (or another)" },
+    { "name": ["-S", "--since"], "description": "After a time", "args": { "name": "time", "suggestions": ["today", "yesterday", "1 hour ago"] } },
+    { "name": ["-U", "--until"], "description": "Before a time", "args": { "name": "time" } },
+    { "name": ["-p", "--priority"], "description": "At or above a priority", "args": { "name": "priority", "suggestions": ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"] } },
+    { "name": ["-k", "--dmesg"], "description": "Kernel messages" },
+    { "name": ["-o", "--output"], "description": "Output format", "args": { "name": "format", "suggestions": ["short", "short-iso", "verbose", "json", "json-pretty", "cat"] } },
+    { "name": "--no-pager", "description": "Don't page output" },
+    { "name": "--disk-usage", "description": "Journal size on disk" },
+    { "name": "--vacuum-time", "description": "Delete older entries", "args": { "name": "time" } }
+  ],
+  "args": []
+}

@@ -1,0 +1,26 @@
+{
+  "name": "kubectl",
+  "description": "Kubernetes",
+  "options": [
+    { "name": ["-n", "--namespace"], "description": "Namespace", "args": { "name": "namespace" }, "persistent": true },
+    { "name": "--context", "description": "Kubeconfig context", "args": { "name": "context" }, "persistent": true },
+    { "name": ["-A", "--all-namespaces"], "description": "Every namespace", "persistent": true },
+    { "name": ["-o", "--output"], "description": "Output format", "args": { "name": "format", "suggestions": ["wide", "yaml", "json", "name"] }, "persistent": true }
+  ],
+  "subcommands": [
+    { "name": "get", "description": "List resources", "options": [{ "name": ["-w", "--watch"], "description": "Watch" }, { "name": ["-l", "--selector"], "description": "Label selector", "args": { "name": "selector" } }], "args": [{ "name": "type", "suggestions": ["pods", "deployments", "services", "nodes", "namespaces", "ingress", "configmaps", "secrets", "jobs", "cronjobs", "statefulsets", "daemonsets", "events", "all"] }, { "name": "name", "optional": true, "variadic": true }] },
+    { "name": "describe", "description": "Show details", "args": [{ "name": "type", "suggestions": ["pods", "deployments", "services", "nodes", "ingress"] }, { "name": "name", "optional": true }] },
+    { "name": "logs", "description": "A container's output", "options": [{ "name": ["-f", "--follow"], "description": "Follow" }, { "name": "--tail", "description": "Lines from the end", "args": { "name": "lines" } }, { "name": ["-c", "--container"], "description": "This container", "args": { "name": "container" } }, { "name": ["-p", "--previous"], "description": "The previous instance" }], "args": { "name": "pod" } },
+    { "name": "exec", "description": "Run a command in a container", "options": [{ "name": ["-i", "--stdin"], "description": "Pass stdin" }, { "name": ["-t", "--tty"], "description": "Allocate a TTY" }, { "name": ["-c", "--container"], "description": "This container", "args": { "name": "container" } }], "args": [{ "name": "pod" }, { "name": "command", "command": true, "optional": true }] },
+    { "name": "apply", "description": "Apply a configuration", "options": [{ "name": ["-f", "--filename"], "description": "File or folder", "args": { "name": "file", "template": "files" } }, { "name": ["-k", "--kustomize"], "description": "Kustomization folder", "args": { "name": "dir", "template": "folders" } }], "args": [] },
+    { "name": "delete", "description": "Delete resources", "options": [{ "name": ["-f", "--filename"], "description": "File", "args": { "name": "file", "template": "files" } }], "args": { "name": "resource", "variadic": true, "optional": true } },
+    { "name": "create", "description": "Create a resource", "args": { "name": "resource", "variadic": true } },
+    { "name": "edit", "description": "Edit a resource", "args": { "name": "resource", "variadic": true } },
+    { "name": "port-forward", "description": "Forward local ports", "args": [{ "name": "resource" }, { "name": "ports", "variadic": true }] },
+    { "name": "rollout", "description": "Manage rollouts", "subcommands": [{ "name": "status", "description": "Rollout status" }, { "name": "restart", "description": "Restart a rollout" }, { "name": "undo", "description": "Roll back" }, { "name": "history", "description": "Revisions" }], "args": [] },
+    { "name": "scale", "description": "Change replica count", "options": [{ "name": "--replicas", "description": "Replica count", "args": { "name": "n" } }], "args": { "name": "resource" } },
+    { "name": "top", "description": "Resource use", "subcommands": [{ "name": "pods", "description": "Per pod" }, { "name": "nodes", "description": "Per node" }], "args": [] },
+    { "name": "config", "description": "Kubeconfig", "subcommands": [{ "name": "get-contexts", "description": "List contexts", "args": [] }, { "name": "use-context", "description": "Switch context", "args": { "name": "context" } }, { "name": "current-context", "description": "The current context", "args": [] }, { "name": "view", "description": "Show the config", "args": [] }], "args": [] }
+  ],
+  "args": []
+}

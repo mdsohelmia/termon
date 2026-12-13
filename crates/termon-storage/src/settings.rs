@@ -6,6 +6,9 @@ use crate::{
     sql,
 };
 
+/// The `settings` row holding the settings document. Never change it.
+const SETTINGS_KEY: &str = "app";
+
 /// Loads and saves the application [`Settings`] document.
 #[derive(Clone, Debug)]
 pub struct SettingsRepository {
@@ -23,7 +26,7 @@ impl SettingsRepository {
     /// rather than preventing the application from starting.
     pub async fn load(&self) -> Result<Settings> {
         let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-            .bind(Settings::STORAGE_KEY)
+            .bind(SETTINGS_KEY)
             .fetch_optional(&self.pool)
             .await?;
         Ok(match value {
@@ -46,7 +49,7 @@ impl SettingsRepository {
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         )
-        .bind(Settings::STORAGE_KEY)
+        .bind(SETTINGS_KEY)
         .bind(json)
         .bind(sql::format_time(sql::now())?)
         .execute(&self.pool)

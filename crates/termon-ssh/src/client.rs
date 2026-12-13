@@ -111,14 +111,17 @@ pub async fn connect(
         prefer_host_key,
     } = spec;
     if user.is_empty() {
-        return Err(SshError::AuthFailed { tried: Vec::new() });
+        return Err(SshError::NoUsername);
     }
 
+    let started = Instant::now();
     stage(&events, Stage::Resolving).await;
     let addrs = resolve(&host, port, connect_timeout).await?;
+    let resolved = started.elapsed();
 
     stage(&events, Stage::Connecting).await;
     let stream = tcp_connect(&host, &addrs, connect_timeout).await?;
+    let tcp = started.elapsed();
 
     stage(&events, Stage::Handshake).await;
     let (paused_tx, paused_rx) = watch::channel(false);
@@ -145,9 +148,17 @@ pub async fn connect(
     )
     .await?;
 
+    let handshaken = started.elapsed();
     stage(&events, Stage::Authenticating).await;
     authenticate(&mut handle, &user, &host, auth, &events).await?;
-    debug!(%host, port, "authenticated");
+    // Includes time spent on questions (host key, password) the user answered.
+    tracing::info!(
+        resolve_ms = resolved.as_millis() as u64,
+        tcp_ms = (tcp - resolved).as_millis() as u64,
+        handshake_ms = (handshaken - tcp).as_millis() as u64,
+        auth_ms = (started.elapsed() - handshaken).as_millis() as u64,
+        "ssh connected"
+    );
     Ok(Connection::new(handle, forward_agent.is_some()))
 }
 
@@ -481,16 +492,25 @@ async fn authenticate(
     Err(SshError::AuthFailed { tried })
 }
 
+/// Sends the question `ask` builds around a reply sender and waits for the
+/// answer. A dropped question or no answer cancels.
+async fn ask<T>(
+    events: &mpsc::Sender<Event>,
+    question: impl FnOnce(oneshot::Sender<Option<T>>) -> Event,
+) -> Result<T, SshError> {
+    let (reply, answer) = oneshot::channel();
+    events
+        .send(question(reply))
+        .await
+        .map_err(|_| SshError::Cancelled)?;
+    answer.await.ok().flatten().ok_or(SshError::Cancelled)
+}
+
 async fn ask_secret(
     events: &mpsc::Sender<Event>,
     request: SecretRequest,
 ) -> Result<Secret, SshError> {
-    let (reply, answer) = oneshot::channel();
-    events
-        .send(Event::Secret { request, reply })
-        .await
-        .map_err(|_| SshError::Cancelled)?;
-    answer.await.ok().flatten().ok_or(SshError::Cancelled)
+    ask(events, |reply| Event::Secret { request, reply }).await
 }
 
 async fn password(
@@ -536,55 +556,48 @@ async fn password(
 }
 
 /// Parses the key, asking for the passphrase (again) while it is wrong.
+/// A saved passphrase counts as the first try.
 async fn decode_key(
     name: &str,
     pem: &Secret,
     mut passphrase: Option<Secret>,
     events: &mpsc::Sender<Event>,
 ) -> Result<PrivateKey, SshError> {
-    let key = match PrivateKey::from_openssh(pem.expose()) {
-        Ok(key) => key,
+    let openssh = PrivateKey::from_openssh(pem.expose()).ok();
+    // `Err(None)`: the passphrase is missing or wrong.
+    let open = |passphrase: Option<&Secret>| match &openssh {
+        Some(key) if !key.is_encrypted() => Ok(key.clone()),
+        Some(key) => passphrase
+            .and_then(|secret| key.decrypt(secret.expose().as_bytes()).ok())
+            .ok_or(None),
         // Legacy PEM / PKCS#8, which russh decodes (decrypting with the
         // passphrase if given).
-        Err(_) => {
-            for attempt in 0..MAX_SECRET_ATTEMPTS {
-                match russh::keys::decode_secret_key(
-                    pem.expose(),
-                    passphrase.as_ref().map(Secret::expose),
-                ) {
-                    Ok(key) => return Ok(key),
-                    Err(russh::keys::Error::KeyIsEncrypted) => {}
-                    Err(e) if passphrase.is_none() => return Err(SshError::Key(e.to_string())),
-                    Err(_) => {}
-                }
-                let request = SecretRequest::Passphrase {
-                    key_name: name.into(),
-                    retry: attempt > 0 || passphrase.is_some(),
-                };
-                passphrase = Some(ask_secret(events, request).await?);
+        None => {
+            match russh::keys::decode_secret_key(pem.expose(), passphrase.map(Secret::expose)) {
+                Ok(key) => Ok(key),
+                Err(russh::keys::Error::KeyIsEncrypted) => Err(None),
+                Err(e) if passphrase.is_none() => Err(Some(SshError::Key(e.to_string()))),
+                Err(_) => Err(None),
             }
-            return Err(SshError::Key("wrong passphrase".into()));
         }
     };
-    if !key.is_encrypted() {
-        return Ok(key);
-    }
-    for attempt in 0..MAX_SECRET_ATTEMPTS {
-        let secret = match passphrase.take() {
-            Some(secret) => secret,
-            None => {
-                let request = SecretRequest::Passphrase {
-                    key_name: name.into(),
-                    retry: attempt > 0,
-                };
-                ask_secret(events, request).await?
-            }
-        };
-        if let Ok(decrypted) = key.decrypt(secret.expose().as_bytes()) {
-            return Ok(decrypted);
+    let mut tried = 0;
+    loop {
+        match open(passphrase.as_ref()) {
+            Ok(key) => return Ok(key),
+            Err(Some(error)) => return Err(error),
+            Err(None) => {}
         }
+        tried += usize::from(passphrase.is_some());
+        if tried == MAX_SECRET_ATTEMPTS {
+            return Err(SshError::Key("wrong passphrase".into()));
+        }
+        let request = SecretRequest::Passphrase {
+            key_name: name.into(),
+            retry: passphrase.is_some(),
+        };
+        passphrase = Some(ask_secret(events, request).await?);
     }
-    Err(SshError::Key("wrong passphrase".into()))
 }
 
 async fn public_key(
@@ -675,17 +688,13 @@ async fn challenge(
                             echo: p.echo,
                         })
                         .collect();
-                    let (reply, answer) = oneshot::channel();
-                    events
-                        .send(Event::Challenge {
-                            name,
-                            instructions,
-                            fields,
-                            reply,
-                        })
-                        .await
-                        .map_err(|_| SshError::Cancelled)?;
-                    let secrets = answer.await.ok().flatten().ok_or(SshError::Cancelled)?;
+                    let secrets = ask(events, |reply| Event::Challenge {
+                        name,
+                        instructions,
+                        fields,
+                        reply,
+                    })
+                    .await?;
                     secrets.iter().map(|s| s.expose().to_owned()).collect()
                 };
                 response = handle

@@ -1,5 +1,6 @@
 //! Conversions between domain values and their SQLite text representations.
 
+use sqlx::sqlite::SqliteQueryResult;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -24,4 +25,18 @@ pub(crate) fn parse_time(value: &str) -> Result<OffsetDateTime> {
 
 pub(crate) fn parse_uuid(value: &str) -> Result<Uuid> {
     Uuid::parse_str(value).map_err(|error| StorageError::Corrupt(format!("id {value:?}: {error}")))
+}
+
+/// Fails with [`StorageError::NotFound`] when a statement matched no rows.
+pub(crate) fn affected(result: SqliteQueryResult, what: &'static str) -> Result<()> {
+    if result.rows_affected() == 0 {
+        Err(StorageError::NotFound(what))
+    } else {
+        Ok(())
+    }
+}
+
+/// The statement broke a `UNIQUE` index (or primary key).
+pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(error) if error.is_unique_violation())
 }

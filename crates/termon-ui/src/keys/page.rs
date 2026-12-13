@@ -10,7 +10,6 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
-    spinner::Spinner,
     tag::Tag,
     v_flex,
 };
@@ -25,7 +24,9 @@ use super::{
     confirm_delete_key, copy_public_key, hosts_using, open_generate_dialog, open_import_sheet,
     store::KeyStore,
 };
-use crate::hosts::{HostStore, LoadState};
+use crate::feedback::load_state_view;
+use crate::hosts::HostStore;
+use crate::theme::colors::colors;
 
 pub(crate) fn key_element_id(prefix: &str, id: KeyId) -> ElementId {
     SharedString::from(format!("{prefix}-{id}")).into()
@@ -42,7 +43,9 @@ pub(crate) struct KeysPage {
 impl KeysPage {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = KeyStore::global(cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a key"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search keys by name, type or fingerprint")
+        });
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             // Host counts per key change as hosts are edited.
@@ -83,14 +86,14 @@ impl KeysPage {
             .py_3()
             .gap_2()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(colors(cx).border)
             .child(
                 div().flex_1().child(
                     Input::new(&self.search)
                         .id("key-search")
                         .prefix(Icon::new(IconName::Search).small())
                         .cleanable(true)
-                        .aria_label("Find a key"),
+                        .aria_label("Search keys"),
                 ),
             )
             .child(
@@ -116,7 +119,8 @@ impl KeysPage {
 
     fn key_row(&self, key: &SshKey, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (border, hover, muted) = (theme.border, theme.secondary, theme.muted_foreground);
+        let border = colors(cx).border;
+        let (hover, muted) = (theme.secondary, theme.muted_foreground);
         let id = key.id;
         let used = hosts_using(id, cx);
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
@@ -228,7 +232,25 @@ impl KeysPage {
         div().child(row).context_menu(menu).into_any_element()
     }
 
-    fn render_empty(&self, searching: bool) -> AnyElement {
+    /// Empties the search box and shows everything again.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.query.clear();
+        cx.notify();
+    }
+
+    fn clear_search_button(page: gpui_kit::WeakEntity<Self>) -> Button {
+        Button::new("empty-clear-search")
+            .outline()
+            .icon(IconName::Close)
+            .label("Clear search")
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| page.clear_search(window, cx));
+            })
+    }
+
+    fn render_empty(&self, searching: bool, page: gpui_kit::WeakEntity<Self>) -> AnyElement {
         let (title, description) = if searching {
             (
                 "No matching keys",
@@ -254,6 +276,9 @@ impl KeysPage {
                     .title(EmptyTitle::new().child(title))
                     .description(EmptyDescription::new().child(description)),
             )
+            .when(searching, |this| {
+                this.content(EmptyContent::new().child(Self::clear_search_button(page)))
+            })
             .when(!searching, |this| {
                 this.content(
                     EmptyContent::new().child(
@@ -261,6 +286,7 @@ impl KeysPage {
                             .gap_2()
                             .child(
                                 Button::new("empty-import-key")
+                                    .primary()
                                     .icon(IconName::Plus)
                                     .label("Import key…")
                                     .on_click(|_, window, cx| open_import_sheet(window, cx)),
@@ -268,6 +294,7 @@ impl KeysPage {
                             .child(
                                 Button::new("empty-generate-key")
                                     .outline()
+                                    .icon(gpui_kit::assets::IconName::KeyRound)
                                     .label("Generate key…")
                                     .on_click(|_, window, cx| open_generate_dialog(window, cx)),
                             ),
@@ -280,41 +307,32 @@ impl KeysPage {
 
 impl Render for KeysPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = cx.entity().downgrade();
         let store = self.store.read(cx);
-        let body: AnyElement = match store.state().clone() {
-            LoadState::Loading => h_flex()
-                .p_6()
-                .justify_center()
-                .child(Spinner::new())
-                .into_any_element(),
-            LoadState::Failed(error) => div()
-                .p_6()
-                .text_color(cx.theme().danger)
-                .child(SharedString::from(format!("Couldn’t load keys. {error}")))
-                .into_any_element(),
-            LoadState::Ready => {
-                let keys: Vec<SshKey> = store
-                    .keys()
-                    .iter()
-                    .filter(|key| self.matches(key))
-                    .cloned()
-                    .collect();
-                if keys.is_empty() {
-                    self.render_empty(!self.query.trim().is_empty())
-                } else {
-                    let count = keys.len();
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("KEYS · {count}")),
-                        )
-                        .children(keys.iter().map(|key| self.key_row(key, cx)))
-                        .into_any_element()
-                }
+        let body: AnyElement = if let Some(view) = load_state_view(store.state(), "keys", cx) {
+            view
+        } else {
+            let keys: Vec<SshKey> = store
+                .keys()
+                .iter()
+                .filter(|key| self.matches(key))
+                .cloned()
+                .collect();
+            if keys.is_empty() {
+                self.render_empty(!self.query.trim().is_empty(), page)
+            } else {
+                let count = keys.len();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("KEYS · {count}")),
+                    )
+                    .children(keys.iter().map(|key| self.key_row(key, cx)))
+                    .into_any_element()
             }
         };
         v_flex()
