@@ -75,6 +75,22 @@ pub(crate) fn init(cx: &mut App) {
     for context in [crate::sessions::TERMINAL_CONTEXT, AGENT_CONTEXT] {
         cx.bind_keys([KeyBinding::new(key, ToggleAgent, Some(context))]);
     }
+    // Debug builds bind GPUI Kit's inspector to Ctrl+Shift+I outside macOS,
+    // in no context, which outranks the agent's key inside the panel (its
+    // message box): the inspector opened instead of the panel closing.
+    #[cfg(debug_assertions)]
+    if !cfg!(target_os = "macos") {
+        use gpui_kit::Action as _;
+        use gpui_kit::component::ToggleInspector;
+        cx.bind_keys([
+            KeyBinding::new(
+                "ctrl-shift-i",
+                gpui_kit::Unbind(ToggleInspector.name().into()),
+                None,
+            ),
+            KeyBinding::new("ctrl-alt-shift-i", ToggleInspector, None),
+        ]);
+    }
     let mac = cfg!(target_os = "macos");
     let ctx = Some(AGENT_CONTEXT);
     cx.bind_keys([
