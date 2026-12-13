@@ -634,18 +634,35 @@ fn key_for(window: &mut gpui_kit::Window, action: &dyn gpui_kit::Action, cx: &mu
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     // As dispatch does: of the bindings for the keys, in precedence order
-    // (disabled ones left out), the first one handled along the focus path
-    // runs. GPUI's `highest_precedence_binding_for_action` only looks at the
-    // first, handled or not.
+    // (disabled ones left out), each handled along the focus path runs in
+    // turn until one doesn't pass the key on. GPUI's
+    // `highest_precedence_binding_for_action` only looks at the first,
+    // handled or not.
+    let reaches = |binding: &&gpui_kit::KeyBinding, first: bool| {
+        let (matches, _) = keymap.bindings_for_input(binding.keystrokes(), &stack);
+        let mut handled = matches
+            .iter()
+            .filter(|m| window.is_action_available(m.action(), cx));
+        if first {
+            // Nothing handled ranks above it.
+            handled
+                .next()
+                .is_some_and(|m| m.action().partial_eq(action))
+        } else {
+            // Ranked below a handler that may pass the key on (an input's
+            // Redo with nothing to redo).
+            handled.any(|m| m.action().partial_eq(action))
+        }
+    };
     let binding = keymap
         .bindings_for_action(action)
         .rev()
-        .find(|binding| {
-            let (matches, _) = keymap.bindings_for_input(binding.keystrokes(), &stack);
-            matches
-                .iter()
-                .find(|m| window.is_action_available(m.action(), cx))
-                .is_some_and(|m| m.action().partial_eq(action))
+        .find(|binding| reaches(binding, true))
+        .or_else(|| {
+            keymap
+                .bindings_for_action(action)
+                .rev()
+                .find(|binding| reaches(binding, false))
         })
         .unwrap_or_else(|| panic!("no key runs {} with focus in {stack:?}", action.name()));
     let keys: Vec<String> = binding
