@@ -551,6 +551,7 @@ impl AgentPanel {
             }
         }
         self.options_done.clear();
+        self.thread.clear_options();
         self.session_provider = None;
         self.session_scope = None;
         self.fleet_servers = None;
@@ -603,6 +604,7 @@ impl AgentPanel {
     /// other rights than the host now has, ends. The next message starts
     /// one under the new settings.
     fn follow_settings(&mut self, cx: &mut Context<Self>) {
+        self.follow_agent(cx);
         // The fleet's levels apply from the next command on.
         if let Some(servers) = &self.fleet_servers {
             let settings = agent_settings(cx);
@@ -1037,7 +1039,17 @@ impl AgentPanel {
             _ => None,
         };
         let options = matches!(event, AgentEvent::Options(_));
+        let sign_in = match &event {
+            AgentEvent::TurnEnded(Err(error)) if about_sign_in(error) => {
+                let provider = self.session_provider.unwrap_or(self.provider);
+                Some(termon_agent::profile(termon_core::provider_of(provider)).sign_in)
+            }
+            _ => None,
+        };
         let changed = self.thread.apply(event);
+        if let Some(hint) = sign_in {
+            self.thread.notice(hint);
+        }
         if options {
             let kept = to_saved(self.thread.options());
             let provider = self.provider();
@@ -1424,6 +1436,35 @@ impl AgentPanel {
         self.provider
     }
 
+    /// The panel's agent may no longer be offered or allowed (its command
+    /// changed, or it was removed): Claude Code runs instead.
+    fn follow_agent(&mut self, cx: &mut Context<Self>) {
+        let settings = agent_settings(cx);
+        let fleet = self.host().is_none();
+        let allowed = (self.provider != AgentProvider::Custom || custom_trusted(&settings))
+            && offered(&settings, fleet).contains(&self.provider);
+        if allowed {
+            return;
+        }
+        self.provider = AgentProvider::Claude;
+        if self
+            .session_provider
+            .is_some_and(|p| p != AgentProvider::Claude)
+            && !self.phase.busy()
+            && !self.plan_running()
+        {
+            self.end_session();
+            if self.thread.is_empty() {
+                self.warm(cx);
+            } else {
+                self.thread.notice(
+                    "That agent changed in Settings: your next message starts a new thread \
+                     with Claude Code.",
+                );
+            }
+        }
+    }
+
     /// Picks the agent for the next thread. The user's own agent asks once
     /// per command, since Termon can't switch off its own tools.
     fn pick_provider(
@@ -1432,7 +1473,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if provider == self.provider || self.phase.busy() {
+        if provider == self.provider || self.phase.busy() || self.plan_running() {
             return;
         }
         let settings = agent_settings(cx);

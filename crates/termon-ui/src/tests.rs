@@ -4230,6 +4230,8 @@ async fn switching_agent_starts_a_new_thread(cx: &mut TestAppContext) {
         cx.update(|cx| panel.read(cx).provider_for_test()),
         AgentProvider::Custom
     );
+    // Claude's menus went with its session: nothing to pick for Mine yet.
+    assert!(cx.update(|cx| panel.read(cx).header_state().1).is_empty());
     let transcript = cx.update(|cx| agent_transcript(&workspace, cx));
     assert!(
         transcript
@@ -4316,6 +4318,50 @@ async fn a_custom_agent_asks_once(cx: &mut TestAppContext) {
     assert_eq!(provider(cx), AgentProvider::Claude);
     pick_label(cx, handle, "agent-provider", "Mine");
     assert_eq!(provider(cx), AgentProvider::Custom);
+}
+
+#[gpui_kit::test]
+async fn a_changed_command_asks_again(cx: &mut TestAppContext) {
+    use termon_settings::AgentProvider;
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    set_agent(cx, handle, mine(true));
+    let panel = open_tab_agent(cx, handle, &workspace).await;
+    pick_label(cx, handle, "agent-provider", "Mine");
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).provider_for_test()),
+        AgentProvider::Custom
+    );
+    // Another command was never allowed: Claude Code runs until it is.
+    set_agent(cx, handle, |s| s.agent.custom.command = "/opt/other".into());
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).provider_for_test()),
+        AgentProvider::Claude
+    );
+    assert_ne!(
+        cx.update(|cx| panel.read(cx).session_provider_for_test()),
+        Some(AgentProvider::Custom)
+    );
+}
+
+#[gpui_kit::test]
+async fn a_sign_in_error_mid_thread_gets_the_hint(cx: &mut TestAppContext) {
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    let panel = open_tab_agent(cx, handle, &workspace).await;
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_for_test(
+                termon_agent::AgentEvent::TurnEnded(Err("Authentication required".into())),
+                cx,
+            )
+        })
+    });
+    let transcript = cx.update(|cx| agent_transcript(&workspace, cx)).join("\n");
+    assert!(
+        transcript.contains("Run `claude` in a terminal"),
+        "{transcript}"
+    );
 }
 
 #[gpui_kit::test]
