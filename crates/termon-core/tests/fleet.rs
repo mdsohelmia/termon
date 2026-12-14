@@ -583,3 +583,60 @@ fn a_health_check_refuses_changes_and_plans_on_an_autonomous_host() {
     );
     assert!(asks.try_recv().is_err(), "nothing was asked");
 }
+
+#[test]
+fn bypass_lifts_only_ask_hosts() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let core = AppCore::start_in_memory().unwrap();
+    let ask = add_tagged(&core, "ask-01", "a");
+    let read = add_tagged(&core, "read-01", "r");
+    let off = add_tagged(&core, "off-01", "o");
+    let mut levels = termon_agent::Levels::default();
+    levels.hosts.insert(read.to_string(), Level::ReadOnly);
+    levels.hosts.insert(off.to_string(), Level::Off);
+    let rules = termon_core::FleetRules {
+        levels,
+        ..Default::default()
+    };
+    let servers = core
+        .agent()
+        .fleet_servers(rules.clone(), Target::All, JobKind::Chat);
+    let fleet: Arc<dyn FleetBackend> = Arc::new(servers.clone());
+    let levels = |fleet: &Arc<dyn FleetBackend>| -> Vec<(String, Level)> {
+        let mut hosts: Vec<_> = rt
+            .block_on(fleet.resolve(Target::All))
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.name, h.level))
+            .collect();
+        hosts.sort();
+        hosts
+    };
+    let before = vec![
+        ("ask-01".to_owned(), Level::Ask),
+        ("read-01".to_owned(), Level::ReadOnly),
+    ];
+    assert_eq!(levels(&fleet), before);
+    assert!(!servers.bypass());
+    servers.set_bypass(true);
+    assert!(servers.bypass());
+    assert_eq!(
+        levels(&fleet),
+        [
+            ("ask-01".to_owned(), Level::Autonomous),
+            ("read-01".to_owned(), Level::ReadOnly),
+        ],
+        "only Ask is lifted; Off stays out"
+    );
+    servers.set_bypass(false);
+    assert_eq!(levels(&fleet), before);
+
+    // A health check stays read-only under bypass.
+    let health = core
+        .agent()
+        .fleet_servers(rules, Target::All, JobKind::Health);
+    health.set_bypass(true);
+    let health: Arc<dyn FleetBackend> = Arc::new(health);
+    assert!(levels(&health).iter().all(|(_, l)| *l == Level::ReadOnly));
+    let _ = ask;
+}

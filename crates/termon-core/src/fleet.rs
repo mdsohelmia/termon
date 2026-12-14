@@ -95,6 +95,10 @@ pub struct FleetServers {
     /// the rules say (now or after [`set_rules`](Self::set_rules)), and
     /// plans are refused.
     read_only: bool,
+    /// Bypass permissions, for this thread: hosts at [`Level::Ask`] act as
+    /// [`Level::Autonomous`]. Off and Read-only stay as they are, and a
+    /// health check stays read-only.
+    bypass: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FleetServers {
@@ -121,7 +125,19 @@ impl FleetServers {
             scope,
             slots: Arc::default(),
             problems: Arc::default(),
+            bypass: Arc::default(),
         }
+    }
+
+    /// Turns Bypass permissions on or off for this thread, from the next
+    /// resolve, check and plan review on; commands already running finish.
+    pub fn set_bypass(&self, on: bool) {
+        self.bypass.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether Bypass permissions is on.
+    pub fn bypass(&self) -> bool {
+        self.bypass.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The thread's job, once it's stored; `None` if it couldn't be (its
@@ -328,6 +344,8 @@ impl FleetServers {
                     tags: info.tags.clone(),
                     level: if self.read_only {
                         level.min(Level::ReadOnly)
+                    } else if level == Level::Ask && self.bypass() {
+                        Level::Autonomous
                     } else {
                         level
                     },
