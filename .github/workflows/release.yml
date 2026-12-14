@@ -45,9 +45,12 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add ${{ matrix.target }}
+      # Reads the cache main keeps warm (release-cache.yml); a tag can't
+      # reuse what an earlier tag saved, so it saves nothing.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
+          save-if: false
       - run: cargo build --release --locked -p termon --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
@@ -91,6 +94,9 @@ jobs:
       - run: scripts/install-linux-deps.sh
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux
+          save-if: false
       - run: scripts/package-linux.sh all
       - uses: actions/upload-artifact@v7
         with:
