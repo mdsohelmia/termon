@@ -32,8 +32,8 @@ fn the_adapter_follows_settings_and_the_key_stays_in_the_keyring() {
     assert!(!block_on(agent.has_api_key()).unwrap());
 
     let settings = AgentSettings {
-        adapter_path: Some("/opt/claude-agent-acp".into()),
         claude_path: Some("/opt/bin/claude".into()),
+        adapter_paths: [("claude".to_owned(), "/opt/claude-agent-acp".to_owned())].into(),
         ..AgentSettings::default()
     };
     block_on(agent.set_api_key(Some("  sk-test  ".into()))).unwrap();

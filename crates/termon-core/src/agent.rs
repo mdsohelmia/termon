@@ -62,7 +62,7 @@ impl AgentService {
         self.core.run(async move {
             let path = std::env::var(ADAPTER_ENV)
                 .ok()
-                .or(settings.adapter_path)
+                .or(settings.adapter_paths.get("claude").cloned())
                 .filter(|p| !p.trim().is_empty());
             let config = match path {
                 Some(path) => AgentConfig::installed(path),

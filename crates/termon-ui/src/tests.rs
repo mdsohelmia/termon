@@ -5496,7 +5496,8 @@ async fn a_picked_model_and_effort_carry_to_the_next_thread(cx: &mut TestAppCont
     settle(cx, |cx| currents(cx) == want("sonnet", "low"));
     let saved = cx.update(|cx| {
         let agent = SettingsModel::global(cx).read(cx).settings().agent.clone();
-        (agent.model, agent.effort)
+        let claude = agent.choices_for(termon_settings::AgentProvider::Claude);
+        (claude.model, claude.effort)
     });
     assert_eq!(saved, (Some("sonnet".into()), Some("low".into())));
     // The menus are kept too, to show before the next start's session opens.
@@ -5505,8 +5506,8 @@ async fn a_picked_model_and_effort_carry_to_the_next_thread(cx: &mut TestAppCont
             .read(cx)
             .settings()
             .agent
+            .choices_for(termon_settings::AgentProvider::Claude)
             .last_options
-            .clone()
     });
     assert_eq!(kept.model.map(|m| m.choices.len()), Some(2));
     assert_eq!(kept.effort.map(|e| e.choices.len()), Some(3));

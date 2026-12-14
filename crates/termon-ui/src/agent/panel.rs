@@ -1029,9 +1029,13 @@ impl AgentPanel {
         let changed = self.thread.apply(event);
         if options {
             let kept = to_saved(self.thread.options());
-            if kept != agent_settings(cx).last_options {
+            let provider = self.provider();
+            if kept != agent_settings(cx).choices_for(provider).last_options {
                 SettingsModel::global(cx).update(cx, |model, cx| {
-                    model.update_in_background(move |s| s.agent.last_options = kept, cx)
+                    model.update_in_background(
+                        move |s| s.agent.choices_mut(provider).last_options = kept,
+                        cx,
+                    )
                 });
             }
             self.follow_preferences(cx);
@@ -1392,10 +1396,11 @@ impl AgentPanel {
         if let Some(control) = self.phase.control() {
             control.set_option(id, value.clone());
         }
+        let provider = self.provider();
         crate::settings::change(
             move |s| match kind {
-                OptionKind::Model => s.agent.model = Some(value),
-                OptionKind::Effort => s.agent.effort = Some(value),
+                OptionKind::Model => s.agent.choices_mut(provider).model = Some(value),
+                OptionKind::Effort => s.agent.choices_mut(provider).effort = Some(value),
             },
             window,
             cx,
@@ -1403,15 +1408,20 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Which agent this panel's threads run.
+    fn provider(&self) -> termon_settings::AgentProvider {
+        termon_settings::AgentProvider::Claude
+    }
+
     /// Asks the open session for the user's model and effort, one at a time.
     fn follow_preferences(&mut self, cx: &mut Context<Self>) {
         let Some(control) = self.phase.control() else {
             return;
         };
-        let settings = agent_settings(cx);
+        let choices = agent_settings(cx).choices_for(self.provider());
         let preferred = Preferred {
-            model: settings.model.as_deref(),
-            effort: settings.effort.as_deref(),
+            model: choices.model.as_deref(),
+            effort: choices.effort.as_deref(),
         };
         if let Some((id, value)) =
             next_change(self.thread.options(), preferred, &mut self.options_done)
@@ -2295,13 +2305,14 @@ impl AgentPanel {
         // Before a session says what it offers, the last ones seen show,
         // with the user's choice.
         let settings_now = agent_settings(cx);
-        let known = from_saved(&settings_now.last_options);
+        let choices_now = settings_now.choices_for(self.provider());
+        let known = from_saved(&choices_now.last_options);
         let options = shown(
             self.thread.options(),
             &known,
             Preferred {
-                model: settings_now.model.as_deref(),
-                effort: settings_now.effort.as_deref(),
+                model: choices_now.model.as_deref(),
+                effort: choices_now.effort.as_deref(),
             },
         );
         let option = |kind: OptionKind| options.iter().find(|o| o.kind == kind).cloned();

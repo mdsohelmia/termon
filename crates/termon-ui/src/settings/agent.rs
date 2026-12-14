@@ -114,7 +114,7 @@ impl AgentSection {
             })
         };
         let adapter = field(
-            agent.adapter_path,
+            agent.adapter_paths.get("claude").cloned(),
             format!(
                 "Empty: npx {}@{}",
                 termon_agent::ADAPTER_PACKAGE,
@@ -165,7 +165,14 @@ impl AgentSection {
             cx.subscribe_in(
                 &adapter,
                 window,
-                on_path(|s, path| s.agent.adapter_path = path),
+                on_path(|s, path| match path {
+                    Some(path) => {
+                        s.agent.adapter_paths.insert("claude".into(), path);
+                    }
+                    None => {
+                        s.agent.adapter_paths.remove("claude");
+                    }
+                }),
             ),
             cx.subscribe_in(
                 &claude,
