@@ -30,8 +30,8 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-# UI. GPUI Kit pins its own matching GPUI (`gpui-pre =0.3.16`); never depend on gpui directly.
-gpui-kit = { version = "=0.13.0" }
+# UI. GPUI Kit pins its own matching GPUI (official `gpui =0.3.0`); never depend on gpui directly.
+gpui-kit = { version = "=1.0.0" }
 
 # Async and storage
 tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "macros", "time"] }

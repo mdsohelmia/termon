@@ -253,18 +253,23 @@ Spec: [fleet scope picker](superpowers/specs/2026-12-14-fleet-scope-picker-desig
 - [x] Nothing in scope until the user picks (no silent `all`); sending is blocked with "Choose hosts first"
 - [x] The last choice is saved (`agent.fleet_scope`)
 
+## GPUI Kit 1.0 (done, 2026-12-14)
+
+- [x] `gpui-kit` `=0.13.0` → `=1.0.0`, which moves from `gpui-pre =0.3.16` to the official `gpui =0.3.0`. No code changes needed: Termon doesn't match `IconName` exhaustively and uses its own colour mixing, not `Colorize::mix`.
+- [x] Full suite and clippy `-D warnings` green; the app opened and was looked at in a window (scratch data).
+
 ## Risks
 
 | Risk | Mitigation |
 | --- | --- |
-| GPUI is pre-1.0; `gpui-pre` and GPUI Kit APIs churn between minors | Exact pins; UI integration tests on every upgrade; upgrade one minor at a time |
+| GPUI is pre-1.0 and re-exported by GPUI Kit; its API can change in GPUI Kit 1.x minors | Exact pins; UI integration tests on every upgrade; read each minor's "GPUI upgrade" notes; upgrade one minor at a time |
 | `alacritty_terminal` is built for Alacritty's PTY event loop | Use only `Term` + `vte` processor; own the loop; record-and-replay tests |
 | Terminal paint cost in GPUI | Canvas shapes one line per style run, relying on GPUI's frame-to-frame layout cache. Measured (release, 200×60): parsing 100–130 MB/s, a grid snapshot ~0.1 ms per frame. Side panels are cached views and long lists are virtualized, so they add little to a frame; damage-driven shaping is still open |
 | Tokio (russh, SQLx) vs GPUI executor | Already solved: core-owned runtime, `JoinHandle` futures (tested) |
 | Linux secret storage unavailable (headless, some Wayland sessions) | Prompt per use; never fall back to plaintext |
 | DockArea may not fit terminal split semantics | Phase 4 spike before committing |
 | Linux packaging (Wayland CSD, fonts, Vulkan) untested | Linux CI build in Phase 1 follow-up; manual X11 and Wayland runs before Phase 3 |
-| Visual regressions are not automated with 0.13.0 | Adopt GPUI Kit `driver` after upgrading; manual review meanwhile |
+| Visual regressions are not automated | Adopt GPUI Kit 1.0's `driver` feature; manual review meanwhile |
 
 ## Future scope
 

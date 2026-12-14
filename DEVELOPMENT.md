@@ -10,13 +10,17 @@
 
 | Dependency | Version | Notes |
 | --- | --- | --- |
-| `gpui-kit` | `=0.13.0` | Pins GPUI as `gpui-pre =0.3.16`. Never add `gpui` directly. |
+| `gpui-kit` | `=1.0.0` | Pins the official GPUI as `gpui =0.3.0`. Never add `gpui` directly. |
 | `sqlx` | `0.9.1` | `runtime-tokio`, `sqlite`, `migrate`, `macros`, `derive` |
 | `tokio` | `1.54` | The runtime is built by `termon-core` only; other crates use its types and tasks, never their own runtime (tests excepted) |
 
 `Cargo.lock` is committed. Upgrade GPUI Kit deliberately: read its release
-notes and re-run the UI tests. 0.13.0 has no `driver` feature (screenshot
-automation is on GPUI Kit `main`), so visual checks are manual for now.
+notes and re-run the UI tests. From 1.0 the Kit's own API follows semver;
+GPUI itself (re-exported as `gpui_kit::*`) changes only in 1.x minor
+releases, listed under "GPUI upgrade" in their notes, so keep the exact pin
+and read those notes before moving to 1.1. 1.0 has a `driver` feature for
+screenshot automation; Termon doesn't enable it yet, so visual checks are
+manual for now.
 
 ## Commands
 
@@ -103,8 +107,8 @@ GPUI's simulated clock.
 
 ## Rules
 
-- Before using a GPUI Kit API, read its source in `~/.cargo/registry/src/*/gpui-component-0.13.0`
-  or the stories in the GPUI Kit repository at tag `v0.13.0`. Do not guess.
+- Before using a GPUI Kit API, read its source in `~/.cargo/registry/src/*/gpui-component-1.0.0`
+  or the stories in the GPUI Kit repository at tag `v1.0.0`. Do not guess.
 - Follow [docs/UI_DESIGN_SYSTEM.md](docs/UI_DESIGN_SYSTEM.md).
 - SQL queries must be `&'static str` (SQLx 0.9 rejects dynamic SQL); share
   column lists with a `macro_rules!` + `concat!`, not `format!`.
