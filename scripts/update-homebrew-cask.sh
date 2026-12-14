@@ -10,9 +10,10 @@ version="$1"
 sha256="$2"
 tap="$3"
 
-case "$version" in
-    *[!0-9.]* | "") echo "bad version: $version" >&2; exit 2 ;;
-esac
+echo "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || {
+    echo "bad version: $version" >&2
+    exit 2
+}
 case "$sha256" in
     *[!0-9a-f]*) echo "bad sha256: $sha256" >&2; exit 2 ;;
 esac
@@ -37,6 +38,9 @@ cask "termon" do
   depends_on macos: :monterey
 
   app "Termon.app"
+
+  # Upgrades and uninstalls quit a running Termon first.
+  uninstall quit: "dev.termon.Termon"
 
   zap trash: [
     "~/Library/Application Support/dev.termon.Termon",

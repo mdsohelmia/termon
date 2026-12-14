@@ -4,6 +4,8 @@
 #   target: aarch64-apple-darwin, x86_64-apple-darwin, universal (both,
 #   joined with lipo), or empty for this Mac's own architecture.
 # Writes target/dist/Termon-<version>-macos-<arch>.dmg and its .sha256.
+# TERMON_PREBUILT=1 packages binaries already in target/<target>/release
+# instead of building them (CI builds each architecture in its own job).
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -13,6 +15,13 @@ dist="$root/target/dist"
 mkdir -p "$dist"
 
 build() {
+    if [ -n "${TERMON_PREBUILT:-}" ]; then
+        [ -x "target/$1/release/termon" ] || {
+            echo "missing prebuilt target/$1/release/termon" >&2
+            exit 2
+        }
+        return
+    fi
     rustup target add "$1" >/dev/null
     cargo build --release --locked -p termon --target "$1"
 }

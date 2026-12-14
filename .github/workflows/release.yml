@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# One release at a time; a second tag waits rather than racing the first.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,8 +21,9 @@ jobs:
   version:
     name: Tag matches Cargo.toml
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           test "v$version" = "$GITHUB_REF_NAME" || {
@@ -25,18 +31,52 @@ jobs:
             exit 1
           }
 
-  macos:
-    name: macOS (universal DMG)
+  # Each architecture builds on its own runner, at the same time; the DMG
+  # job joins them.
+  macos-build:
+    name: macOS ${{ matrix.target }}
     needs: version
     runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: scripts/package-macos.sh universal
-      - uses: actions/upload-artifact@v4
         with:
-          name: macos
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked -p termon --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/termon
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    name: macOS (universal DMG)
+    needs: macos-build
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bin-*
+          path: bin
+      - name: Package
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir -p "target/$t/release"
+            install -m 755 "bin/bin-$t/termon" "target/$t/release/termon"
+          done
+          TERMON_PREBUILT=1 scripts/package-macos.sh universal
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos
           path: target/dist/*
           if-no-files-found: error
 
@@ -45,15 +85,16 @@ jobs:
     needs: version
     # The oldest supported runner, so the binary runs on older glibc too.
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: scripts/install-linux-deps.sh
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: scripts/package-linux.sh all
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: linux
+          name: dist-linux
           path: target/dist/*
           if-no-files-found: error
 
@@ -61,11 +102,13 @@ jobs:
     name: Draft release
     needs: [macos, linux]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
       - name: Create the draft

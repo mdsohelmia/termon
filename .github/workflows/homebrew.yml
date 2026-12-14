@@ -18,7 +18,10 @@ permissions:
 jobs:
   cask:
     name: Update the cask
+    # Pre-releases stay out of Homebrew.
+    if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       HAS_TOKEN: ${{ secrets.TAP_TOKEN != '' }}
@@ -26,9 +29,9 @@ jobs:
       - if: env.HAS_TOKEN != 'true'
         run: echo "::warning::TAP_TOKEN isn't set; the cask wasn't updated."
       - if: env.HAS_TOKEN == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - if: env.HAS_TOKEN == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: mdsohelmia/homebrew-termon
           token: ${{ secrets.TAP_TOKEN }}
@@ -39,6 +42,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${TAG#v}"
+          # Run by hand too, so check the release itself: published, stable.
+          state="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')"
+          [ "$state" = false ] || { echo "$TAG isn't a published stable release" >&2; exit 1; }
           dmg="Termon-$version-macos-universal.dmg"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$dmg.sha256"
           sha256="$(cut -d ' ' -f 1 "$dmg.sha256")"

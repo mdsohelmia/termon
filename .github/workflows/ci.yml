@@ -1,9 +1,12 @@
 name: CI
 
+# Docs-only changes don't build anything.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**/*.md", "docs/**", "LICENSE*"]
   pull_request:
+    paths-ignore: ["**/*.md", "docs/**", "LICENSE*"]
 
 permissions:
   contents: read
@@ -23,14 +26,19 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: scripts/install-linux-deps.sh
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
+      # Only main saves the cache, so pull requests don't push its build
+      # out of the repository's cache space.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all --check

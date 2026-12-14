@@ -75,9 +75,9 @@ Each file gets a `.sha256`.
 - **Build dependencies:** `scripts/install-linux-deps.sh`.
 
 **CI** (`.github/workflows/`):
-- `ci.yml`: on pushes to `main` and on pull requests, runs fmt, clippy and tests on macOS and Ubuntu 24.04.
+- `ci.yml`: on pushes to `main` and on pull requests, runs fmt, clippy and tests on macOS and Ubuntu 24.04. Changes to Markdown, `docs/` or the licence alone skip it. Only `main` saves the build cache.
 - `release.yml`: runs on a `v*` tag matching the workspace version.
-  - Builds the universal DMG on macOS.
+  - Builds the Apple silicon and Intel binaries at the same time on two macOS runners, then joins them into the universal DMG (`TERMON_PREBUILT=1 scripts/package-macos.sh universal`). Caches saved under one tag aren't visible to the next, so each release builds from scratch.
   - Builds the Linux packages on Ubuntu 22.04, for an older glibc.
   - Creates a **draft** release with every file attached, to check and publish by hand.
 
