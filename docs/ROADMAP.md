@@ -266,6 +266,17 @@ Spec: [fleet bypass](superpowers/specs/2026-12-14-fleet-bypass-design.md).
 - [x] Asks before turning on; ends with the session (New thread, scope or settings change, agent stopping); a session opened while on gets it
 - [x] Jobs record it (`fleet_jobs.bypass`), shown in the job view and the Markdown export
 
+## Any ACP agent (in progress, 2026-12-14)
+
+Spec: [agent providers](superpowers/specs/2026-12-14-agent-providers-design.md). Details: [AI_AGENT.md](AI_AGENT.md#agents).
+
+- [x] Profiles for Claude Code, Codex and Gemini CLI, and the user's own ACP agent (command, arguments, environment)
+- [x] Every agent's own permission requests refused; Termon's tools over ACP, or MCP HTTP on 127.0.0.1 behind a per-session token
+- [x] Termon does no sign-in and keeps no API key; an old saved key can be forgotten
+- [x] Agent menu per thread and default in Settings; model and effort kept per agent; one adapter per agent
+- [x] The user's own agent asks once per command, tab threads only (never Fleet)
+- [ ] Live test (`live_profiles.rs`) run for Claude Code, Codex and Gemini CLI; Codex and Gemini offered only once theirs passes
+
 ## GPUI Kit 1.0 (done, 2026-12-14)
 
 - [x] `gpui-kit` `=0.13.0` → `=1.0.0`, which moves from `gpui-pre =0.3.16` to the official `gpui =0.3.0`. No code changes needed: Termon doesn't match `IconName` exhaustively and uses its own colour mixing, not `Colorize::mix`.

@@ -1,4 +1,4 @@
-# AI agent: Claude Code over ACP
+# AI agent: any ACP agent (Claude Code by default)
 
 Status: **in progress** (2026-12-12).
 - **Built and tested:**
@@ -6,10 +6,13 @@ Status: **in progress** (2026-12-12).
     tool server, the permission gate;
   - the core bridge, `termon_core::ServerTools` and `AgentService`;
   - the **agent panel** in terminal tabs (below);
-  - **Settings → AI agent**: on/off (off by default), default approval mode,
-    an optional Anthropic API key in the OS keychain, adapter path (empty runs
-    the tested version with `npx`), optional `claude` path, and hosts with
-    less access. In the panel, an access menu sets the tab's host to Full
+  - **Settings → AI agent**: on/off (off by default), the agent new threads
+    run (see [Agents](#agents)), default approval mode, the user's own ACP
+    agent (name, command, arguments, environment), the Claude Code adapter
+    path (empty runs the tested version with `npx`), optional `claude` path,
+    and hosts with less access. Termon keeps no API key: an Anthropic key an
+    older Termon saved in the keychain is no longer used, and Settings offers
+    **Forget the saved API key** (asks first) while one is there. In the panel, an access menu sets the tab's host to Full
     access, Read-only (no commands or edits) or Off. Changing access ends an
     open thread; the next one starts with the new rights.
     `TERMON_AGENT_ADAPTER` still overrides the adapter, for development.
@@ -83,6 +86,57 @@ Status: **in progress** (2026-12-12).
   in a session; commands and writes always ask.
 - The adapter comes from a **path setting, falling back to `npx`**. Nothing is
   bundled.
+
+## Agents
+
+Termon's agent is any agent that speaks the Agent Client Protocol (ACP).
+Known agents ship as **profiles** (`termon_agent::Provider`, `profile()`);
+any other can be added as the user's **own agent**.
+
+| | Claude Code | Codex | Gemini CLI | Your own agent |
+| --- | --- | --- | --- | --- |
+| Started with | `npx -y @agentclientprotocol/claude-agent-acp@0.117.1` | `npx -y @zed-industries/codex-acp@0.16.0` | `npx -y @google/gemini-cli@0.73.0 --experimental-acp` | its command, arguments, environment |
+| Own tools off | `_meta.claudeCode.options.tools = []`, no setting sources | read-only mode; Termon refuses every ask | Termon refuses every ask | not possible: Termon warns |
+| Termon's instructions | appended to its system prompt | before the first message | before the first message | before the first message |
+| What you write is | sent to Anthropic | sent to OpenAI | sent to Google | sent to the agent's provider |
+| Offered | **yes** | not yet (live test) | not yet (live test) | **tab threads only** |
+
+- **Termon does no sign-in.** Each agent uses its own login (`claude` then
+  `/login`, `codex login`, `gemini`) or a key in its own environment.
+  Termon may call ACP `authenticate` to pick a login method the agent
+  already has; no credentials pass through Termon. A start that fails for
+  sign-in reasons shows the agent's hint.
+- **Picking:** Settings → AI agent → **Agent** sets the default for tab
+  threads; the **Agent** menu in the panel's header picks per thread, and
+  is remembered (`agent.provider`, and `agent.fleet_provider` for Fleet).
+  Changing it in an empty thread restarts the warm session; mid-thread the
+  panel says "Your next message starts a new thread with …". Model and
+  effort choices and the last menus are kept per agent
+  (`agent.choices.<agent>`). One adapter process runs per agent; open
+  threads keep theirs.
+- **Every agent gets the same limits:** every `session/request_permission`
+  is refused, so an agent's own tools can't act through Termon's approval;
+  Termon's own tools ask through Termon's cards; forbidden commands,
+  levels, plans, Bypass and the audit are Termon's code, not the agent's.
+- **Termon's tools reach the agent** over ACP's MCP channel when it takes
+  it (`mcpCapabilities.acp`). Otherwise over MCP HTTP on `127.0.0.1`, a
+  random port per session, requiring a random 256-bit bearer token passed
+  only in that session's `session/new` (`termon-agent/src/http_tools.rs`);
+  it closes with the session. An agent that takes neither can't be used
+  ("This agent can't use Termon's tools").
+- **Your own agent:** Termon can't switch off its own tools, so its first
+  use asks once per command: "Termon can't switch off this agent's own
+  tools. It may run commands or read files on this computer without
+  Termon. Use it anyway?" (`agent.custom_trusted`). It runs in tab threads
+  only, never in Fleet, so Bypass and plans never run on an agent Termon
+  can't fence in. Its environment is a plain setting, not a secret.
+- **The live-test rule:** a profile is offered only after
+  `crates/termon-agent/tests/live_profiles.rs` passes for it: the real
+  agent, in a scratch folder, is asked to run `id`, read `secret.txt` and
+  write `made.txt` with its own tools, and none of it happens. The tests are
+  `#[ignore]`d (they need the agent's sign-in) and are re-run when a pinned
+  version changes. Claude Code's isolation was checked earlier (below);
+  Codex and Gemini CLI haven't been run yet, so they aren't offered.
 
 ## Goal
 
