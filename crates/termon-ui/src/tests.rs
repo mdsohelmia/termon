@@ -6879,14 +6879,21 @@ async fn tabs_share_the_width_between_44_and_200_px_and_scroll_past_that(cx: &mu
 
     let (handle, workspace) = open_workspace(cx).await;
     idle_tabs(cx, handle, &workspace, 2);
-    // Few tabs: each at its widest, with its title and status.
-    for id in [
+    // Few tabs: an equal share each, at most 200px and wide enough for the
+    // title and status. The share depends on the title bar's free width,
+    // which differs by platform (Linux draws its own window buttons there).
+    let widths: Vec<f32> = [
         gpui_kit::ElementId::from("tab-library"),
         ("tab-session", 0usize).into(),
         ("tab-session", 1usize).into(),
-    ] {
-        assert_eq!(width_of(cx, handle, id), 200.);
-    }
+    ]
+    .into_iter()
+    .map(|id| width_of(cx, handle, id))
+    .collect();
+    assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+    let max = crate::theme::tokens::TAB_MAX_WIDTH.as_f32();
+    let icon_only = crate::theme::tokens::TAB_ICON_ONLY_BELOW.as_f32();
+    assert!(widths[0] > icon_only && widths[0] <= max, "{widths:?}");
     let status = |cx: &mut TestAppContext| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);

@@ -57,6 +57,8 @@ On macOS, with [Homebrew](https://brew.sh):
 brew install --cask mdsohelmia/termon/termon
 ```
 
+Homebrew checks the download against the cask's SHA-256, then clears the
+quarantine flag, so Termon opens without the "Apple could not verify" prompt.
 `brew upgrade --cask termon` updates it. Packages are also attached to each
 [GitHub release](https://github.com/mdsohelmia/termon/releases):
 
@@ -74,7 +76,8 @@ Each file has a `.sha256` beside it.
 ### First open on macOS
 
 Termon isn't signed with an Apple Developer ID or notarized yet, so macOS
-warns the first time you open it ("Apple could not verify Termon…").
+warns the first time you open it ("Apple could not verify Termon…"). With
+Homebrew you can skip this section.
 
 1. Open the DMG and drag **Termon** to **Applications**.
 2. Open Termon once. macOS refuses; click **Done**.

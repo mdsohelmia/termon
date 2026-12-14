@@ -66,7 +66,7 @@ Each file gets a `.sha256`.
 **Homebrew** (`scripts/update-homebrew-cask.sh`, `.github/workflows/homebrew.yml`):
 - The cask lives in the tap `mdsohelmia/homebrew-termon` (`Casks/termon.rb`); users run `brew install --cask mdsohelmia/termon/termon`, which trusts only that cask.
 - Publishing a release runs `homebrew.yml`: it reads the universal DMG's `.sha256` from the release and pushes the new cask. It needs the `TAP_TOKEN` secret (a fine-grained token with Contents read and write on the tap only); without it the job only warns. It can also be run by hand with a tag.
-- The official `homebrew/cask` tap requires signed and notarized apps, so Termon stays in its own tap until it has a Developer ID. Homebrew quarantines cask downloads, so the first open still needs Open Anyway; the cask's caveats say so.
+- The official `homebrew/cask` tap requires signed and notarized apps, so Termon stays in its own tap until it has a Developer ID. Homebrew quarantines cask downloads; after checking the SHA-256, the cask's `postflight_steps` clear the flag (`xattr -dr com.apple.quarantine`), so the first open needs no Open Anyway.
 
 **Linux** (`scripts/package-linux.sh`, metadata in `apps/desktop/Cargo.toml` under `[package.metadata.deb]`, assets in `assets/linux/`):
 - Installs a desktop entry `dev.termon.Termon.desktop`, AppStream metainfo, and hicolor icons from 32 to 512 px.
