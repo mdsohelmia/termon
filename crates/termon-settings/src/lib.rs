@@ -238,6 +238,9 @@ pub struct AgentSettings {
     /// Seconds a plan waits after the canary before checking it again,
     /// unless the plan sets its own.
     pub fleet_canary_wait_secs: u64,
+    /// The Fleet agent's last scope, as scope text; empty until the user
+    /// picks.
+    pub fleet_scope: String,
 }
 
 impl Default for AgentSettings {
@@ -252,6 +255,7 @@ impl Default for AgentSettings {
             fleet_forbidden: Vec::new(),
             fleet_max_batch: 5,
             fleet_canary_wait_secs: 60,
+            fleet_scope: String::new(),
         }
     }
 }
@@ -329,6 +333,19 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_settings_start_with_no_fleet_scope() {
+        let old = Settings::from_json(r#"{"agent":{"enabled":true}}"#).unwrap();
+        assert_eq!(old.agent.fleet_scope, "");
+        let mut settings = Settings::default();
+        settings.agent.fleet_scope = "group:Prod".into();
+        let json = settings.to_json().unwrap();
+        assert_eq!(
+            Settings::from_json(&json).unwrap().agent.fleet_scope,
+            "group:Prod"
+        );
+    }
+
     use super::*;
 
     #[test]
