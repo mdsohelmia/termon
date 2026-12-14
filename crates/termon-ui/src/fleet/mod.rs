@@ -73,13 +73,15 @@ fn level_label(level: Level) -> &'static str {
 }
 
 /// The grid's header: the scope it shows, and whose it is.
-fn scope_label(scope: &str, of_thread: bool) -> String {
+fn scope_label(scope: &str, of_thread: bool, cx: &App) -> String {
     if scope.is_empty() {
-        "Scope: no hosts".into()
-    } else if of_thread {
-        format!("Thread scope: {scope}")
+        return "Scope: no hosts".into();
+    }
+    let names = catalog(cx).names(scope);
+    if of_thread {
+        format!("Thread scope: {names}")
     } else {
-        format!("Scope: {scope}")
+        format!("Scope: {names}")
     }
 }
 
@@ -242,7 +244,7 @@ impl FleetPage {
     #[cfg(test)]
     pub(crate) fn grid_scope(&self, cx: &App) -> String {
         let (scope, of_thread) = self.shown_scope(cx);
-        scope_label(&scope, of_thread)
+        scope_label(&scope, of_thread, cx)
     }
 
     #[cfg(test)]
@@ -445,7 +447,7 @@ impl FleetPage {
                     .test_support()
                     .text_xs()
                     .text_color(c.muted)
-                    .child(scope_label(&scope, of_thread)),
+                    .child(scope_label(&scope, of_thread, cx)),
             )
             .children(self.panel.read(cx).rollout_title().map(|title| {
                 div()
@@ -474,7 +476,8 @@ impl Render for FleetPage {
                     .border_b_1()
                     .border_color(c.divider)
                     // A thread's scope is fixed while it works.
-                    .child(div().flex_1().min_w_0().child(self.render_scope_button(cx)))
+                    .child(div().min_w_0().child(self.render_scope_button(cx)))
+                    .child(div().flex_1())
                     .child(
                         Button::new("fleet-report")
                             .label("Write report")
@@ -559,5 +562,11 @@ fn catalog(cx: &App) -> Catalog {
         hosts: host_infos(cx),
         groups: HostStore::global(cx).read(cx).groups().to_vec(),
         levels: termon_core::fleet_levels(settings),
+        addresses: HostStore::global(cx)
+            .read(cx)
+            .hosts()
+            .iter()
+            .map(|host| (host.id.to_string(), host.address()))
+            .collect(),
     }
 }

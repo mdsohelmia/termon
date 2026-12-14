@@ -177,10 +177,14 @@ fn matches_name(id: &str, name: &str, part: &str) -> bool {
 }
 
 /// What the picker lists and how it reads the scope, from the saved hosts.
+#[derive(Default)]
 pub(crate) struct Catalog {
     pub(crate) hosts: Vec<HostInfo>,
     pub(crate) groups: Vec<HostGroup>,
     pub(crate) levels: Levels,
+    /// Each host's address (`user@host:port`), by id, to tell apart hosts
+    /// that share a name.
+    pub(crate) addresses: std::collections::HashMap<String, String>,
 }
 
 /// A row of the menu.
@@ -188,6 +192,8 @@ pub(crate) struct Catalog {
 struct Row {
     item: Item,
     label: String,
+    /// The host's address, when another host has the same name.
+    detail: Option<String>,
     count: usize,
     checked: bool,
     /// Ticked, but names nothing that exists any more.
@@ -211,15 +217,18 @@ impl Catalog {
         }
     }
 
+    /// Whether another host has this host's name, in any case.
+    fn name_is_shared(&self, host: &HostInfo) -> bool {
+        let lower = host.name.to_lowercase();
+        self.hosts
+            .iter()
+            .any(|h| h.id != host.id && h.name.to_lowercase() == lower)
+    }
+
     /// How the picker names a host, as [`Self::group_target`] a group:
     /// host names needn't be unique.
     fn host_target(&self, host: &HostInfo) -> String {
-        let lower = host.name.to_lowercase();
-        let shared = self
-            .hosts
-            .iter()
-            .any(|h| h.id != host.id && h.name.to_lowercase() == lower);
-        if shared || host.name.contains(',') {
+        if self.name_is_shared(host) || host.name.contains(',') {
             host.id.clone()
         } else {
             host.name.clone()
@@ -296,8 +305,16 @@ impl Catalog {
     /// ticked but gone; then All hosts. `query` narrows by name.
     fn rows(&self, selection: &Selection, query: &str) -> Vec<(&'static str, Vec<Row>)> {
         let query = query.trim().to_lowercase();
-        let shown = |label: &str| query.is_empty() || label.to_lowercase().contains(&query);
+        let shown = |row: &Row| {
+            query.is_empty()
+                || row.label.to_lowercase().contains(&query)
+                || row
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.to_lowercase().contains(&query))
+        };
         let row = |item: Item, label: String, missing: bool| Row {
+            detail: None,
             count: if missing {
                 0
             } else {
@@ -323,7 +340,13 @@ impl Catalog {
         hosts.sort_by_key(|h| h.name.to_lowercase());
         let mut host_rows: Vec<Row> = hosts
             .iter()
-            .map(|h| row(Item::Host(self.host_target(h)), h.name.clone(), false))
+            .map(|h| Row {
+                detail: self
+                    .name_is_shared(h)
+                    .then(|| self.addresses.get(&h.id).cloned())
+                    .flatten(),
+                ..row(Item::Host(self.host_target(h)), h.name.clone(), false)
+            })
             .collect();
         for item in selection.items() {
             match &item {
@@ -345,7 +368,7 @@ impl Catalog {
             ("Tags", tag_rows),
             ("Hosts", host_rows),
         ] {
-            let rows: Vec<Row> = rows.into_iter().filter(|r| shown(&r.label)).collect();
+            let rows: Vec<Row> = rows.into_iter().filter(|r| shown(r)).collect();
             if !rows.is_empty() {
                 sections.push((title, rows));
             }
@@ -357,11 +380,20 @@ impl Catalog {
     /// The button's text: "Choose hosts", or what is ticked and how many
     /// hosts that reaches.
     pub(crate) fn label(&self, scope: &str) -> String {
-        let selection = Selection::parse(scope);
-        if selection.is_empty() {
+        if Selection::parse(scope).is_empty() {
             return "Choose hosts".into();
         }
-        let names: Vec<String> = selection
+        let count = self.count(scope);
+        format!(
+            "Scope: {} · {count} host{}",
+            self.names(scope),
+            if count == 1 { "" } else { "s" }
+        )
+    }
+
+    /// What `scope` ticks, by name: "Prod, tag:web, db-01" or "All hosts".
+    pub(crate) fn names(&self, scope: &str) -> String {
+        Selection::parse(scope)
             .items()
             .into_iter()
             .map(|item| match item {
@@ -376,13 +408,8 @@ impl Catalog {
                     .map(|h| h.name.clone())
                     .unwrap_or(name),
             })
-            .collect();
-        let count = self.count(scope);
-        format!(
-            "Scope: {} · {count} host{}",
-            names.join(", "),
-            if count == 1 { "" } else { "s" }
-        )
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -564,7 +591,12 @@ impl Render for ScopeMenu {
                                 .text_ellipsis()
                                 .whitespace_nowrap()
                                 .text_color(if row.missing { c.muted } else { c.fg })
-                                .child(row.label);
+                                .child(row.label)
+                                .when_some(row.detail, |this, detail| {
+                                    this.child(
+                                        div().ml_2().text_xs().text_color(c.muted).child(detail),
+                                    )
+                                });
                             if row.missing {
                                 label
                                     .line_through()
@@ -597,7 +629,7 @@ impl Render for ScopeMenu {
             .child(
                 div()
                     .id("fleet-scope-rows")
-                    .max_h(rems(20.))
+                    .max_h(rems(28.))
                     .overflow_y_scrollbar()
                     .child(v_flex().gap_0p5().children(scrolled)),
             )
@@ -657,7 +689,7 @@ mod tests {
                 info("h3", "db", None),
             ],
             groups: vec![],
-            levels: Levels::default(),
+            ..Catalog::default()
         };
         let rows = catalog.rows(&Selection::default(), "");
         let hosts: Vec<Item> = rows
@@ -684,6 +716,47 @@ mod tests {
     }
 
     #[test]
+    fn same_named_hosts_show_their_addresses() {
+        let catalog = Catalog {
+            hosts: vec![
+                info("h1", "web", None),
+                info("h2", "web", None),
+                info("h3", "db", None),
+            ],
+            addresses: [
+                ("h1", "a.example.com"),
+                ("h2", "b.example.com"),
+                ("h3", "c.example.com"),
+            ]
+            .into_iter()
+            .map(|(id, address)| (id.to_owned(), address.to_owned()))
+            .collect(),
+            ..Catalog::default()
+        };
+        let rows = catalog.rows(&Selection::default(), "");
+        let hosts: Vec<(String, Option<String>)> = rows
+            .iter()
+            .find(|(title, _)| *title == "Hosts")
+            .unwrap()
+            .1
+            .iter()
+            .map(|r| (r.label.clone(), r.detail.clone()))
+            .collect();
+        assert!(
+            hosts.contains(&("web".into(), Some("a.example.com".into()))),
+            "{hosts:?}"
+        );
+        assert!(hosts.contains(&("web".into(), Some("b.example.com".into()))));
+        assert!(
+            hosts.contains(&("db".into(), None)),
+            "a unique name needs no address"
+        );
+        // Search finds a host by its address too.
+        let found = catalog.rows(&Selection::default(), "b.example");
+        assert_eq!(found[0].1.len(), 1);
+    }
+
+    #[test]
     fn groups_differing_only_in_case_are_stored_by_id() {
         let upper = HostGroup {
             id: GroupId::new(),
@@ -696,7 +769,7 @@ mod tests {
         let catalog = Catalog {
             hosts: vec![info("h1", "a", Some(&upper)), info("h2", "b", Some(&lower))],
             groups: vec![upper.clone(), lower.clone()],
-            levels: Levels::default(),
+            ..Catalog::default()
         };
         assert_eq!(catalog.group_target(&upper), upper.id.to_string());
         let mut selection = Selection::default();
@@ -717,7 +790,7 @@ mod tests {
         let catalog = Catalog {
             hosts: vec![],
             groups: vec![],
-            levels: Levels::default(),
+            ..Catalog::default()
         };
         assert_eq!(catalog.group_target(&plain), "Prod");
         let comma = HostGroup {

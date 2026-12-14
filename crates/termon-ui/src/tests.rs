@@ -5523,7 +5523,7 @@ async fn a_fleet_threads_scope_is_fixed_when_it_opens(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         cx.update(|cx| page.read(cx).grid_scope(cx)),
-        "Thread scope: all"
+        "Thread scope: All hosts"
     );
     press_stop_all(cx, handle);
     settle(cx, |cx| !page.read(cx).busy(cx));
@@ -5725,6 +5725,28 @@ async fn the_scope_choice_is_saved_when_the_menu_closes(cx: &mut TestAppContext)
     assert_eq!(
         cx.update(|cx| fresh.read(cx).scope_button_label(cx)),
         "Scope: Prod · 2 hosts"
+    );
+}
+
+#[gpui_kit::test]
+async fn the_grid_names_what_the_scope_ticks(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    let hosts = scoped_fleet(cx);
+    let prod = hosts[0].group_id.unwrap();
+    let page = open_fleet_page(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope(&format!("group:{prod}, host:{}", hosts[3].id), window, cx)
+    });
+    assert_eq!(
+        cx.update(|cx| page.read(cx).grid_scope(cx)),
+        "Scope: Prod, d"
+    );
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("all", window, cx)
+    });
+    assert_eq!(
+        cx.update(|cx| page.read(cx).grid_scope(cx)),
+        "Scope: All hosts"
     );
 }
 
@@ -6024,7 +6046,10 @@ async fn stop_while_the_fleet_thread_opens_drops_the_message(cx: &mut TestAppCon
     assert!(transcript.contains("note: Stopped."), "{transcript}");
     assert!(!transcript.contains("claude:"), "{transcript}");
     assert!(!cx.update(|cx| page.read(cx).busy(cx)));
-    assert_eq!(cx.update(|cx| page.read(cx).grid_scope(cx)), "Scope: all");
+    assert_eq!(
+        cx.update(|cx| page.read(cx).grid_scope(cx)),
+        "Scope: All hosts"
+    );
 }
 
 /// The accessible labels inside the element `id`, in order.
