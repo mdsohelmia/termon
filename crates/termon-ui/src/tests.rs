@@ -4297,6 +4297,8 @@ async fn claude_asks_before_running_a_command_on_the_tab_server(cx: &mut TestApp
     let p = panel(cx);
     cx.update(|cx| p.update(cx, |p, cx| p.set_mode(termon_agent::Mode::Bypass, cx)));
     assert!(shown(cx, handle, "agent-mode"));
+    // Fleet's Bypass switch is for the Fleet agent only.
+    assert!(!exists(cx, handle, "agent-bypass".into()));
     let cards = |cx: &App| {
         agent_transcript(&workspace, cx)
             .iter()
@@ -5450,6 +5452,73 @@ fn press_stop_all(cx: &mut TestAppContext, handle: AnyWindowHandle) {
         press_action(window, &crate::actions::StopAll, cx)
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+async fn fleet_bypass_is_for_one_thread(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let (handle, workspace) = open_workspace(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    // The fleet has its own switch, not the tab agent's mode menu.
+    assert!(exists(cx, handle, "agent-bypass".into()));
+    assert!(!exists(cx, handle, "agent-mode".into()));
+    let bypass = |cx: &mut TestAppContext| cx.update(|cx| panel.read(cx).fleet_bypass());
+    let press = |cx: &mut TestAppContext, label: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let button = window.find_by_label(label);
+            click_point(window, button.bounds().center(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // Turning it on asks first; Cancel leaves it off.
+    click(cx, handle, "agent-bypass");
+    press(cx, "Cancel");
+    assert!(!bypass(cx));
+    click(cx, handle, "agent-bypass");
+    press(cx, "Turn on");
+    assert!(bypass(cx));
+    assert!(
+        cx.update(|cx| fleet_transcript(&page, cx))
+            .contains("Bypass permissions is on")
+    );
+
+    // A session opened while it's on is lifted at once.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("hello", window, cx)
+    });
+    settle(cx, |cx| {
+        !seen.sessions().is_empty() && !page.read(cx).busy(cx)
+    });
+    let servers = cx.update(|cx| panel.read(cx).fleet_servers_for_test().expect("a session"));
+    assert!(servers.bypass());
+
+    // New thread turns it off, and the next session isn't lifted.
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.new_thread_for_test(window, cx))
+    })
+    .unwrap();
+    assert!(!bypass(cx));
+    assert!(!servers.bypass(), "the old backend is turned off too");
+    settle(cx, |cx| panel.read(cx).fleet_servers_for_test().is_some());
+    let fresh = cx.update(|cx| panel.read(cx).fleet_servers_for_test().unwrap());
+    assert!(!fresh.bypass());
+
+    // Turning it off doesn't ask.
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.set_fleet_bypass_for_test(true, cx)));
+    assert!(fresh.bypass());
+    click(cx, handle, "agent-bypass");
+    assert!(!bypass(cx));
+    assert!(!fresh.bypass());
+    assert!(
+        cx.update(|cx| fleet_transcript(&page, cx))
+            .contains("Bypass permissions is off")
+    );
 }
 
 #[gpui_kit::test]
@@ -6699,6 +6768,37 @@ async fn write_report_saves_the_reply(cx: &mut TestAppContext) {
         !transcript.contains("you: Write the report for"),
         "{transcript}"
     );
+}
+
+#[gpui_kit::test]
+async fn a_job_view_says_bypass_was_on(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    use_scripted_agent(cx, handle);
+    let plain = past_job(cx, "Plain", Some("Fine."), vec![]);
+    let servers = cx.update(|cx| {
+        let settings = SettingsModel::global(cx).read(cx).settings().agent.clone();
+        crate::core(cx).agent().fleet_servers(
+            termon_core::fleet_rules(&settings),
+            termon_agent::Target::All,
+            termon_core::JobKind::Chat,
+        )
+    });
+    let id = futures_lite_block_on(servers.job_id()).expect("a stored job");
+    servers.set_bypass(true);
+    let jobs = cx.update(|cx| crate::core(cx).fleet_jobs());
+    futures_lite_block_on(jobs.save_report(id, "Done.")).unwrap();
+    drop(servers);
+    settle(cx, |cx| fleet_job(cx, id).0.bypass);
+    let page = show_fleet(cx, handle, &workspace);
+    cx.update(|cx| page.update(cx, |page, cx| page.reload_jobs(cx)));
+    settle(cx, |cx| page.read(cx).listed_jobs(cx).len() == 2);
+
+    click(cx, handle, &format!("fleet-job-{id}"));
+    settle(cx, |cx| page.read(cx).viewing_job(cx) == Some(id));
+    assert!(exists(cx, handle, "fleet-job-bypass".into()));
+    click(cx, handle, &format!("fleet-job-{plain}"));
+    settle(cx, |cx| page.read(cx).viewing_job(cx) == Some(plain));
+    assert!(!exists(cx, handle, "fleet-job-bypass".into()));
 }
 
 #[gpui_kit::test]

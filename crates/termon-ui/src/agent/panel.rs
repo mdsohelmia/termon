@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -220,6 +220,9 @@ pub(crate) struct AgentPanel {
     session_scope: Option<String>,
     /// The open fleet session's backend, to give it new levels.
     fleet_servers: Option<termon_core::FleetServers>,
+    /// Fleet Bypass permissions: Ask hosts run without asking, for this
+    /// thread only.
+    fleet_bypass: bool,
     /// What the next fleet session's job is.
     job_kind: termon_core::JobKind,
     /// The open fleet session's job, once it's stored.
@@ -395,6 +398,7 @@ impl AgentPanel {
             runs: Vec::new(),
             session_scope: None,
             fleet_servers: None,
+            fleet_bypass: false,
             job_kind: termon_core::JobKind::Chat,
             job: None,
             report_turn: false,
@@ -776,6 +780,8 @@ impl AgentPanel {
                     drop(stored);
                     let _ = this.update(cx, |this, cx| this.job_stored(id, kind, cx));
                 }));
+                // A session opened while Bypass is on gets it at once.
+                servers.set_bypass(self.fleet_bypass);
                 self.session_scope = Some(scope.clone());
                 self.fleet_servers = Some(servers.clone());
                 let backend = std::sync::Arc::new(servers);
@@ -1282,6 +1288,11 @@ impl AgentPanel {
 
     /// Ends the session and clears the thread.
     fn reset_thread(&mut self, cx: &mut Context<Self>) {
+        // Fleet Bypass is for one thread only, too.
+        self.fleet_bypass = false;
+        if let Some(servers) = &self.fleet_servers {
+            servers.set_bypass(false);
+        }
         self.end_session();
         self.thread = Thread::default();
         self.runs.clear();
@@ -1294,6 +1305,48 @@ impl AgentPanel {
         if self.policy.mode == Mode::Bypass {
             self.policy.mode = start_mode(agent_settings(cx).mode);
         }
+    }
+
+    /// Turns fleet Bypass on (after asking) or off.
+    fn toggle_fleet_bypass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fleet_bypass {
+            self.set_fleet_bypass(false, cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Bypass permissions for this thread?")
+                .description(
+                    "Hosts at Ask run commands without asking you. Off and Read-only \
+                     hosts, forbidden commands, plans and the countdown still apply.",
+                )
+                .confirm()
+                .ok_text("Turn on")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_fleet_bypass(true, cx));
+                    true
+                })
+        });
+    }
+
+    fn set_fleet_bypass(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.fleet_bypass == on {
+            return;
+        }
+        self.fleet_bypass = on;
+        if let Some(servers) = &self.fleet_servers {
+            servers.set_bypass(on);
+        }
+        self.thread.notice(if on {
+            "Bypass permissions is on: hosts at Ask run commands without asking, \
+             for this thread."
+        } else {
+            "Bypass permissions is off: hosts at Ask ask again."
+        });
+        self.changed(cx);
     }
 
     pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
@@ -2286,6 +2339,35 @@ impl AgentPanel {
                         .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomLeft, mode_menu),
                 )
             })
+            // The fleet's one switch: Ask hosts run without asking.
+            .when(self.host().is_none(), |this| {
+                let on = self.fleet_bypass;
+                this.child(
+                    Button::new("agent-bypass")
+                        .ghost()
+                        .xsmall()
+                        .map(|b| {
+                            if on {
+                                b.icon(Icon::new(IconName::ShieldOff)).text_color(c.danger)
+                            } else {
+                                b.icon(Icon::new(IconName::ShieldCheck))
+                            }
+                        })
+                        .label(if on {
+                            "Bypass permissions"
+                        } else {
+                            "Host levels"
+                        })
+                        .tooltip(if on {
+                            "Hosts at Ask run commands without asking, for this thread"
+                        } else {
+                            "Bypass permissions for this thread"
+                        })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_fleet_bypass(window, cx)),
+                        ),
+                )
+            })
             // The fleet's levels apply per host, in Settings.
             .children(access_menu.map(|access_menu| {
                 Button::new("agent-access")
@@ -2830,6 +2912,21 @@ impl AgentPanel {
             self.failed("gone".into(), cx);
         }
         servers
+    }
+
+    /// Fleet Bypass permissions is on for this thread.
+    pub(crate) fn fleet_bypass(&self) -> bool {
+        self.fleet_bypass
+    }
+
+    /// The open fleet session's backend.
+    pub(crate) fn fleet_servers_for_test(&self) -> Option<termon_core::FleetServers> {
+        self.fleet_servers.clone()
+    }
+
+    /// Sets fleet Bypass without the dialog.
+    pub(crate) fn set_fleet_bypass_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.set_fleet_bypass(on, cx);
     }
 
     pub(crate) fn new_thread_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {

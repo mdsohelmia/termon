@@ -509,6 +509,16 @@ impl JobView {
                     .text_color(c.muted)
                     .child(facts.join(" · ")),
             )
+            .when(job.bypass, |this| {
+                this.child(
+                    div()
+                        .id("fleet-job-bypass")
+                        .test_support()
+                        .text_xs()
+                        .text_color(c.danger)
+                        .child("Bypass permissions was on in this thread."),
+                )
+            })
             .when(job.status == JobStatus::Interrupted, |this| {
                 this.child(
                     labelled("fleet-job-view-interrupted".into(), INTERRUPTED)
