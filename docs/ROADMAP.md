@@ -251,7 +251,7 @@ Spec: [fleet scope picker](superpowers/specs/2026-12-14-fleet-scope-picker-desig
 - [x] `group:NAME` targets (name in any case, or id), for the scope and the agent's tools
 - [x] Scope button and menu: search, Groups / Tags / Hosts with counts, All hosts; missing items struck through; arrows, Space, Escape
 - [x] Nothing in scope until the user picks (no silent `all`); sending is blocked with "Choose hosts first"
-- [x] The last choice is saved (`agent.fleet_scope`)
+- [x] The last choice is saved with each tick (`agent.fleet_scope`)
 
 ## GPUI Kit 1.0 (done, 2026-12-14)
 

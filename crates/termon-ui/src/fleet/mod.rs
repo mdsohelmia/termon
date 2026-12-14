@@ -278,7 +278,7 @@ impl FleetPage {
             .content(move |_, _, _| menu.clone())
     }
 
-    /// Opens or closes the scope menu; closing saves the choice.
+    /// Opens or closes the scope menu. Ticks are saved as they're made.
     fn set_menu_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open == self.menu_open {
             return;
@@ -287,17 +287,6 @@ impl FleetPage {
         if open {
             self.scope_menu
                 .update(cx, |menu, cx| menu.reset(window, cx));
-        } else {
-            let scope = self.scope_text(cx);
-            if SettingsModel::global(cx)
-                .read(cx)
-                .settings()
-                .agent
-                .fleet_scope
-                != scope
-            {
-                crate::settings::change(move |s| s.agent.fleet_scope = scope, window, cx);
-            }
         }
         cx.notify();
     }

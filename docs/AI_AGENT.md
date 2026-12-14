@@ -316,8 +316,8 @@ a per-host report, a failed rollback first). Termon, not the prompt, decides wha
   (ticking anything else clears it). Arrows move, Space ticks, Escape
   closes. **Nothing is in scope until you choose**: with no hosts chosen
   the grid asks you to choose and the message box says "Choose hosts
-  first"; `all` is only ever picked on purpose. The choice is saved when
-  the menu closes and comes back next time (`agent.fleet_scope`). An item
+  first"; `all` is only ever picked on purpose. Each tick is saved at once
+  and comes back next time (`agent.fleet_scope`). An item
   that no longer exists (a deleted or renamed group, tag or host) shows
   struck through so you can untick it; it matches nothing.
 - **Scope text:** the choice is kept as the same text the agent's tools

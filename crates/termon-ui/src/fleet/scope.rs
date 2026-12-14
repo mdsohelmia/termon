@@ -481,7 +481,9 @@ impl ScopeMenu {
         selection.toggle(item);
         let text = selection.to_scope();
         self.scope
-            .update(cx, |scope, cx| scope.set_value(text, window, cx));
+            .update(cx, |scope, cx| scope.set_value(text.clone(), window, cx));
+        // Saved with each tick, so quitting with the menu open keeps it.
+        crate::settings::change(move |s| s.agent.fleet_scope = text, window, cx);
         cx.notify();
     }
 

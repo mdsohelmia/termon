@@ -5690,7 +5690,7 @@ async fn the_scope_menu_works_from_the_keyboard_and_search(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-async fn the_scope_choice_is_saved_when_the_menu_closes(cx: &mut TestAppContext) {
+async fn the_scope_choice_is_saved_as_it_is_ticked(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx).await;
     let _hosts = scoped_fleet(cx);
     let _page = open_fleet_page(cx, handle, &workspace);
@@ -5706,16 +5706,14 @@ async fn the_scope_choice_is_saved_when_the_menu_closes(cx: &mut TestAppContext)
                 .clone()
         })
     };
-    assert_eq!(saved(cx), "", "saved when the menu closes");
+    // Saved at once, with the menu still open (quitting then keeps it).
+    assert!(exists(cx, handle, "fleet-scope-menu".into()));
+    assert_eq!(saved(cx), "group:Prod");
+    click(cx, handle, "fleet-scope-item-group:Staging");
+    assert_eq!(saved(cx), "group:Prod, group:Staging");
+    click(cx, handle, "fleet-scope-item-group:Staging");
     press_key(cx, handle, "escape");
-    settle(cx, |cx| {
-        SettingsModel::global(cx)
-            .read(cx)
-            .settings()
-            .agent
-            .fleet_scope
-            == "group:Prod"
-    });
+    assert_eq!(saved(cx), "group:Prod");
     // A new Fleet page starts with it.
     let fresh = cx
         .update_window(handle, |_, window, cx| {
