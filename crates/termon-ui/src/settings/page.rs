@@ -1025,7 +1025,7 @@ impl Render for SettingsPage {
             .with_group_variant(GroupBoxVariant::Outline)
             .page(self.appearance_page(&page, cx))
             .page(self.terminal_page(&page))
-            .page(super::agent::agent_page(&self.agent, &page))
+            .page(super::agent::agent_page(&self.agent, &page, cx))
             .page(sync_page())
             .page(data_page(cx));
         div().size_full().min_h_0().child(content)

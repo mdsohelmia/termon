@@ -196,13 +196,25 @@ impl AgentService {
         scope: String,
         approver: Arc<dyn Approver>,
     ) -> impl Future<Output = Result<AgentSession, CoreError>> + use<> {
-        self.open(
-            config,
-            "fleet".into(),
-            SessionTools::Fleet { backend, stop },
-            approver,
-            Some(termon_agent::fleet_instructions(&scope)),
-        )
+        // Termon can't switch off the user's own agent's tools, so it never
+        // gets Fleet (and with it Bypass and plans). Nothing is started.
+        let opening = (config.provider != termon_agent::Provider::Custom).then(|| {
+            self.open(
+                config,
+                "fleet".into(),
+                SessionTools::Fleet { backend, stop },
+                approver,
+                Some(termon_agent::fleet_instructions(&scope)),
+            )
+        });
+        async move {
+            match opening {
+                Some(opening) => opening.await,
+                None => Err(CoreError::Agent(AgentError::Start(
+                    "The Fleet agent runs only agents Termon can fence in, not your own.".into(),
+                ))),
+            }
+        }
     }
 
     /// Asks Claude to draft a snippet from `request`, words describing what

@@ -56,7 +56,18 @@ where
     let expected: Arc<[u8]> = format!("Bearer {token}").into_bytes().into();
     let server = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            // Finished connections are let go of as new ones come.
+            while connections.try_join_next().is_some() {}
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                // Out of file handles, say: wait, then keep serving.
+                Err(error) => {
+                    tracing::warn!(%error, "the agent's tool server couldn't accept");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let (service, expected) = (service.clone(), expected.clone());
             connections.spawn(async move {
                 let handle = hyper::service::service_fn(move |request: Request<Incoming>| {
@@ -78,8 +89,6 @@ where
                     .await;
             });
         }
-        // Dropping the set ends every connection with the server.
-        drop(connections);
     });
     Ok(HttpTools {
         url: format!("http://127.0.0.1:{port}/mcp"),

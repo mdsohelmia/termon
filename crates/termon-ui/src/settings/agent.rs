@@ -758,6 +758,7 @@ fn plan_item(
 pub(super) fn agent_page(
     section: &Entity<AgentSection>,
     page: &WeakEntity<SettingsPage>,
+    cx: &App,
 ) -> SettingPage {
     let mode = SettingItem::new(
         "Approvals",
@@ -797,16 +798,24 @@ pub(super) fn agent_page(
          is allowed; every command and edit asks. Ask always: everything asks.",
     );
 
-    let key = SettingItem::new(
-        "Saved API key",
-        SettingField::render({
-            let section = section.clone();
-            move |_, _, cx| section.update(cx, |section, cx| section.key_row(cx))
-        }),
-    )
-    .id("item-agent-api-key")
-    .keywords(["sign in", "login", "anthropic", "token", "keychain"])
-    .description("Only shown while a key from an older Termon is still saved.");
+    // Only while a key an older Termon saved is still in the keychain.
+    let key = (section.read(cx).key_saved == Some(true)).then(|| {
+        SettingItem::new(
+            "Saved API key",
+            SettingField::render({
+                let section = section.clone();
+                move |_, _, cx| {
+                    div()
+                        .id("agent-key-row")
+                        .test_support()
+                        .child(section.update(cx, |section, cx| section.key_row(cx)))
+                }
+            }),
+        )
+        .id("item-agent-api-key")
+        .keywords(["sign in", "login", "anthropic", "token", "keychain"])
+        .description("Saved by an older Termon. Agents use their own sign-in now.")
+    });
 
     let path_item = |title: &'static str,
                      id: &'static str,
@@ -923,7 +932,7 @@ pub(super) fn agent_page(
                     "Termon doesn’t sign in to any agent. Each uses its own sign-in: for \
                      Claude Code, run claude in a terminal and sign in.",
                 )
-                .item(key),
+                .items(key),
         )
         .group(
             SettingGroup::new()

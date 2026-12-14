@@ -220,8 +220,10 @@ pub struct AgentSettings {
     /// Off until the user turns it on.
     pub enabled: bool,
     /// Which agent a tab thread uses, unless the thread picks another.
+    #[serde(deserialize_with = "lenient_provider")]
     pub provider: AgentProvider,
     /// Which agent a Fleet thread uses; never [`AgentProvider::Custom`].
+    #[serde(deserialize_with = "lenient_provider")]
     pub fleet_provider: AgentProvider,
     /// The user's own ACP agent.
     pub custom: CustomAgent,
@@ -305,6 +307,15 @@ impl AgentProvider {
             Self::Custom => "custom",
         }
     }
+}
+
+/// An agent this Termon doesn't know (a newer one's) reads as Claude Code,
+/// so the rest of the settings still load.
+fn lenient_provider<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AgentProvider, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// The user's own ACP agent: how to start it.
@@ -483,6 +494,20 @@ mod tests {
         assert!(!json.contains("\"adapter_path\""), "{json}");
         let back = Settings::from_json(&json).unwrap();
         assert_eq!(back.agent.adapter_paths, old.agent.adapter_paths);
+    }
+
+    #[test]
+    fn an_unknown_agent_falls_back_to_claude() {
+        // A newer Termon's agent: the rest of the settings stay.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&Settings::default().to_json().unwrap()).unwrap();
+        json["agent"]["provider"] = "zed".into();
+        json["agent"]["fleet_provider"] = "zed".into();
+        json["agent"]["fleet_max_batch"] = 7.into();
+        let back = Settings::from_json(&json.to_string()).unwrap();
+        assert_eq!(back.agent.provider, AgentProvider::Claude);
+        assert_eq!(back.agent.fleet_provider, AgentProvider::Claude);
+        assert_eq!(back.agent.fleet_max_batch, 7);
     }
 
     #[test]

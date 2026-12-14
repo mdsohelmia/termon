@@ -640,3 +640,24 @@ fn bypass_lifts_only_ask_hosts() {
     assert!(levels(&health).iter().all(|(_, l)| *l == Level::ReadOnly));
     let _ = ask;
 }
+
+#[test]
+fn the_fleet_never_runs_the_users_own_agent() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let core = AppCore::start_in_memory().unwrap();
+    let agent = core.agent();
+    agent.connect_with(|| {
+        termon_agent::AgentClient::connect(termon_agent::testing::scripted_agent().0)
+    });
+    let backend = Arc::new(agent.fleet_servers(Default::default(), Target::All, JobKind::Chat));
+    let (approver, _asks) = termon_agent::approvals();
+    let opened = rt.block_on(agent.open_fleet_session(
+        termon_agent::AgentConfig::custom("/opt/my-acp".into(), Vec::new(), Vec::new()),
+        backend,
+        termon_agent::FleetStop::new(),
+        "all".into(),
+        approver,
+    ));
+    let error = opened.err().expect("refused").to_string();
+    assert!(error.contains("Fleet"), "{error}");
+}

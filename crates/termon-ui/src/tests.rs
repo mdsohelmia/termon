@@ -4487,6 +4487,23 @@ async fn the_agent_is_set_in_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn no_api_key_row_without_a_saved_key(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_settings(crate::settings::SettingsSection::Agent, window, cx)
+        })
+    })
+    .unwrap();
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(shown(cx, handle, "agent-provider-select"));
+    assert!(!exists(cx, handle, "agent-key-row".into()));
+}
+
+#[gpui_kit::test]
 async fn the_api_key_field_is_gone(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx).await;
     // A key an older Termon saved can only be forgotten, not set.
@@ -4511,6 +4528,7 @@ async fn the_api_key_field_is_gone(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(shown_key, "Forget the saved API key shows");
+    assert!(exists(cx, handle, "agent-key-row".into()));
     assert!(!exists(cx, handle, "agent-key-save".into()));
     assert!(!exists(cx, handle, "agent-key-input".into()));
 }

@@ -759,7 +759,6 @@ impl AgentPanel {
         let agent = crate::core(cx).agent();
         let settings = agent_settings(cx);
         let config = agent.adapter_config(self.provider(), &settings);
-        self.session_provider = Some(self.provider());
         type Opening =
             std::pin::Pin<Box<dyn Future<Output = Result<AgentSession, termon_core::CoreError>>>>;
         let mut job_lookup = None;
@@ -810,6 +809,7 @@ impl AgentPanel {
                 })
             }
         };
+        self.session_provider = Some(self.provider());
         self.phase = Phase::Starting { queued };
         let events = cx.spawn(async move |this, cx| {
             let AgentSession {
