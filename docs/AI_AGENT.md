@@ -305,18 +305,32 @@ a per-host report, a failed rollback first). Termon, not the prompt, decides wha
 
 ### The page
 
-- **Fleet agent** in the sidebar (`⌘6`). The scope box, **Write report**,
+- **Fleet agent** in the sidebar (`⌘6`). The scope button, **Write report**,
   **Check all servers** and **Stop all** are in the bar at the top; below
   them, the **jobs column** on the left, then the chat and the **host
   grid** on the right (see Jobs, reports and health checks).
-- **Scope:** `all`, `tag:NAME`, `host:NAME` or a bare host name, and
-  comma-separated lists (`tag:web, db-01`). Tags and names are matched
-  without regard to case (`HOST:web-01` works too). A thread's scope is
-  fixed when it starts, and **Termon enforces it**: every tool's target is
-  read within the scope, so `all` means all in scope and a host outside it
-  is treated like an Off host. The scope box is locked while a turn runs;
-  changing it between turns starts a new thread with the new scope (the
-  grid's header says "Thread scope: …" while a thread is open).
+- **Scope:** chosen with the scope button ("Choose hosts", or "Scope:
+  Prod, db-01 · 3 hosts"). Its menu has a search field and three sections,
+  **Groups**, **Tags** and **Hosts**, each item with a checkbox and how many
+  hosts it reaches; **All hosts** sits below them and clears the others
+  (ticking anything else clears it). Arrows move, Space ticks, Escape
+  closes. **Nothing is in scope until you choose**: with no hosts chosen
+  the grid asks you to choose and the message box says "Choose hosts
+  first"; `all` is only ever picked on purpose. The choice is saved when
+  the menu closes and comes back next time (`agent.fleet_scope`). An item
+  that no longer exists (a deleted or renamed group, tag or host) shows
+  struck through so you can untick it; it matches nothing.
+- **Scope text:** the choice is kept as the same text the agent's tools
+  take: `all`, `tag:NAME`, `group:NAME`, `host:NAME` or a bare host name,
+  comma-separated (`group:Prod, tag:web, db-01`). Names are matched without
+  regard to case (`HOST:web-01` works too); a group also matches by id, and
+  the picker stores a group or host whose name has a comma by its id. A
+  thread's scope is fixed when it starts, and **Termon enforces it**: every
+  tool's target is read within the scope, so `all` means all in scope and a
+  host outside it is treated like an Off host. Off hosts stay out even when
+  their group is ticked. The scope button is locked while a turn runs;
+  changing the scope between turns starts a new thread with it (the grid's
+  header says "Thread scope: …" while a thread is open).
 - **Host grid:** the hosts in scope, each with its level and a status:
   *idle* (nothing run yet), *checking…*, *ok* (last command exited 0),
   *errors* (it failed or exited non-zero), or the reason it can't be

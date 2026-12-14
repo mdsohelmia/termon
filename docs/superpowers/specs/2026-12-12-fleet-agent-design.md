@@ -102,7 +102,9 @@ Deviations from this design and that plan, on purpose:
 One AI agent that works across many servers at once — troubleshooting
 incidents, rolling out changes, and auditing health — the way a careful
 DevOps / SRE engineer would. Today's agent works on one server, in one tab;
-the fleet agent works on a scope of hosts (a tag, a list, or all) and, later,
+the fleet agent works on a scope of hosts (a group, a tag, a list, or all;
+none until the user picks, see 2026-12-14-fleet-scope-picker-design.md)
+and, later,
 on Kubernetes clusters through a control host.
 
 It may act fully on its own, but only inside limits that Termon enforces in

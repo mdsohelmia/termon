@@ -244,6 +244,15 @@ Plan: [AI_AGENT.md](AI_AGENT.md). Claude runs locally through `claude-agent-acp`
 - [ ] Settings → AI agent (adapter path, on/off), "Explain this" / "Fix this error" with the selection
 - [ ] Audit log view, per-host policy, `read_screen` / `suggest_command`, SECURITY.md
 
+## Fleet scope picker (done, 2026-12-14)
+
+Spec: [fleet scope picker](superpowers/specs/2026-12-14-fleet-scope-picker-design.md).
+
+- [x] `group:NAME` targets (name in any case, or id), for the scope and the agent's tools
+- [x] Scope button and menu: search, Groups / Tags / Hosts with counts, All hosts; missing items struck through; arrows, Space, Escape
+- [x] Nothing in scope until the user picks (no silent `all`); sending is blocked with "Choose hosts first"
+- [x] The last choice is saved (`agent.fleet_scope`)
+
 ## Risks
 
 | Risk | Mitigation |
