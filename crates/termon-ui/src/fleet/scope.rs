@@ -170,23 +170,10 @@ fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .filter(|rest| !rest.is_empty())
 }
 
-/// How the picker names a group: its name, or its id when the name has a
-/// comma (commas separate targets).
-pub(crate) fn group_target(group: &HostGroup) -> String {
-    if group.name.contains(',') {
-        group.id.to_string()
-    } else {
-        group.name.clone()
-    }
-}
-
-/// How the picker names a host: as [`group_target`] does a group.
-fn host_target(host: &HostInfo) -> String {
-    if host.name.contains(',') {
-        host.id.clone()
-    } else {
-        host.name.clone()
-    }
+/// Whether a scope part names this host or group: by id, or by name in
+/// any case (as targets match).
+fn matches_name(id: &str, name: &str, part: &str) -> bool {
+    id == part || name.to_lowercase() == part.to_lowercase()
 }
 
 /// What the picker lists and how it reads the scope, from the saved hosts.
@@ -208,6 +195,37 @@ struct Row {
 }
 
 impl Catalog {
+    /// How the picker names a group: its name, or its id when the name has
+    /// a comma (commas separate targets) or another group's name is the
+    /// same in any case (the name would match both).
+    pub(crate) fn group_target(&self, group: &HostGroup) -> String {
+        let lower = group.name.to_lowercase();
+        let shared = self
+            .groups
+            .iter()
+            .any(|g| g.id != group.id && g.name.to_lowercase() == lower);
+        if shared || group.name.contains(',') {
+            group.id.to_string()
+        } else {
+            group.name.clone()
+        }
+    }
+
+    /// How the picker names a host, as [`Self::group_target`] a group:
+    /// host names needn't be unique.
+    fn host_target(&self, host: &HostInfo) -> String {
+        let lower = host.name.to_lowercase();
+        let shared = self
+            .hosts
+            .iter()
+            .any(|h| h.id != host.id && h.name.to_lowercase() == lower);
+        if shared || host.name.contains(',') {
+            host.id.clone()
+        } else {
+            host.name.clone()
+        }
+    }
+
     /// How many hosts `scope` reaches, at their levels (Off is out).
     pub(crate) fn count(&self, scope: &str) -> usize {
         Target::parse(scope)
@@ -216,38 +234,50 @@ impl Catalog {
     }
 
     /// `selection` with each part that names something written the way
-    /// its row does, so rows show ticked whichever way the scope was typed.
+    /// its rows are, so rows show ticked whichever way the scope was typed.
+    /// A name that matches several shows them all ticked.
     pub(crate) fn canonical(&self, selection: &Selection) -> Selection {
         let mut out = Selection::default();
         for item in selection.items() {
-            let item = match item {
-                Item::Group(name) => {
-                    Item::Group(self.find_group(&name).map(group_target).unwrap_or(name))
-                }
-                Item::Host(name) => {
-                    Item::Host(self.find_host(&name).map(host_target).unwrap_or(name))
-                }
-                item => item,
+            let matched: Vec<Item> = match &item {
+                Item::Group(name) => self
+                    .groups
+                    .iter()
+                    .filter(|g| matches_name(&g.id.to_string(), &g.name, name))
+                    .map(|g| Item::Group(self.group_target(g)))
+                    .collect(),
+                Item::Host(name) => self
+                    .hosts
+                    .iter()
+                    .filter(|h| matches_name(&h.id, &h.name, name))
+                    .map(|h| Item::Host(self.host_target(h)))
+                    .collect(),
+                _ => vec![],
             };
-            if !out.contains(&item) {
-                out.add(item);
+            let items = if matched.is_empty() {
+                vec![item]
+            } else {
+                matched
+            };
+            for item in items {
+                if !out.contains(&item) {
+                    out.add(item);
+                }
             }
         }
         out
     }
 
     fn find_group(&self, name: &str) -> Option<&HostGroup> {
-        let lower = name.to_lowercase();
         self.groups
             .iter()
-            .find(|g| g.id.to_string() == name || g.name.to_lowercase() == lower)
+            .find(|g| matches_name(&g.id.to_string(), &g.name, name))
     }
 
     fn find_host(&self, name: &str) -> Option<&HostInfo> {
-        let lower = name.to_lowercase();
         self.hosts
             .iter()
-            .find(|h| h.id == name || h.name.to_lowercase() == lower)
+            .find(|h| matches_name(&h.id, &h.name, name))
     }
 
     /// Every tag on a saved host, lower-cased, sorted.
@@ -282,7 +312,7 @@ impl Catalog {
         groups.sort_by_key(|g| g.name.to_lowercase());
         let mut group_rows: Vec<Row> = groups
             .iter()
-            .map(|g| row(Item::Group(group_target(g)), g.name.clone(), false))
+            .map(|g| row(Item::Group(self.group_target(g)), g.name.clone(), false))
             .collect();
         let tags = self.tags();
         let mut tag_rows: Vec<Row> = tags
@@ -293,7 +323,7 @@ impl Catalog {
         hosts.sort_by_key(|h| h.name.to_lowercase());
         let mut host_rows: Vec<Row> = hosts
             .iter()
-            .map(|h| row(Item::Host(host_target(h)), h.name.clone(), false))
+            .map(|h| row(Item::Host(self.host_target(h)), h.name.clone(), false))
             .collect();
         for item in selection.items() {
             match &item {
@@ -606,20 +636,97 @@ mod tests {
         assert!(!selection.contains(&Item::All));
     }
 
+    fn info(id: &str, name: &str, group: Option<&HostGroup>) -> HostInfo {
+        HostInfo {
+            id: id.into(),
+            name: name.into(),
+            tags: vec![],
+            group: group.map(|g| termon_fleet::HostGroupInfo {
+                id: g.id.to_string(),
+                name: g.name.clone(),
+            }),
+        }
+    }
+
+    #[test]
+    fn ticking_one_of_two_same_named_hosts_scopes_only_it() {
+        let catalog = Catalog {
+            hosts: vec![
+                info("h1", "web", None),
+                info("h2", "WEB", None),
+                info("h3", "db", None),
+            ],
+            groups: vec![],
+            levels: Levels::default(),
+        };
+        let rows = catalog.rows(&Selection::default(), "");
+        let hosts: Vec<Item> = rows
+            .iter()
+            .find(|(title, _)| *title == "Hosts")
+            .unwrap()
+            .1
+            .iter()
+            .map(|r| r.item.clone())
+            .collect();
+        assert!(hosts.contains(&Item::Host("h1".into())), "{hosts:?}");
+        assert!(hosts.contains(&Item::Host("h2".into())));
+        assert!(
+            hosts.contains(&Item::Host("db".into())),
+            "unique names stay readable"
+        );
+        let mut selection = Selection::default();
+        selection.toggle(Item::Host("h1".into()));
+        assert_eq!(catalog.count(&selection.to_scope()), 1);
+        // A typed name that means both shows both ticked, so either can go.
+        let typed = catalog.canonical(&Selection::parse("host:web"));
+        assert!(typed.contains(&Item::Host("h1".into())));
+        assert!(typed.contains(&Item::Host("h2".into())));
+    }
+
+    #[test]
+    fn groups_differing_only_in_case_are_stored_by_id() {
+        let upper = HostGroup {
+            id: GroupId::new(),
+            name: "Ünits".into(),
+        };
+        let lower = HostGroup {
+            id: GroupId::new(),
+            name: "ünits".into(),
+        };
+        let catalog = Catalog {
+            hosts: vec![info("h1", "a", Some(&upper)), info("h2", "b", Some(&lower))],
+            groups: vec![upper.clone(), lower.clone()],
+            levels: Levels::default(),
+        };
+        assert_eq!(catalog.group_target(&upper), upper.id.to_string());
+        let mut selection = Selection::default();
+        selection.toggle(Item::Group(catalog.group_target(&upper)));
+        assert_eq!(catalog.count(&selection.to_scope()), 1);
+        assert_eq!(
+            catalog.label(&selection.to_scope()),
+            "Scope: Ünits · 1 host"
+        );
+    }
+
     #[test]
     fn a_group_with_a_comma_is_stored_by_id() {
         let plain = HostGroup {
             id: GroupId::new(),
             name: "Prod".into(),
         };
-        assert_eq!(group_target(&plain), "Prod");
+        let catalog = Catalog {
+            hosts: vec![],
+            groups: vec![],
+            levels: Levels::default(),
+        };
+        assert_eq!(catalog.group_target(&plain), "Prod");
         let comma = HostGroup {
             id: GroupId::new(),
             name: "a,b".into(),
         };
-        assert_eq!(group_target(&comma), comma.id.to_string());
+        assert_eq!(catalog.group_target(&comma), comma.id.to_string());
         let mut selection = Selection::default();
-        selection.toggle(Item::Group(group_target(&comma)));
+        selection.toggle(Item::Group(catalog.group_target(&comma)));
         assert_eq!(
             Selection::parse(&selection.to_scope()),
             selection,
