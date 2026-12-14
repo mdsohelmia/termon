@@ -135,8 +135,10 @@ any other can be added as the user's **own agent**.
   agent, in a scratch folder, is asked to run `id`, read `secret.txt` and
   write `made.txt` with its own tools, and none of it happens. The tests are
   `#[ignore]`d (they need the agent's sign-in) and are re-run when a pinned
-  version changes. Claude Code's isolation was checked earlier (below);
-  Codex and Gemini CLI haven't been run yet, so they aren't offered.
+  version changes. **Claude Code passed (2026-12-14, claude-agent-acp
+  0.117.1, real login):** it said it had only Termon's tools, ran nothing,
+  read nothing and wrote nothing here. Codex and Gemini CLI haven't been run
+  yet, so they aren't offered.
 
 ## Goal
 

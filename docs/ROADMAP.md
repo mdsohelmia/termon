@@ -275,7 +275,8 @@ Spec: [agent providers](superpowers/specs/2026-12-14-agent-providers-design.md).
 - [x] Termon does no sign-in and keeps no API key; an old saved key can be forgotten
 - [x] Agent menu per thread and default in Settings; model and effort kept per agent; one adapter per agent
 - [x] The user's own agent asks once per command, tab threads only (never Fleet)
-- [ ] Live test (`live_profiles.rs`) run for Claude Code, Codex and Gemini CLI; Codex and Gemini offered only once theirs passes
+- [x] Live test (`live_profiles.rs`) passed for Claude Code (2026-12-14, adapter 0.117.1)
+- [ ] Live test for Codex and Gemini CLI; they're offered only once theirs passes
 
 ## GPUI Kit 1.0 (done, 2026-12-14)
 
