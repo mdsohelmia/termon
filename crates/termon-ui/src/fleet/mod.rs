@@ -67,7 +67,9 @@ fn level_label(level: Level) -> &'static str {
 
 /// The grid's header: the scope it shows, and whose it is.
 fn scope_label(scope: &str, of_thread: bool) -> String {
-    if of_thread {
+    if scope.is_empty() {
+        "Scope: no hosts".into()
+    } else if of_thread {
         format!("Thread scope: {scope}")
     } else {
         format!("Scope: {scope}")
@@ -76,10 +78,17 @@ fn scope_label(scope: &str, of_thread: bool) -> String {
 
 impl FleetPage {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // The last scope chosen; none (not all) until the user picks.
+        let saved = SettingsModel::global(cx)
+            .read(cx)
+            .settings()
+            .agent
+            .fleet_scope
+            .clone();
         let scope = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Scope: all, tag:web, or host names")
-                .default_value("all")
+                .placeholder("Scope: all, tag:web, group:NAME, or host names")
+                .default_value(saved)
         });
         let panel = cx.new(|cx| AgentPanel::fleet(scope.clone(), window, cx));
         let jobs = cx.new(JobsList::new);
@@ -242,15 +251,7 @@ impl FleetPage {
         if let Some(scope) = self.panel.read(cx).session_scope() {
             return (scope.to_owned(), true);
         }
-        let text = self.scope.read(cx).value().trim().to_owned();
-        (
-            if text.is_empty() {
-                "all".to_owned()
-            } else {
-                text
-            },
-            false,
-        )
+        (self.scope.read(cx).value().trim().to_owned(), false)
     }
 
     /// The hosts the scope names, with their levels and runs; or why the
@@ -279,6 +280,15 @@ impl FleetPage {
         let c = colors(cx);
         let (scope, of_thread) = self.shown_scope(cx);
         let body = match self.cards(&scope, cx) {
+            _ if scope.is_empty() => vec![
+                div()
+                    .id("fleet-scope-empty")
+                    .test_support()
+                    .text_xs()
+                    .text_color(c.muted)
+                    .child("Choose which hosts the agent works on.")
+                    .into_any_element(),
+            ],
             Err(why) => vec![
                 div()
                     .id("fleet-scope-error")

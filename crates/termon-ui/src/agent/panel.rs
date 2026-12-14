@@ -511,15 +511,18 @@ impl AgentPanel {
         self.session_scope.as_deref()
     }
 
-    /// The scope box's text, as a session would take it.
+    /// The scope box's text, as a session would take it. Empty is no
+    /// hosts, never all of them.
     fn scope_text(&self, cx: &App) -> Option<String> {
         match &self.target {
-            Target::Fleet { scope, .. } => Some(match scope.read(cx).value().trim() {
-                "" => "all".to_owned(),
-                s => s.to_owned(),
-            }),
+            Target::Fleet { scope, .. } => Some(scope.read(cx).value().trim().to_owned()),
             Target::Host(_) => None,
         }
+    }
+
+    /// A fleet panel whose hosts aren't chosen yet: nothing may start.
+    fn needs_scope(&self, cx: &App) -> bool {
+        self.scope_text(cx).is_some_and(|scope| scope.is_empty())
     }
 
     /// Ends the session, if any: the next message starts a new one.
@@ -558,7 +561,12 @@ impl AgentPanel {
             return;
         }
         self.end_session();
-        if self.thread.is_empty() {
+        if scope.is_empty() {
+            if !self.thread.is_empty() {
+                self.thread
+                    .notice("No hosts are chosen: choose hosts before your next message.");
+            }
+        } else if self.thread.is_empty() {
             self._rewarm = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(500))
@@ -618,7 +626,7 @@ impl AgentPanel {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_owned();
-        if text.is_empty() || self.phase.busy() || self.gate(cx).is_some() {
+        if text.is_empty() || self.phase.busy() || self.gate(cx).is_some() || self.needs_scope(cx) {
             return;
         }
         if self.submit(text.clone(), text, cx) {
@@ -685,6 +693,7 @@ impl AgentPanel {
         matches!(self.target, Target::Fleet { .. })
             && !self.plan_running()
             && self.gate(cx).is_none()
+            && !self.needs_scope(cx)
     }
 
     /// Ends the thread and starts a health check of every host in scope,
@@ -723,7 +732,7 @@ impl AgentPanel {
 
     /// Opens a session; `queued` goes out once it's ready.
     fn start(&mut self, queued: Option<String>, cx: &mut Context<Self>) {
-        if self.gate(cx).is_some() {
+        if self.gate(cx).is_some() || self.needs_scope(cx) {
             return;
         }
         let (approver, mut asks) = approvals();
@@ -2247,7 +2256,7 @@ impl AgentPanel {
                 })
             }
         });
-        let can_send = !self.phase.busy();
+        let can_send = !self.phase.busy() && !self.needs_scope(cx);
         // The settings shrink and clip; Send / Stop always shows.
         let settings = h_flex()
             .flex_1()
@@ -2354,6 +2363,16 @@ impl AgentPanel {
                         } else {
                             "Working…"
                         }),
+                )
+            })
+            .when(self.needs_scope(cx), |this| {
+                this.child(
+                    div()
+                        .id("agent-needs-scope")
+                        .test_support()
+                        .text_xs()
+                        .text_color(c.muted)
+                        .child("Choose hosts first."),
                 )
             })
             .child(Textarea::new(&self.composer).appearance(false).small())

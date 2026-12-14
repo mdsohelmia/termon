@@ -5393,8 +5393,8 @@ async fn tag_levels_and_autonomous_hosts_are_set_in_settings(cx: &mut TestAppCon
     );
 }
 
-/// Opens the Fleet page and returns it.
-fn show_fleet(
+/// Opens the Fleet page as the user finds it, and returns it.
+fn open_fleet_page(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     workspace: &Entity<Workspace>,
@@ -5405,6 +5405,19 @@ fn show_fleet(
     .unwrap();
     cx.run_until_parked();
     cx.update(|cx| workspace.read(cx).fleet_page().clone())
+}
+
+/// Opens the Fleet page with every host in scope, and returns it.
+fn show_fleet(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+) -> Entity<crate::fleet::FleetPage> {
+    let page = open_fleet_page(cx, handle, workspace);
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("all", window, cx)
+    });
+    page
 }
 
 fn fleet_do(
@@ -5514,6 +5527,62 @@ async fn a_fleet_threads_scope_is_fixed_when_it_opens(cx: &mut TestAppContext) {
     );
     press_stop_all(cx, handle);
     settle(cx, |cx| !page.read(cx).busy(cx));
+}
+
+#[gpui_kit::test]
+async fn the_fleet_starts_with_no_hosts_in_scope(cx: &mut TestAppContext) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(termon_ssh::testing::TestServer::start(
+        &[termon_ssh::testing::MethodKind::Password],
+        None,
+    ));
+    let (handle, workspace) = open_workspace(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    let host = add_fleet_host(cx, &server, "web-01").await;
+    let page = open_fleet_page(cx, handle, &workspace);
+    render(cx, handle);
+    assert!(exists(cx, handle, "fleet-scope-empty".into()));
+    assert!(!exists(cx, handle, format!("fleet-host-{}", host.id)));
+    assert!(exists(cx, handle, "agent-needs-scope".into()));
+
+    // Nothing opens and nothing is sent until hosts are chosen.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("hi", window, cx)
+    });
+    cx.run_until_parked();
+    assert!(seen.sessions().is_empty());
+    assert!(!cx.update(|cx| fleet_transcript(&page, cx)).contains("hi"));
+    assert!(!cx.update(|cx| page.read(cx).panel().read(cx).can_check_all(cx)));
+
+    // Choosing hosts lets the message go.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("all", window, cx)
+    });
+    render(cx, handle);
+    assert!(!exists(cx, handle, "agent-needs-scope".into()));
+    assert!(exists(cx, handle, format!("fleet-host-{}", host.id)));
+    drop(runtime);
+}
+
+#[gpui_kit::test]
+async fn only_an_empty_scope_blocks_sending(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    let _seen = use_scripted_agent(cx, handle);
+    let page = open_fleet_page(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("tag:nothing-here", window, cx)
+    });
+    render(cx, handle);
+    assert!(exists(cx, handle, "fleet-no-hosts".into()));
+    assert!(!exists(cx, handle, "fleet-scope-empty".into()));
+    assert!(!exists(cx, handle, "agent-needs-scope".into()));
+    // A blank scope is no scope, not all.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("  ", window, cx)
+    });
+    render(cx, handle);
+    assert!(exists(cx, handle, "fleet-scope-empty".into()));
+    assert!(exists(cx, handle, "agent-needs-scope".into()));
 }
 
 #[gpui_kit::test]
