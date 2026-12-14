@@ -8832,7 +8832,7 @@ dependencies = [
 
 [[package]]
 name = "termon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8845,7 +8845,7 @@ dependencies = [
 
 [[package]]
 name = "termon-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-rmcp",
@@ -8863,7 +8863,7 @@ dependencies = [
 
 [[package]]
 name = "termon-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures-lite",
  "serde",
@@ -8891,11 +8891,11 @@ dependencies = [
 
 [[package]]
 name = "termon-fleet"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "termon-hosts"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "termon-keys",
@@ -8905,7 +8905,7 @@ dependencies = [
 
 [[package]]
 name = "termon-keys"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -8918,7 +8918,7 @@ dependencies = [
 
 [[package]]
 name = "termon-platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "directories",
  "thiserror 2.0.21",
@@ -8926,7 +8926,7 @@ dependencies = [
 
 [[package]]
 name = "termon-rollout"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -8937,7 +8937,7 @@ dependencies = [
 
 [[package]]
 name = "termon-secrets"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "keyring",
  "thiserror 2.0.21",
@@ -8948,7 +8948,7 @@ dependencies = [
 
 [[package]]
 name = "termon-settings"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -8956,7 +8956,7 @@ dependencies = [
 
 [[package]]
 name = "termon-sftp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "russh-sftp",
  "termon-secrets",
@@ -8968,7 +8968,7 @@ dependencies = [
 
 [[package]]
 name = "termon-snippets"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "termon-hosts",
  "thiserror 2.0.21",
@@ -8977,7 +8977,7 @@ dependencies = [
 
 [[package]]
 name = "termon-ssh"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "russh",
  "russh-sftp",
@@ -8992,7 +8992,7 @@ dependencies = [
 
 [[package]]
 name = "termon-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "sqlx",
  "termon-hosts",
@@ -9009,7 +9009,7 @@ dependencies = [
 
 [[package]]
 name = "termon-suggest"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -9018,7 +9018,7 @@ dependencies = [
 
 [[package]]
 name = "termon-sync"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -9034,14 +9034,14 @@ dependencies = [
 
 [[package]]
 name = "termon-terminal"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "alacritty_terminal",
 ]
 
 [[package]]
 name = "termon-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "directories",
