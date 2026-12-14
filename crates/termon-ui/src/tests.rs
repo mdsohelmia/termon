@@ -4154,6 +4154,321 @@ fn agent_header(workspace: &Entity<Workspace>, cx: &App) -> (String, Vec<(String
         .unwrap_or_default()
 }
 
+/// The tab's agent panel, opened and warm.
+async fn open_tab_agent(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+) -> Entity<crate::agent::AgentPanel> {
+    press_for(cx, handle, &crate::agent::ToggleAgent);
+    let panel = |cx: &App| {
+        workspace
+            .read(cx)
+            .active_session(cx)
+            .and_then(|session| session.read(cx).agent_panel())
+    };
+    settle_slowly(cx, "the warm thread", |cx| {
+        panel(cx).is_some_and(|panel| panel.read(cx).is_ready())
+    });
+    cx.update(|cx| panel(cx).unwrap())
+}
+
+fn pick_label(cx: &mut TestAppContext, handle: AnyWindowHandle, menu: &str, label: &str) {
+    use gpui_kit::test::TestQueryExt as _;
+    click(cx, handle, menu);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let item = window.find_by_label(label);
+        click_point(window, item.bounds().center(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn mine(trusted: bool) -> impl FnOnce(&mut termon_settings::Settings) {
+    move |s| {
+        s.agent.custom.name = "Mine".into();
+        s.agent.custom.command = "/opt/my-acp".into();
+        if trusted {
+            s.agent.custom_trusted = vec!["/opt/my-acp".into()];
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn switching_agent_starts_a_new_thread(cx: &mut TestAppContext) {
+    use termon_settings::AgentProvider;
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    set_agent(cx, handle, mine(true));
+    let panel = open_tab_agent(cx, handle, &workspace).await;
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).provider_for_test()),
+        AgentProvider::Claude
+    );
+    assert!(exists(cx, handle, "agent-provider".into()));
+
+    // A model picked on Claude stays Claude's.
+    pick_label(cx, handle, "agent-option-model", "Sonnet");
+    settle(cx, |cx| {
+        panel
+            .read(cx)
+            .header_state()
+            .1
+            .contains(&("model".into(), "sonnet".into()))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("hello", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "the reply", |cx| !panel.read(cx).is_busy());
+
+    pick_label(cx, handle, "agent-provider", "Mine");
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).provider_for_test()),
+        AgentProvider::Custom
+    );
+    let transcript = cx.update(|cx| agent_transcript(&workspace, cx));
+    assert!(
+        transcript
+            .iter()
+            .any(|l| l.contains("Your next message starts a new thread with Mine.")),
+        "{transcript:?}"
+    );
+    let agent = cx.update(|cx| SettingsModel::global(cx).read(cx).settings().agent.clone());
+    assert_eq!(agent.provider, AgentProvider::Custom);
+
+    let opened = seen.sessions().len();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("again", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_slowly(cx, "the new thread", |cx| {
+        seen.sessions().len() > opened && !panel.read(cx).is_busy()
+    });
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).session_provider_for_test()),
+        Some(AgentProvider::Custom)
+    );
+    // Custom has no model choice of its own: the session keeps its default.
+    assert!(
+        cx.update(|cx| panel.read(cx).header_state().1)
+            .contains(&("model".into(), "opus".into()))
+    );
+    let agent = cx.update(|cx| SettingsModel::global(cx).read(cx).settings().agent.clone());
+    assert_eq!(
+        agent.choices_for(AgentProvider::Claude).model.as_deref(),
+        Some("sonnet")
+    );
+    assert_eq!(agent.choices_for(AgentProvider::Custom).model, None);
+}
+
+#[gpui_kit::test]
+async fn a_custom_agent_asks_once(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    use termon_settings::AgentProvider;
+    let (_runtime, _server, handle, workspace) = live_session(cx).await;
+    use_scripted_agent(cx, handle);
+    set_agent(cx, handle, mine(false));
+    let panel = open_tab_agent(cx, handle, &workspace).await;
+    let press = |cx: &mut TestAppContext, label: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let button = window.find_by_label(label);
+            click_point(window, button.bounds().center(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let provider = |cx: &mut TestAppContext| cx.update(|cx| panel.read(cx).provider_for_test());
+    let trusted = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            SettingsModel::global(cx)
+                .read(cx)
+                .settings()
+                .agent
+                .custom_trusted
+                .clone()
+        })
+    };
+
+    pick_label(cx, handle, "agent-provider", "Mine");
+    press(cx, "Cancel");
+    assert_eq!(provider(cx), AgentProvider::Claude);
+    assert!(trusted(cx).is_empty());
+
+    pick_label(cx, handle, "agent-provider", "Mine");
+    press(cx, "Use it");
+    assert_eq!(provider(cx), AgentProvider::Custom);
+    assert_eq!(trusted(cx), ["/opt/my-acp"]);
+    // The empty thread names it, and where what you write goes.
+    assert!(shown(cx, handle, "agent-intro"));
+    let intro = cx.update(|cx| panel.read(cx).intro_text(cx)).join(" ");
+    assert!(intro.contains("Mine"), "{intro}");
+    assert!(intro.contains("sent to the agent's provider"), "{intro}");
+
+    // Asked once: switching back and again doesn't ask.
+    pick_label(cx, handle, "agent-provider", "Claude Code");
+    assert_eq!(provider(cx), AgentProvider::Claude);
+    pick_label(cx, handle, "agent-provider", "Mine");
+    assert_eq!(provider(cx), AgentProvider::Custom);
+}
+
+#[gpui_kit::test]
+async fn fleet_never_runs_a_custom_agent(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    use termon_settings::AgentProvider;
+    let (handle, workspace) = open_workspace(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    set_agent(cx, handle, mine(true));
+    set_agent(cx, handle, |s| s.agent.provider = AgentProvider::Custom);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).provider_for_test()),
+        AgentProvider::Claude
+    );
+    click(cx, handle, "agent-provider");
+    let offered = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find_all_by_label("Mine").len()
+        })
+        .unwrap();
+    assert_eq!(offered, 0, "Custom isn't offered in Fleet");
+    cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.new_thread_for_test(window, cx))
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        !seen.sessions().is_empty() && panel.read(cx).session_provider_for_test().is_some()
+    });
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).session_provider_for_test()),
+        Some(AgentProvider::Claude)
+    );
+}
+
+#[gpui_kit::test]
+async fn the_agent_is_set_in_settings(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::InputEvent;
+    use gpui_kit::component::select::{SelectEvent, SelectState};
+    use gpui_kit::test::TestQueryExt as _;
+    use termon_settings::AgentProvider;
+    let (handle, workspace) = open_workspace(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_settings(crate::settings::SettingsSection::Agent, window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let page = cx.update(|cx| workspace.read(cx).settings_page());
+    let (select, [name, command], [args, env]) = cx.update(|cx| page.read(cx).agent_inputs(cx));
+    let agent = |cx: &mut TestAppContext| {
+        cx.update(|cx| SettingsModel::global(cx).read(cx).settings().agent.clone())
+    };
+    let options = |cx: &mut TestAppContext| cx.update(|cx| page.read(cx).agent_choices(cx));
+    // Only shipped agents until the user's own has a command.
+    assert_eq!(options(cx), ["Claude Code"]);
+
+    // The user's own agent: saved when a field loses focus.
+    cx.update_window(handle, |_, window, cx| {
+        name.update(cx, |i, cx| i.set_value("Mine", window, cx));
+        command.update(cx, |i, cx| i.set_value(" /opt/my-acp ", window, cx));
+        args.update(cx, |i, cx| i.set_value("--acp\n\n  --quiet ", window, cx));
+        env.update(cx, |i, cx| {
+            i.set_value("MY_HOME=/tmp/x\nnot a pair\n", window, cx)
+        });
+    })
+    .unwrap();
+    cx.update(|cx| {
+        name.update(cx, |_, cx| cx.emit(InputEvent::Blur));
+        command.update(cx, |_, cx| cx.emit(InputEvent::Blur));
+        args.update(cx, |_, cx| cx.emit(InputEvent::Blur));
+        env.update(cx, |_, cx| cx.emit(InputEvent::Blur));
+    });
+    cx.run_until_parked();
+    let custom = agent(cx).custom;
+    assert_eq!(custom.name, "Mine");
+    assert_eq!(custom.command, "/opt/my-acp");
+    assert_eq!(custom.args, ["--acp", "--quiet"]);
+    assert_eq!(custom.env, [("MY_HOME".to_owned(), "/tmp/x".to_owned())]);
+    assert_eq!(options(cx), ["Claude Code", "Mine"]);
+
+    // Picking it asks once, as the panel does.
+    let pick = |cx: &mut TestAppContext, label: &str| {
+        let label = gpui_kit::SharedString::from(label.to_owned());
+        cx.update_window(handle, |_, window, cx| {
+            select.update(
+                cx,
+                |state: &mut SelectState<Vec<gpui_kit::SharedString>>, cx| {
+                    state.set_selected_value(&label, window, cx);
+                    cx.emit(SelectEvent::Confirm(Some(label.clone())));
+                },
+            )
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let press = |cx: &mut TestAppContext, label: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let button = window.find_by_label(label);
+            click_point(window, button.bounds().center(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    pick(cx, "Mine");
+    press(cx, "Cancel");
+    assert_eq!(agent(cx).provider, AgentProvider::Claude);
+    assert_eq!(
+        cx.update(|cx| select.read(cx).selected_value().cloned())
+            .as_deref(),
+        Some("Claude Code")
+    );
+    pick(cx, "Mine");
+    press(cx, "Use it");
+    assert_eq!(agent(cx).provider, AgentProvider::Custom);
+    assert_eq!(agent(cx).custom_trusted, ["/opt/my-acp"]);
+}
+
+#[gpui_kit::test]
+async fn the_api_key_field_is_gone(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    // A key an older Termon saved can only be forgotten, not set.
+    let saved = cx.update(|cx| crate::core(cx).agent().save_api_key_for_test("sk-old"));
+    saved.await.unwrap();
+    let has = cx.update(|cx| crate::core(cx).agent().has_saved_api_key());
+    assert!(has.await.unwrap(), "the key is saved");
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_settings(crate::settings::SettingsSection::Agent, window, cx)
+        })
+    })
+    .unwrap();
+    // The keyring answers off the UI thread.
+    let mut shown_key = false;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if exists(cx, handle, "agent-forget-key".into()) {
+            shown_key = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(shown_key, "Forget the saved API key shows");
+    assert!(!exists(cx, handle, "agent-key-save".into()));
+    assert!(!exists(cx, handle, "agent-key-input".into()));
+}
+
 #[gpui_kit::test]
 async fn claude_asks_before_running_a_command_on_the_tab_server(cx: &mut TestAppContext) {
     let (_runtime, server, handle, workspace) = live_session(cx).await;

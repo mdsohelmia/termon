@@ -29,10 +29,13 @@ use termon_agent::{
 };
 use termon_core::SessionInput;
 use termon_hosts::HostId;
-use termon_settings::{AgentMode, AgentSettings, HostAccess};
+use termon_settings::{AgentMode, AgentProvider, AgentSettings, HostAccess};
 
 use super::diff::Kind;
 use super::options::{Preferred, button_label, from_saved, next_change, shown, to_saved};
+use super::providers::{
+    about_sign_in, agent_name, custom_trusted, offered, privacy, starting_provider,
+};
 use super::thread::{Item, Rollout, Thread, ToolState, stage_line, state_text, tool_name};
 use crate::settings::SettingsModel;
 use crate::theme::colors::colors;
@@ -40,12 +43,6 @@ use crate::theme::tokens::{RADIUS_SM, RADIUS_XS};
 
 /// Most events applied in one UI update.
 const EVENT_BATCH: usize = 256;
-
-/// The agent behind the panel. The UI says "AI" everywhere else, so other
-/// ACP agents can sit behind it later.
-const AGENT_NAME: &str = "Claude Code";
-/// Who receives what the agent sees.
-const AGENT_PROVIDER: &str = "Anthropic";
 
 /// The panel's width beside the terminal.
 const WIDTH: f32 = 420.;
@@ -224,6 +221,10 @@ pub(crate) struct AgentPanel {
     /// Fleet Bypass permissions: Ask hosts run without asking, for this
     /// thread only.
     fleet_bypass: bool,
+    /// Which agent the next session runs; picked in the toolbar.
+    provider: AgentProvider,
+    /// Which agent the open session runs.
+    session_provider: Option<AgentProvider>,
     /// The kinds of Claude's options already matched to the user's choice
     /// in this session (or picked in it).
     options_done: Vec<OptionKind>,
@@ -396,6 +397,8 @@ impl AgentPanel {
             session_scope: None,
             fleet_servers: None,
             fleet_bypass: false,
+            provider: starting_provider(&settings, fleet),
+            session_provider: None,
             options_done: Vec::new(),
             job_kind: termon_core::JobKind::Chat,
             job: None,
@@ -548,6 +551,7 @@ impl AgentPanel {
             }
         }
         self.options_done.clear();
+        self.session_provider = None;
         self.session_scope = None;
         self.fleet_servers = None;
         self.job = None;
@@ -753,6 +757,7 @@ impl AgentPanel {
         let agent = crate::core(cx).agent();
         let settings = agent_settings(cx);
         let config = agent.adapter_config(self.provider(), &settings);
+        self.session_provider = Some(self.provider());
         type Opening =
             std::pin::Pin<Box<dyn Future<Output = Result<AgentSession, termon_core::CoreError>>>>;
         let mut job_lookup = None;
@@ -958,6 +963,7 @@ impl AgentPanel {
     }
 
     fn failed(&mut self, error: String, cx: &mut Context<Self>) {
+        let provider = self.session_provider.unwrap_or(self.provider);
         let queued = match std::mem::replace(&mut self.phase, Phase::Off) {
             Phase::Starting { queued } => queued,
             _ => None,
@@ -968,8 +974,13 @@ impl AgentPanel {
         if queued.is_none() && self.thread.is_empty() {
             tracing::warn!(%error, "the agent didn't warm up");
         } else {
-            self.thread
-                .notice(format!("Couldn’t start {AGENT_NAME}: {error}"));
+            let name = agent_name(provider, &agent_settings(cx));
+            let mut notice = format!("Couldn’t start {name}: {error}");
+            if about_sign_in(&error) {
+                let hint = termon_agent::profile(termon_core::provider_of(provider)).sign_in;
+                notice = format!("{notice}\n{hint}");
+            }
+            self.thread.notice(notice);
         }
         self.changed(cx);
     }
@@ -1409,8 +1420,89 @@ impl AgentPanel {
     }
 
     /// Which agent this panel's threads run.
-    fn provider(&self) -> termon_settings::AgentProvider {
-        termon_settings::AgentProvider::Claude
+    fn provider(&self) -> AgentProvider {
+        self.provider
+    }
+
+    /// Picks the agent for the next thread. The user's own agent asks once
+    /// per command, since Termon can't switch off its own tools.
+    fn pick_provider(
+        &mut self,
+        provider: AgentProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if provider == self.provider || self.phase.busy() {
+            return;
+        }
+        let settings = agent_settings(cx);
+        if provider == AgentProvider::Custom && !custom_trusted(&settings) {
+            let command = settings.custom.command.trim().to_owned();
+            let this = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let (this, command) = (this.clone(), command.clone());
+                alert
+                    .title(format!(
+                        "Use {}?",
+                        agent_name(AgentProvider::Custom, &settings)
+                    ))
+                    .description(super::providers::CUSTOM_WARNING)
+                    .confirm()
+                    .ok_text("Use it")
+                    .ok_variant(ButtonVariant::Danger)
+                    .on_ok(move |_, window, cx| {
+                        let command = command.clone();
+                        let _ = this.update(cx, |this, cx| {
+                            crate::settings::change(
+                                move |s| {
+                                    if !s.agent.custom_trusted.contains(&command) {
+                                        s.agent.custom_trusted.push(command);
+                                    }
+                                },
+                                window,
+                                cx,
+                            );
+                            this.set_provider(AgentProvider::Custom, window, cx);
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+        self.set_provider(provider, window, cx);
+    }
+
+    fn set_provider(
+        &mut self,
+        provider: AgentProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider = provider;
+        let fleet = self.host().is_none();
+        crate::settings::change(
+            move |s| {
+                if fleet {
+                    s.agent.fleet_provider = provider;
+                } else {
+                    s.agent.provider = provider;
+                }
+            },
+            window,
+            cx,
+        );
+        if !matches!(self.phase, Phase::Off) && self.session_provider != Some(provider) {
+            self.end_session();
+        }
+        if self.thread.is_empty() {
+            self.warm(cx);
+        } else if self.session_provider.is_none() {
+            let name = agent_name(provider, &agent_settings(cx));
+            self.thread.notice(format!(
+                "Your next message starts a new thread with {name}."
+            ));
+        }
+        self.changed(cx);
     }
 
     /// Asks the open session for the user's model and effort, one at a time.
@@ -1453,6 +1545,33 @@ impl AgentPanel {
             .title()
             .cloned()
             .unwrap_or_else(|| "New Thread".into());
+        let weak = cx.entity().downgrade();
+        let fleet = self.host().is_none();
+        let current = self.provider;
+        let settings = agent_settings(cx);
+        let agents: Vec<(AgentProvider, SharedString)> = offered(&settings, fleet)
+            .into_iter()
+            .map(|p| (p, SharedString::from(agent_name(p, &settings))))
+            .collect();
+        let current_name = SharedString::from(agent_name(current, &settings));
+        let agent_menu = {
+            let weak = weak.clone();
+            move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                agents.iter().fold(menu, |menu, (provider, name)| {
+                    let (weak, provider) = (weak.clone(), *provider);
+                    menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .accessibility_label(name.clone())
+                            .checked(provider == current)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.pick_provider(provider, window, cx)
+                                });
+                            }),
+                    )
+                })
+            }
+        };
         h_flex()
             .h(px(40.))
             .flex_none()
@@ -1474,6 +1593,17 @@ impl AgentPanel {
                     .overflow_hidden()
                     .text_ellipsis()
                     .child(title),
+            )
+            .child(
+                Button::new("agent-provider")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Bot))
+                    .label(current_name)
+                    .tooltip("Which agent the next thread runs")
+                    .disabled(self.phase.busy())
+                    .dropdown_caret(true)
+                    .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomRight, agent_menu),
             )
             .children(self.thread.usage().map(|(used, size)| {
                 div()
@@ -2553,24 +2683,25 @@ impl AgentPanel {
     fn render_gate(&self, gate: Gate, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let host = self.host();
+        let name = agent_name(self.provider, &agent_settings(cx));
+        let privacy = privacy(self.provider);
         let (title, text, button): (&str, String, &str) = match gate {
             Gate::Disabled if host.is_none() => (
                 "The AI agent is off",
                 format!(
-                    "Turn the agent on to ask {AGENT_NAME} about your servers. It runs on \
+                    "Turn the agent on to ask {name} about your servers. It runs on \
                      this computer and reaches them only through Termon, within each host's \
-                     level. What you write, and what its tools return, is sent to \
-                     {AGENT_PROVIDER}."
+                     level. What you write, and what its tools return, is {privacy}."
                 ),
                 "Turn on",
             ),
             Gate::Disabled => (
                 "The AI agent is off",
                 format!(
-                    "Turn it on to ask {AGENT_NAME} about this server. It runs on this \
+                    "Turn it on to ask {name} about this server. It runs on this \
                      computer and reaches the server only through Termon; commands and edits \
-                     wait for your OK. What you write, and what its tools return, is sent \
-                     to {AGENT_PROVIDER}."
+                     wait for your OK. What you write, and what its tools return, is \
+                     {privacy}."
                 ),
                 "Turn on",
             ),
@@ -2643,9 +2774,40 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    /// The empty thread's two lines: what runs where, and where what you
+    /// write goes.
+    pub(crate) fn intro_text(&self, cx: &App) -> [String; 2] {
+        let fleet = self.host().is_none();
+        let name = agent_name(self.provider, &agent_settings(cx));
+        let reach = if self.provider == AgentProvider::Custom {
+            format!(
+                "{name} runs on this computer. It reaches the server through Termon, \
+                 where commands and edits wait for your OK, but Termon can't switch off \
+                 its own tools."
+            )
+        } else if fleet {
+            format!(
+                "{name} runs on this computer and checks the servers in scope \
+                 only through Termon: read-only checks on many at once, anything else on \
+                 one host, as its level allows."
+            )
+        } else {
+            format!(
+                "{name} runs on this computer and reaches the server only through \
+                 Termon. Commands and edits wait for your OK."
+            )
+        };
+        let privacy = privacy(self.provider);
+        [
+            reach,
+            format!("What you write, and what the agent’s tools return, is {privacy}."),
+        ]
+    }
+
     fn render_intro(&self, cx: &App) -> AnyElement {
         let c = colors(cx);
         let fleet = self.host().is_none();
+        let [reach, privacy] = self.intro_text(cx);
         v_flex()
             .id("agent-intro")
             .test_support()
@@ -2670,21 +2832,8 @@ impl AgentPanel {
                         "Ask AI about this server"
                     }),
             )
-            .child(if fleet {
-                format!(
-                    "{AGENT_NAME} runs on this computer and checks the servers in scope \
-                     only through Termon: read-only checks on many at once, anything else on \
-                     one host, as its level allows."
-                )
-            } else {
-                format!(
-                    "{AGENT_NAME} runs on this computer and reaches the server only through \
-                     Termon. Commands and edits wait for your OK."
-                )
-            })
-            .child(format!(
-                "What you write, and what the agent’s tools return, is sent to {AGENT_PROVIDER}."
-            ))
+            .child(reach)
+            .child(privacy)
             .when(!self.online, |this| {
                 this.child(
                     div()
@@ -3014,6 +3163,14 @@ impl AgentPanel {
     /// Sets fleet Bypass without the dialog.
     pub(crate) fn set_fleet_bypass_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
         self.set_fleet_bypass(on, cx);
+    }
+
+    pub(crate) fn provider_for_test(&self) -> AgentProvider {
+        self.provider
+    }
+
+    pub(crate) fn session_provider_for_test(&self) -> Option<AgentProvider> {
+        self.session_provider
     }
 
     pub(crate) fn new_thread_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {

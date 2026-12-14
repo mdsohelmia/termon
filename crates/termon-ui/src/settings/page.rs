@@ -209,6 +209,10 @@ impl SettingsPage {
                 cx,
             )
         });
+        // A key may have been saved since; the keyring is asked again.
+        if section == Section::Agent {
+            self.agent.update(cx, |agent, cx| agent.check_key(cx));
+        }
     }
 
     /// The page on display.
@@ -224,6 +228,37 @@ impl SettingsPage {
         cx: &App,
     ) -> Entity<gpui_kit::component::input::TextareaState> {
         self.agent.read(cx).forbidden.clone()
+    }
+
+    /// The agent select and the user's own agent's fields: name, command;
+    /// arguments, environment.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn agent_inputs(
+        &self,
+        cx: &App,
+    ) -> (
+        Entity<ThemeSelect>,
+        [Entity<gpui_kit::component::input::InputState>; 2],
+        [Entity<gpui_kit::component::input::TextareaState>; 2],
+    ) {
+        let agent = self.agent.read(cx);
+        (
+            agent.agent.clone(),
+            [agent.custom_name.clone(), agent.custom_command.clone()],
+            [agent.custom_args.clone(), agent.custom_env.clone()],
+        )
+    }
+
+    /// The agents the AI agent page offers, by name.
+    #[cfg(test)]
+    pub(crate) fn agent_choices(&self, cx: &App) -> Vec<String> {
+        self.agent
+            .read(cx)
+            .agents
+            .iter()
+            .map(|(_, n)| n.to_string())
+            .collect()
     }
 
     /// The fleet plan selects on the AI agent page: largest batch, canary wait.

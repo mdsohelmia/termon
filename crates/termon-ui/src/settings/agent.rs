@@ -18,12 +18,25 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, Subscription, WeakEntity, Window, div,
 };
-use termon_settings::{AgentMode, AgentSettings, HostAccess, Settings};
+use termon_settings::{AgentMode, AgentProvider, AgentSettings, CustomAgent, HostAccess, Settings};
+
+use crate::agent::providers::{CUSTOM_WARNING, agent_name, custom_trusted, offered};
 
 use super::page::{SettingsPage, change, current, switch_item};
 
 /// The page's own state: its text fields and whether a key is saved.
 pub(crate) struct AgentSection {
+    /// Which agent new tab threads run.
+    pub(super) agent: Entity<Choices>,
+    /// The agents `agent` offers, in its order.
+    pub(super) agents: Vec<(AgentProvider, SharedString)>,
+    /// The user's own ACP agent.
+    pub(super) custom_name: Entity<InputState>,
+    pub(super) custom_command: Entity<InputState>,
+    /// One argument per line.
+    pub(super) custom_args: Entity<TextareaState>,
+    /// One `KEY=VALUE` per line.
+    pub(super) custom_env: Entity<TextareaState>,
     adapter: Entity<InputState>,
     claude: Entity<InputState>,
     /// Commands the fleet agent never runs, one pattern per line.
@@ -97,6 +110,58 @@ fn path(input: &Entity<InputState>, cx: &App) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// The agents offered for tab threads, named.
+fn agent_choices(agent: &AgentSettings) -> Vec<(AgentProvider, SharedString)> {
+    offered(agent, false)
+        .into_iter()
+        .map(|p| (p, SharedString::from(agent_name(p, agent))))
+        .collect()
+}
+
+/// The agent shown as chosen: the saved one if it's offered, else Claude Code.
+fn chosen(agent: &AgentSettings) -> AgentProvider {
+    if offered(agent, false).contains(&agent.provider) {
+        agent.provider
+    } else {
+        AgentProvider::Claude
+    }
+}
+
+/// Trimmed, blank lines dropped.
+fn lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `KEY=VALUE` lines; others are dropped.
+fn pairs(text: &str) -> Vec<(String, String)> {
+    lines(text)
+        .into_iter()
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            (!key.is_empty() && !key.contains(char::is_whitespace))
+                .then(|| (key.to_owned(), value.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// A field of the user's own agent was left: it's saved.
+fn save_custom_on_leave<T>(
+    this: &mut AgentSection,
+    _: &Entity<T>,
+    event: &InputEvent,
+    window: &mut Window,
+    cx: &mut Context<AgentSection>,
+) {
+    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        this.save_custom(window, cx);
+    }
+}
+
 impl AgentSection {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let agent = current(cx).agent.clone();
@@ -123,7 +188,7 @@ impl AgentSection {
             cx,
         );
         let claude = field(
-            agent.claude_path,
+            agent.claude_path.clone(),
             "Empty: the one that comes with the adapter".into(),
             window,
             cx,
@@ -135,6 +200,56 @@ impl AgentSection {
             input.set_value(agent.fleet_forbidden.join("\n"), window, cx);
             input
         });
+        let agents = agent_choices(&agent);
+        let agent_select = {
+            let names: Vec<SharedString> = agents.iter().map(|(_, n)| n.clone()).collect();
+            let selected = agents.iter().position(|(p, _)| *p == chosen(&agent));
+            cx.new(|cx| {
+                SelectState::new(
+                    names,
+                    selected.map(|row| IndexPath::default().row(row)),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let custom_name = field(
+            Some(agent.custom.name.clone()).filter(|v| !v.is_empty()),
+            "Custom agent".into(),
+            window,
+            cx,
+        );
+        let custom_command = field(
+            Some(agent.custom.command.clone()).filter(|v| !v.is_empty()),
+            "e.g. /usr/local/bin/my-agent".into(),
+            window,
+            cx,
+        );
+        let text_box = |value: String,
+                        placeholder: &'static str,
+                        window: &mut Window,
+                        cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = TextareaState::new(window, cx)
+                    .auto_grow(2, 6)
+                    .placeholder(placeholder);
+                input.set_value(value, window, cx);
+                input
+            })
+        };
+        let custom_args = text_box(agent.custom.args.join("\n"), "e.g. --acp", window, cx);
+        let custom_env = text_box(
+            agent
+                .custom
+                .env
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "e.g. MY_AGENT_HOME=/opt/my-agent",
+            window,
+            cx,
+        );
         let batch = choices_select(&BATCH_CHOICES, agent.fleet_max_batch, window, cx);
         let wait = choices_select(&WAIT_CHOICES, agent.fleet_canary_wait_secs, window, cx);
         let on_path = |set: fn(&mut Settings, Option<String>)| {
@@ -156,6 +271,19 @@ impl AgentSection {
             }
         };
         let subscriptions = vec![
+            cx.subscribe_in(&custom_name, window, save_custom_on_leave),
+            cx.subscribe_in(&custom_command, window, save_custom_on_leave),
+            cx.subscribe_in(&custom_args, window, save_custom_on_leave),
+            cx.subscribe_in(&custom_env, window, save_custom_on_leave),
+            cx.subscribe_in(
+                &agent_select,
+                window,
+                |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(label)) = event {
+                        this.pick_agent(label, window, cx);
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &adapter,
                 window,
@@ -214,6 +342,12 @@ impl AgentSection {
             ),
         ];
         let mut this = Self {
+            agent: agent_select,
+            agents,
+            custom_name,
+            custom_command,
+            custom_args,
+            custom_env,
             adapter,
             claude,
             forbidden,
@@ -223,13 +357,21 @@ impl AgentSection {
             forgetting_key: false,
             _subscriptions: subscriptions,
         };
-        this.check_key(window, cx);
+        this.check_key(cx);
         this
     }
 
     /// Brings the plan selects in line with the saved settings.
     fn follow_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let agent = &current(cx).agent;
+        let agent = &current(cx).agent.clone();
+        let agents = agent_choices(agent);
+        if agents != self.agents {
+            let names: Vec<SharedString> = agents.iter().map(|(_, n)| n.clone()).collect();
+            self.agent
+                .update(cx, |state, cx| state.set_items(names, window, cx));
+            self.agents = agents;
+        }
+        self.show_agent(chosen(agent), window, cx);
         let batch = choice_label(&BATCH_CHOICES, agent.fleet_max_batch);
         let wait = choice_label(&WAIT_CHOICES, agent.fleet_canary_wait_secs);
         for (select, label) in [(&self.batch, batch), (&self.wait, wait)] {
@@ -238,6 +380,74 @@ impl AgentSection {
                     state.set_selected_value(&label, window, cx);
                 }
             });
+        }
+    }
+
+    /// The agent select shows `provider`.
+    fn show_agent(&self, provider: AgentProvider, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, name)) = self.agents.iter().find(|(p, _)| *p == provider) else {
+            return;
+        };
+        self.agent.update(cx, |state, cx| {
+            if state.selected_value() != Some(name) {
+                state.set_selected_value(name, window, cx);
+            }
+        });
+    }
+
+    /// The user picked an agent. Their own asks once per command first.
+    fn pick_agent(&mut self, label: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&(provider, _)) = self.agents.iter().find(|(_, n)| n == label) else {
+            return;
+        };
+        let agent = current(cx).agent.clone();
+        if provider == agent.provider {
+            return;
+        }
+        if provider != AgentProvider::Custom || custom_trusted(&agent) {
+            super::change(move |s| s.agent.provider = provider, window, cx);
+            return;
+        }
+        // Not yet: the select shows the saved agent until the OK.
+        self.show_agent(chosen(&agent), window, cx);
+        let command = agent.custom.command.trim().to_owned();
+        let title = format!("Use {}?", agent_name(AgentProvider::Custom, &agent));
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let command = command.clone();
+            alert
+                .title(title.clone())
+                .description(CUSTOM_WARNING)
+                .confirm()
+                .ok_text("Use it")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let command = command.clone();
+                    super::change(
+                        move |s| {
+                            if !s.agent.custom_trusted.contains(&command) {
+                                s.agent.custom_trusted.push(command);
+                            }
+                            s.agent.provider = AgentProvider::Custom;
+                        },
+                        window,
+                        cx,
+                    );
+                    true
+                })
+        });
+    }
+
+    /// Saves the user's own agent from its fields.
+    fn save_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let custom = CustomAgent {
+            name: self.custom_name.read(cx).value().trim().to_owned(),
+            command: self.custom_command.read(cx).value().trim().to_owned(),
+            args: lines(&self.custom_args.read(cx).value()),
+            env: pairs(&self.custom_env.read(cx).value()),
+        };
+        if custom != current(cx).agent.custom {
+            super::change(move |s| s.agent.custom = custom, window, cx);
+            crate::core(cx).agent().restart_adapter();
         }
     }
 
@@ -257,9 +467,9 @@ impl AgentSection {
         }
     }
 
-    fn check_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn check_key(&mut self, cx: &mut Context<Self>) {
         let task = crate::core(cx).agent().has_saved_api_key();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let saved = task.await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "couldn't read the agent's API key");
                 false
@@ -613,6 +823,60 @@ pub(super) fn agent_page(
         .keywords(["adapter", "acp", "npx", "path", "claude"])
         .description(description)
     };
+    let agent_item = SettingItem::new(
+        "Agent",
+        SettingField::render({
+            let section = section.clone();
+            move |_, _, cx| {
+                div()
+                    .id("agent-provider-select")
+                    .test_support()
+                    .w_80()
+                    .child(Select::new(&section.read(cx).agent).small())
+            }
+        }),
+    )
+    .id("item-agent-provider")
+    .keywords([
+        "agent", "provider", "claude", "acp", "custom", "codex", "gemini",
+    ])
+    .description(
+        "Which agent new threads run; each thread can pick another. Every agent uses its \
+         own sign-in.",
+    );
+    let custom_input = |title: &'static str,
+                        id: &'static str,
+                        input: fn(&AgentSection) -> &Entity<InputState>,
+                        description: &'static str| {
+        let section = section.clone();
+        SettingItem::new(
+            title,
+            SettingField::render(move |_, _, cx| {
+                Input::new(input(section.read(cx))).small().w_80()
+            }),
+        )
+        .id(id)
+        .keywords(["agent", "custom", "acp", "command"])
+        .description(description)
+    };
+    let custom_text = |title: &'static str,
+                       id: &'static str,
+                       input: fn(&AgentSection) -> &Entity<TextareaState>,
+                       description: &'static str| {
+        let section = section.clone();
+        SettingItem::new(
+            title,
+            SettingField::render(move |_, _, cx| {
+                div()
+                    .id(id)
+                    .test_support()
+                    .w_80()
+                    .child(Textarea::new(input(section.read(cx))).small())
+            }),
+        )
+        .keywords(["agent", "custom", "acp", "arguments", "environment"])
+        .description(description)
+    };
     let override_note = std::env::var_os(termon_core::ADAPTER_ENV).map(|_| {
         SettingItem::render(|_, _, cx| {
             div()
@@ -634,10 +898,10 @@ pub(super) fn agent_page(
                         page,
                         "agent-enabled",
                         "Turn on the AI agent",
-                        "Claude Code, beside the terminal (⌘⇧I). It runs on this computer and \
+                        "An AI agent beside the terminal (⌘⇧I). It runs on this computer and \
                          reaches a server only through Termon’s tools; commands and edits \
                          wait for your OK. What you write, and what its tools return, is \
-                         sent to Anthropic.",
+                         sent to the agent’s provider (Anthropic, for Claude Code).",
                         |s| s.agent.enabled,
                         |s, on| s.agent.enabled = on,
                     )
@@ -649,6 +913,7 @@ pub(super) fn agent_page(
                         "anthropic",
                     ]),
                 )
+                .item(agent_item)
                 .item(mode),
         )
         .group(
@@ -660,9 +925,42 @@ pub(super) fn agent_page(
                 )
                 .item(key),
         )
+        .group(
+            SettingGroup::new()
+                .title("Your own agent")
+                .description(
+                    "Any agent that speaks the Agent Client Protocol (ACP). Termon can’t \
+                     switch off its own tools, so it asks once before the agent first \
+                     runs, and it never runs in Fleet. Stored in settings, not the keyring.",
+                )
+                .item(custom_input(
+                    "Name",
+                    "item-agent-custom-name",
+                    |s| &s.custom_name,
+                    "Shown in the agent panel.",
+                ))
+                .item(custom_input(
+                    "Command",
+                    "item-agent-custom-command",
+                    |s| &s.custom_command,
+                    "The program to start, e.g. its full path.",
+                ))
+                .item(custom_text(
+                    "Arguments",
+                    "agent-custom-args",
+                    |s| &s.custom_args,
+                    "One per line.",
+                ))
+                .item(custom_text(
+                    "Environment",
+                    "agent-custom-env",
+                    |s| &s.custom_env,
+                    "One KEY=VALUE per line. Plain text in settings: don’t put keys here.",
+                )),
+        )
         .group({
             let group = SettingGroup::new()
-                .title("Adapter")
+                .title("Claude Code adapter")
                 .description(
                     "The agent runs through the Claude Code adapter for the Agent Client \
                      Protocol (ACP). Changes apply to the next thread.",
