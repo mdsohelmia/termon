@@ -24,10 +24,10 @@ pub(crate) fn offered(settings: &AgentSettings, fleet: bool) -> Vec<AgentProvide
     offered
 }
 
-/// The user's own agent was allowed once for its command.
+/// The user's own agent was allowed once, with this command and arguments.
 pub(crate) fn custom_trusted(settings: &AgentSettings) -> bool {
-    let command = settings.custom.command.trim();
-    !command.is_empty() && settings.custom_trusted.iter().any(|c| c == command)
+    let key = settings.custom.trust_key();
+    !settings.custom.command.trim().is_empty() && settings.custom_trusted.contains(&key)
 }
 
 /// The agent a new panel starts with: the saved one if it's offered (and,
@@ -99,8 +99,12 @@ mod tests {
         // Saved but never allowed: Claude Code runs until it's allowed.
         settings.provider = AgentProvider::Custom;
         assert_eq!(starting_provider(&settings, false), AgentProvider::Claude);
-        settings.custom_trusted = vec!["/opt/my-acp".into()];
+        settings.custom_trusted = vec![settings.custom.trust_key()];
         assert_eq!(starting_provider(&settings, false), AgentProvider::Custom);
+        // Allowed with these arguments only: `npx` alone runs any package.
+        settings.custom.args = vec!["--other".into()];
+        assert_eq!(starting_provider(&settings, false), AgentProvider::Claude);
+        settings.custom.args.clear();
         // Fleet never runs it, and hidden profiles aren't started.
         settings.fleet_provider = AgentProvider::Custom;
         assert_eq!(starting_provider(&settings, true), AgentProvider::Claude);

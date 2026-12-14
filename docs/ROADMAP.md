@@ -274,7 +274,7 @@ Spec: [agent providers](superpowers/specs/2026-12-14-agent-providers-design.md).
 - [x] Every agent's own permission requests refused; Termon's tools over ACP, or MCP HTTP on 127.0.0.1 behind a per-session token
 - [x] Termon does no sign-in and keeps no API key; an old saved key can be forgotten
 - [x] Agent menu per thread and default in Settings; model and effort kept per agent; one adapter per agent
-- [x] The user's own agent asks once per command, tab threads only (never Fleet)
+- [x] The user's own agent asks once per command and arguments, tab threads only (never Fleet)
 - [x] Live test (`live_profiles.rs`) passed for Claude Code (2026-12-14, adapter 0.117.1)
 - [ ] Live test for Codex and Gemini CLI; they're offered only once theirs passes
 

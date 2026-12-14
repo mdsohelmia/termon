@@ -329,6 +329,16 @@ pub struct CustomAgent {
     pub env: Vec<(String, String)>,
 }
 
+impl CustomAgent {
+    /// What the user allowed once: the command and its arguments, as a JSON
+    /// list (`npx` alone would run any package).
+    pub fn trust_key(&self) -> String {
+        let mut parts = vec![self.command.trim()];
+        parts.extend(self.args.iter().map(String::as_str));
+        serde_json::to_string(&parts).unwrap_or_default()
+    }
+}
+
 /// One agent's model and effort choices, and its menus as last offered.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

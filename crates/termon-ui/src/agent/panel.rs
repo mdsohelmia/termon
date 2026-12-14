@@ -1386,8 +1386,8 @@ impl AgentPanel {
             servers.set_bypass(on);
         }
         self.thread.notice(if on {
-            "Bypass permissions is on: hosts at Ask run commands without asking, \
-             for this thread."
+            "Bypass permissions is on: hosts at Ask run commands, read files and start \
+             plans without asking, until this session ends."
         } else {
             "Bypass permissions is off: hosts at Ask ask again."
         });
@@ -1478,7 +1478,7 @@ impl AgentPanel {
         }
         let settings = agent_settings(cx);
         if provider == AgentProvider::Custom && !custom_trusted(&settings) {
-            let command = settings.custom.command.trim().to_owned();
+            let command = settings.custom.trust_key();
             let this = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let (this, command) = (this.clone(), command.clone());

@@ -125,7 +125,7 @@ any other can be added as the user's **own agent**.
   it closes with the session. An agent that takes neither can't be used
   ("This agent can't use Termon's tools").
 - **Your own agent:** Termon can't switch off its own tools, so its first
-  use asks once per command: "Termon can't switch off this agent's own
+  use asks once per command and arguments: "Termon can't switch off this agent's own
   tools. It may run commands or read files on this computer without
   Termon. Use it anyway?" (`agent.custom_trusted`). It runs in tab threads
   only, never in Fleet, so Bypass and plans never run on an agent Termon

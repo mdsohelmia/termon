@@ -600,7 +600,10 @@ fn with_tool_path(mut config: AgentConfig, tool_path: String) -> Result<AgentCon
             None => {}
         }
     }
-    config.env.push(("PATH".into(), tool_path));
+    // A PATH the user set for their own agent wins.
+    if !config.env.iter().any(|(key, _)| key == "PATH") {
+        config.env.push(("PATH".into(), tool_path));
+    }
     Ok(config)
 }
 

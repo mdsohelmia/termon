@@ -4190,7 +4190,7 @@ fn mine(trusted: bool) -> impl FnOnce(&mut termon_settings::Settings) {
         s.agent.custom.name = "Mine".into();
         s.agent.custom.command = "/opt/my-acp".into();
         if trusted {
-            s.agent.custom_trusted = vec!["/opt/my-acp".into()];
+            s.agent.custom_trusted = vec![s.agent.custom.trust_key()];
         }
     }
 }
@@ -4306,7 +4306,7 @@ async fn a_custom_agent_asks_once(cx: &mut TestAppContext) {
     pick_label(cx, handle, "agent-provider", "Mine");
     press(cx, "Use it");
     assert_eq!(provider(cx), AgentProvider::Custom);
-    assert_eq!(trusted(cx), ["/opt/my-acp"]);
+    assert_eq!(trusted(cx), [r#"["/opt/my-acp"]"#]);
     // The empty thread names it, and where what you write goes.
     assert!(shown(cx, handle, "agent-intro"));
     let intro = cx.update(|cx| panel.read(cx).intro_text(cx)).join(" ");
@@ -4483,7 +4483,10 @@ async fn the_agent_is_set_in_settings(cx: &mut TestAppContext) {
     pick(cx, "Mine");
     press(cx, "Use it");
     assert_eq!(agent(cx).provider, AgentProvider::Custom);
-    assert_eq!(agent(cx).custom_trusted, ["/opt/my-acp"]);
+    assert_eq!(
+        agent(cx).custom_trusted,
+        [r#"["/opt/my-acp","--acp","--quiet"]"#]
+    );
 }
 
 #[gpui_kit::test]
@@ -5934,10 +5937,10 @@ async fn fleet_bypass_is_for_one_thread(cx: &mut TestAppContext) {
     click(cx, handle, "agent-bypass");
     press(cx, "Turn on");
     assert!(bypass(cx));
-    assert!(
-        cx.update(|cx| fleet_transcript(&page, cx))
-            .contains("Bypass permissions is on")
-    );
+    assert!(cx.update(|cx| fleet_transcript(&page, cx)).contains(
+        "Bypass permissions is on: hosts at Ask run commands, read files and start \
+                 plans without asking, until this session ends."
+    ));
 
     // A session opened while it's on is lifted at once.
     fleet_do(cx, handle, &page, |page, window, cx| {

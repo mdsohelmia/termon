@@ -132,3 +132,15 @@ fn a_draft_is_read_from_claudes_reply() {
     assert!(parse_snippet_idea(r#"{"name": "x", "command": " "}"#).is_none());
     assert!(parse_snippet_idea("I can't help with that.").is_none());
 }
+
+#[test]
+fn a_path_set_for_the_users_own_agent_is_kept() {
+    let core = AppCore::start_in_memory().unwrap();
+    let agent = core.agent();
+    let mut settings = AgentSettings::default();
+    settings.custom.command = "/opt/my-acp".into();
+    settings.custom.env = vec![("PATH".into(), "/opt/mine/bin".into())];
+    let config = block_on(agent.adapter_config(AgentProvider::Custom, &settings)).unwrap();
+    let paths: Vec<_> = config.env.iter().filter(|(key, _)| key == "PATH").collect();
+    assert_eq!(paths, [&("PATH".to_owned(), "/opt/mine/bin".to_owned())]);
+}

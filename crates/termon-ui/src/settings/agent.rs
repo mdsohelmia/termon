@@ -410,7 +410,7 @@ impl AgentSection {
         }
         // Not yet: the select shows the saved agent until the OK.
         self.show_agent(chosen(&agent), window, cx);
-        let command = agent.custom.command.trim().to_owned();
+        let command = agent.custom.trust_key();
         let title = format!("Use {}?", agent_name(AgentProvider::Custom, &agent));
         window.open_alert_dialog(cx, move |alert, _, _| {
             let command = command.clone();
