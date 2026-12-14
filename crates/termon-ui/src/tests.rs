@@ -5455,6 +5455,66 @@ fn press_stop_all(cx: &mut TestAppContext, handle: AnyWindowHandle) {
 }
 
 #[gpui_kit::test]
+async fn a_picked_model_and_effort_carry_to_the_next_thread(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let (handle, workspace) = open_workspace(cx).await;
+    let seen = use_scripted_agent(cx, handle);
+    let page = show_fleet(cx, handle, &workspace);
+    let panel = cx.update(|cx| page.read(cx).panel().clone());
+    let currents = |cx: &App| {
+        let mut options = panel.read(cx).header_state().1;
+        options.sort();
+        options
+    };
+    let want = |model: &str, effort: &str| {
+        vec![
+            ("effort".to_owned(), effort.to_owned()),
+            ("model".to_owned(), model.to_owned()),
+        ]
+    };
+    let pick = |cx: &mut TestAppContext, menu: &str, label: &str| {
+        click(cx, handle, menu);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label(label);
+            click_point(window, item.bounds().center(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    // A warm session shows the adapter's defaults.
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.new_thread_for_test(window, cx))
+    })
+    .unwrap();
+    settle(cx, |cx| currents(cx) == want("opus", "high"));
+
+    pick(cx, "agent-option-model", "Sonnet");
+    settle(cx, |cx| currents(cx) == want("sonnet", "high"));
+    pick(cx, "agent-option-effort", "Low");
+    settle(cx, |cx| currents(cx) == want("sonnet", "low"));
+    let saved = cx.update(|cx| {
+        let agent = SettingsModel::global(cx).read(cx).settings().agent.clone();
+        (agent.model, agent.effort)
+    });
+    assert_eq!(saved, (Some("sonnet".into()), Some("low".into())));
+
+    // A new thread's session starts at the defaults and takes the choice.
+    let opened = seen.sessions().len();
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.new_thread_for_test(window, cx))
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        seen.sessions().len() > opened && currents(cx) == want("sonnet", "low")
+    });
+    // And it keeps it: nothing changes it back.
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| currents(cx)), want("sonnet", "low"));
+}
+
+#[gpui_kit::test]
 async fn fleet_bypass_is_for_one_thread(cx: &mut TestAppContext) {
     use gpui_kit::test::TestQueryExt as _;
 

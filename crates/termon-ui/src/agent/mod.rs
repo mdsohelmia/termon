@@ -2,6 +2,7 @@
 //! beside the terminal. See `docs/AI_AGENT.md`.
 
 mod diff;
+mod options;
 mod panel;
 mod thread;
 

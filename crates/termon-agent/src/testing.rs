@@ -125,10 +125,9 @@ pub fn scripted_agent() -> (impl ConnectTo<Client> + 'static, Seen) {
                     }
                     "session/new" => {
                         let mut state = state.lock().unwrap();
-                        if state.model.is_empty() {
-                            state.model = "opus".into();
-                            state.effort = "high".into();
-                        }
+                        // Each session starts at the defaults, like the adapter.
+                        state.model = "opus".into();
+                        state.effort = "high".into();
                         state.server = params["mcpServers"]
                             .as_array()
                             .and_then(|s| s.iter().find(|s| s["name"] == "termon"))

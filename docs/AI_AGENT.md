@@ -215,9 +215,17 @@ Termon (ACP client)                         claude-agent-acp (local process)
   - The **message box** grows with the text: Enter sends, ⇧Enter adds a
     line. It stays at the bottom of the panel. Under it is a toolbar with the
     **mode** (Auto-read / Ask always / Bypass permissions),
-    Claude's **effort** and **model** menus (whatever the adapter offers;
-    a refused change shows a note), context used, and **Send**, which turns
-    into **Stop** while a turn runs. Esc stops a turn too.
+    Claude's **effort** and **model** menus (whatever the adapter offers,
+    each with the adapter's description; a refused change shows a note),
+    context used, and **Send**, which turns into **Stop** while a turn runs.
+    Esc stops a turn too.
+  - The model and effort you pick are remembered (`agent.model`,
+    `agent.effort` in Settings) and every new thread, tab or Fleet, asks
+    its session for them: the model first, then the effort (its choices can
+    differ per model). A value the adapter no longer offers is skipped, and
+    each is asked once per session, so a change you make mid-thread stays.
+    Before a thread's session opens, the menus show the choices the last
+    session offered, with yours.
   - **Bypass permissions** runs commands, reads and writes without asking.
     It's never the default, lasts for the current thread only (**New
     thread** goes back to Auto-read) and shows in red while on. The gate

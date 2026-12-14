@@ -241,6 +241,11 @@ pub struct AgentSettings {
     /// The Fleet agent's last scope, as scope text; empty until the user
     /// picks.
     pub fleet_scope: String,
+    /// Claude's model the user last picked (the adapter's value), for every
+    /// new thread; `None` keeps the adapter's default.
+    pub model: Option<String>,
+    /// Claude's effort the user last picked, likewise.
+    pub effort: Option<String>,
 }
 
 impl Default for AgentSettings {
@@ -256,6 +261,8 @@ impl Default for AgentSettings {
             fleet_max_batch: 5,
             fleet_canary_wait_secs: 60,
             fleet_scope: String::new(),
+            model: None,
+            effort: None,
         }
     }
 }
@@ -347,6 +354,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn old_settings_keep_the_adapters_model_and_effort() {
+        let old = Settings::from_json(r#"{"agent":{"enabled":true}}"#).unwrap();
+        assert_eq!((old.agent.model, old.agent.effort), (None, None));
+        let mut settings = Settings::default();
+        settings.agent.model = Some("sonnet".into());
+        settings.agent.effort = Some("low".into());
+        let back = Settings::from_json(&settings.to_json().unwrap()).unwrap();
+        assert_eq!(back.agent.model.as_deref(), Some("sonnet"));
+        assert_eq!(back.agent.effort.as_deref(), Some("low"));
+    }
 
     #[test]
     fn terminal_settings_are_clamped_and_old_documents_get_defaults() {

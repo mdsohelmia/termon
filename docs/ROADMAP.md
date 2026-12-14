@@ -253,6 +253,11 @@ Spec: [fleet scope picker](superpowers/specs/2026-12-14-fleet-scope-picker-desig
 - [x] Nothing in scope until the user picks (no silent `all`); sending is blocked with "Choose hosts first"
 - [x] The last choice is saved with each tick (`agent.fleet_scope`)
 
+## Agent model and effort (done, 2026-12-14)
+
+- [x] The picked model and effort are saved and applied to each new thread (tab and Fleet), model first; values no longer offered are skipped
+- [x] The menus show before a session opens (last seen choices) and list each choice's description
+
 ## Fleet Bypass permissions (done, 2026-12-14)
 
 Spec: [fleet bypass](superpowers/specs/2026-12-14-fleet-bypass-design.md).

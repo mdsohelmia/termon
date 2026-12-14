@@ -32,6 +32,7 @@ use termon_hosts::HostId;
 use termon_settings::{AgentMode, AgentSettings, HostAccess};
 
 use super::diff::Kind;
+use super::options::{Preferred, next_change, shown};
 use super::thread::{Item, Rollout, Thread, ToolState, stage_line, state_text, tool_name};
 use crate::settings::SettingsModel;
 use crate::theme::colors::colors;
@@ -97,6 +98,13 @@ fn start_mode(mode: AgentMode) -> Mode {
         AgentMode::AskAll => Mode::AskAll,
     }
 }
+
+/// Claude's options as the last session offered them, to show before the
+/// next session has said.
+#[derive(Default)]
+struct KnownOptions(Vec<SessionOption>);
+
+impl gpui_kit::Global for KnownOptions {}
 
 fn agent_settings(cx: &App) -> AgentSettings {
     SettingsModel::global(cx).read(cx).settings().agent.clone()
@@ -223,6 +231,9 @@ pub(crate) struct AgentPanel {
     /// Fleet Bypass permissions: Ask hosts run without asking, for this
     /// thread only.
     fleet_bypass: bool,
+    /// The kinds of Claude's options already matched to the user's choice
+    /// in this session (or picked in it).
+    options_done: Vec<OptionKind>,
     /// What the next fleet session's job is.
     job_kind: termon_core::JobKind,
     /// The open fleet session's job, once it's stored.
@@ -399,6 +410,7 @@ impl AgentPanel {
             session_scope: None,
             fleet_servers: None,
             fleet_bypass: false,
+            options_done: Vec::new(),
             job_kind: termon_core::JobKind::Chat,
             job: None,
             report_turn: false,
@@ -549,6 +561,7 @@ impl AgentPanel {
                     .notice("Bypass permissions is off: the session ended.");
             }
         }
+        self.options_done.clear();
         self.session_scope = None;
         self.fleet_servers = None;
         self.job = None;
@@ -954,6 +967,7 @@ impl AgentPanel {
             return;
         }
         self.phase = Phase::Ready { control, busy };
+        self.follow_preferences(cx);
         self.changed(cx);
     }
 
@@ -1025,7 +1039,12 @@ impl AgentPanel {
             AgentEvent::TurnEnded(ended) => Some(matches!(ended, Ok(StopReason::Done))),
             _ => None,
         };
+        let options = matches!(event, AgentEvent::Options(_));
         let changed = self.thread.apply(event);
+        if options {
+            cx.set_global(KnownOptions(self.thread.options().to_vec()));
+            self.follow_preferences(cx);
+        }
         match ended {
             Some(done) => {
                 self.turn_ended(done, cx);
@@ -1366,11 +1385,48 @@ impl AgentPanel {
         self.changed(cx);
     }
 
-    fn set_option(&mut self, id: String, value: String, cx: &mut Context<Self>) {
+    /// The user picked `value` for Claude's `kind` option: it applies now if
+    /// a session is open, and to every new thread from now on.
+    fn set_option(
+        &mut self,
+        kind: OptionKind,
+        id: String,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.options_done.contains(&kind) {
+            self.options_done.push(kind);
+        }
         if let Some(control) = self.phase.control() {
+            control.set_option(id, value.clone());
+        }
+        crate::settings::change(
+            move |s| match kind {
+                OptionKind::Model => s.agent.model = Some(value),
+                OptionKind::Effort => s.agent.effort = Some(value),
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Asks the open session for the user's model and effort, one at a time.
+    fn follow_preferences(&mut self, cx: &mut Context<Self>) {
+        let Some(control) = self.phase.control() else {
+            return;
+        };
+        let settings = agent_settings(cx);
+        let preferred = Preferred {
+            model: settings.model.as_deref(),
+            effort: settings.effort.as_deref(),
+        };
+        if let Some((id, value)) =
+            next_change(self.thread.options(), preferred, &mut self.options_done)
+        {
             control.set_option(id, value);
         }
-        cx.notify();
     }
 
     fn toggle_thought(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2245,13 +2301,22 @@ impl AgentPanel {
                 })
             }
         };
-        let option = |kind: OptionKind| {
-            self.thread
-                .options()
-                .iter()
-                .find(|o| o.kind == kind)
-                .cloned()
-        };
+        // Before a session says what it offers, the last ones seen show,
+        // with the user's choice.
+        let settings_now = agent_settings(cx);
+        let known = cx
+            .try_global::<KnownOptions>()
+            .map(|k| k.0.as_slice())
+            .unwrap_or_default();
+        let options = shown(
+            self.thread.options(),
+            known,
+            Preferred {
+                model: settings_now.model.as_deref(),
+                effort: settings_now.effort.as_deref(),
+            },
+        );
+        let option = |kind: OptionKind| options.iter().find(|o| o.kind == kind).cloned();
         let selector = |option: SessionOption, icon: Option<IconName>, weak: WeakEntity<Self>| {
             let current = option
                 .choices
@@ -2261,15 +2326,35 @@ impl AgentPanel {
                 .unwrap_or_else(|| option.current.clone());
             let id = SharedString::from(format!("agent-option-{}", option.id));
             let tooltip = option.name.clone();
+            let kind = option.kind;
             let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
                 option.choices.iter().fold(menu, |menu, choice| {
                     let (weak, id, value) = (weak.clone(), option.id.clone(), choice.value.clone());
+                    let (name, about) = (
+                        SharedString::from(choice.name.clone()),
+                        choice.description.clone().map(SharedString::from),
+                    );
+                    let label = name.clone();
+                    // The name, and what the adapter says about it.
+                    let item = PopupMenuItem::element(move |_, cx| {
+                        v_flex()
+                            .py_0p5()
+                            .max_w(px(320.))
+                            .child(name.clone())
+                            .when_some(about.clone(), |this, about| {
+                                this.child(
+                                    div().text_xs().text_color(colors(cx).muted).child(about),
+                                )
+                            })
+                    });
                     menu.item(
-                        PopupMenuItem::new(choice.name.clone())
+                        item.accessibility_label(label)
                             .checked(choice.value == option.current)
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 let (id, value) = (id.clone(), value.clone());
-                                let _ = weak.update(cx, |this, cx| this.set_option(id, value, cx));
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.set_option(kind, id, value, window, cx)
+                                });
                             }),
                     )
                 })
