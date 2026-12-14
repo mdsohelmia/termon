@@ -46,7 +46,8 @@ The user approved A.
   (alert: "Bypass permissions for this thread?", "Hosts at Ask run commands
   without asking you. Off and Read-only hosts, forbidden commands, plans and
   the countdown still apply."). Turning it off doesn't ask. The thread gets
-  a notice either way. **New thread** turns it off. A session opened while
+  a notice either way. Ending the session (**New thread**, a scope or settings
+  change, the agent stopping) turns it off. A session opened while
   it's on gets it at once.
 - **Docs**: AI_AGENT.md (Fleet), SECURITY.md (Fleet row), README if it lists
   modes.

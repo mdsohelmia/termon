@@ -5498,6 +5498,28 @@ async fn fleet_bypass_is_for_one_thread(cx: &mut TestAppContext) {
     let servers = cx.update(|cx| panel.read(cx).fleet_servers_for_test().expect("a session"));
     assert!(servers.bypass());
 
+    // A scope change ends the session: the next one isn't lifted.
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("tag:web", window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!bypass(cx), "a new session starts without Bypass");
+    assert!(!servers.bypass());
+    assert!(
+        cx.update(|cx| fleet_transcript(&page, cx))
+            .contains("Bypass permissions is off: the session ended.")
+    );
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("all", window, cx)
+    });
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.set_fleet_bypass_for_test(true, cx)));
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.ask("again", window, cx)
+    });
+    settle(cx, |cx| !page.read(cx).busy(cx));
+    let servers = cx.update(|cx| panel.read(cx).fleet_servers_for_test().expect("a session"));
+    assert!(servers.bypass());
+
     // New thread turns it off, and the next session isn't lifted.
     cx.update_window(handle, |_, window, cx| {
         panel.update(cx, |panel, cx| panel.new_thread_for_test(window, cx))

@@ -258,7 +258,7 @@ Spec: [fleet scope picker](superpowers/specs/2026-12-14-fleet-scope-picker-desig
 Spec: [fleet bypass](superpowers/specs/2026-12-14-fleet-bypass-design.md).
 
 - [x] Per-thread switch in the Fleet panel: Ask hosts run as Autonomous; Off / Read-only and the fixed rules unchanged; health checks stay read-only
-- [x] Asks before turning on; New thread turns it off; a session opened while on gets it
+- [x] Asks before turning on; ends with the session (New thread, scope or settings change, agent stopping); a session opened while on gets it
 - [x] Jobs record it (`fleet_jobs.bypass`), shown in the job view and the Markdown export
 
 ## GPUI Kit 1.0 (done, 2026-12-14)

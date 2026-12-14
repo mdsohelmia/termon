@@ -538,6 +538,17 @@ impl AgentPanel {
 
     /// What belonged to the session that ended: its scope, backend and job.
     fn forget_session(&mut self) {
+        // Fleet Bypass ends with the session: the next one starts asking.
+        if self.fleet_bypass {
+            self.fleet_bypass = false;
+            if let Some(servers) = &self.fleet_servers {
+                servers.set_bypass(false);
+            }
+            if !self.thread.is_empty() {
+                self.thread
+                    .notice("Bypass permissions is off: the session ended.");
+            }
+        }
         self.session_scope = None;
         self.fleet_servers = None;
         self.job = None;
@@ -1288,11 +1299,7 @@ impl AgentPanel {
 
     /// Ends the session and clears the thread.
     fn reset_thread(&mut self, cx: &mut Context<Self>) {
-        // Fleet Bypass is for one thread only, too.
-        self.fleet_bypass = false;
-        if let Some(servers) = &self.fleet_servers {
-            servers.set_bypass(false);
-        }
+        // Ending the session turns fleet Bypass off too.
         self.end_session();
         self.thread = Thread::default();
         self.runs.clear();
@@ -1319,8 +1326,9 @@ impl AgentPanel {
             alert
                 .title("Bypass permissions for this thread?")
                 .description(
-                    "Hosts at Ask run commands without asking you. Off and Read-only \
-                     hosts, forbidden commands, plans and the countdown still apply.",
+                    "Hosts at Ask run commands and read files without asking you, and \
+                     plans on them start after the 10 s countdown. Off and Read-only \
+                     hosts, forbidden commands and the read-only check still apply.",
                 )
                 .confirm()
                 .ok_text("Turn on")
