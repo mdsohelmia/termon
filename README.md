@@ -11,13 +11,13 @@ you choose.
 
 ## Screenshots
 
-Shown with the bundled Gruvbox Dark theme and example hosts.
+Shown with the default Termon Dark theme and example hosts.
 
 | | |
 | --- | --- |
 | ![Command palette](docs/screenshots/command-palette.png) **Command palette** (`⌘K`): every command and host, with its shortcut. | ![New host](docs/screenshots/new-host.png) **New host**: OS, group, tags, port, password or key (kept in the system keychain), notes, agent forwarding. |
 | ![Snippets](docs/screenshots/snippets.png) **Snippets** (`⌘5`): saved commands with tags, `{{placeholders}}` and per-host scope, plus a library of ready-made packs. | ![Fleet agent](docs/screenshots/fleet-agent.png) **Fleet agent** (`⌘6`): Claude works across a scope of servers within each host's level; jobs, reports and **Check all servers**. |
-| ![Settings](docs/screenshots/settings-appearance.png) **Settings**: light, dark or system mode, 34 bundled themes, theme import, terminal font and size. | |
+| ![Settings](docs/screenshots/settings-appearance.png) **Settings**: light, dark or system mode, 34 bundled themes, theme import, terminal font and size. | ![AI agent settings](docs/screenshots/settings-agent.png) **AI agent**: Claude Code, or your own ACP agent for tab threads. Termon does no sign-in and keeps no API key. |
 
 ## Status
 

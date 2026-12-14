@@ -928,9 +928,26 @@ pub(super) fn agent_page(
         .group(
             SettingGroup::new()
                 .title("Sign-in")
-                .description(
-                    "Termon doesn’t sign in to any agent. Each uses its own sign-in: for \
-                     Claude Code, run claude in a terminal and sign in.",
+                .item(
+                    SettingItem::render(|_, _, cx| {
+                        div()
+                            .id("agent-sign-in-note")
+                            .test_support()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "Termon doesn’t sign in to any agent or keep its keys. Each \
+                                 uses its own sign-in: for Claude Code, run claude in a \
+                                 terminal and sign in.",
+                            )
+                    })
+                    .keywords([
+                        "sign in",
+                        "login",
+                        "anthropic",
+                        "api key",
+                        "token",
+                    ]),
                 )
                 .items(key),
         )

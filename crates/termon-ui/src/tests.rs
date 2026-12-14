@@ -4504,6 +4504,8 @@ async fn no_api_key_row_without_a_saved_key(cx: &mut TestAppContext) {
     }
     assert!(shown(cx, handle, "agent-provider-select"));
     assert!(!exists(cx, handle, "agent-key-row".into()));
+    // How to sign in still shows.
+    assert!(shown(cx, handle, "agent-sign-in-note"));
 }
 
 #[gpui_kit::test]
