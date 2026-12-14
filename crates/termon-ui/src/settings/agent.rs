@@ -4,8 +4,8 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Selectable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    ActiveTheme as _, IndexPath, Selectable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -17,7 +17,6 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, Subscription, WeakEntity, Window, div,
-    prelude::FluentBuilder as _,
 };
 use termon_settings::{AgentMode, AgentSettings, HostAccess, Settings};
 
@@ -27,16 +26,16 @@ use super::page::{SettingsPage, change, current, switch_item};
 pub(crate) struct AgentSection {
     adapter: Entity<InputState>,
     claude: Entity<InputState>,
-    api_key: Entity<InputState>,
     /// Commands the fleet agent never runs, one pattern per line.
     pub(super) forbidden: Entity<TextareaState>,
     /// A plan's largest batch after the canary.
     pub(super) batch: Entity<Choices>,
     /// How long a plan waits after the canary, at least.
     pub(super) wait: Entity<Choices>,
-    /// `None` until the keyring answers.
+    /// An API key an older Termon saved is still in the keyring; `None`
+    /// until the keyring answers.
     key_saved: Option<bool>,
-    saving_key: bool,
+    forgetting_key: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -129,11 +128,6 @@ impl AgentSection {
             window,
             cx,
         );
-        let api_key = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("sk-ant-…")
-        });
         let forbidden = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
                 .auto_grow(3, 8)
@@ -218,25 +212,15 @@ impl AgentSection {
                 window,
                 |this, _, window, cx| this.follow_settings(window, cx),
             ),
-            cx.subscribe_in(
-                &api_key,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        this.save_key(window, cx);
-                    }
-                },
-            ),
         ];
         let mut this = Self {
             adapter,
             claude,
-            api_key,
             forbidden,
             batch,
             wait,
             key_saved: None,
-            saving_key: false,
+            forgetting_key: false,
             _subscriptions: subscriptions,
         };
         this.check_key(window, cx);
@@ -274,7 +258,7 @@ impl AgentSection {
     }
 
     fn check_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let task = crate::core(cx).agent().has_api_key();
+        let task = crate::core(cx).agent().has_saved_api_key();
         cx.spawn_in(window, async move |this, cx| {
             let saved = task.await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "couldn't read the agent's API key");
@@ -288,53 +272,56 @@ impl AgentSection {
         .detach();
     }
 
-    /// Saves the typed key, or forgets the saved one (`forget`).
-    fn store_key(&mut self, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.saving_key = true;
+    /// Asks, then deletes the key an older Termon saved.
+    fn forget_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Forget the saved API key?")
+                .description(
+                    "Termon no longer gives agents an API key: each uses its own sign-in. \
+                     This deletes the key from the OS keychain.",
+                )
+                .confirm()
+                .ok_text("Forget")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.delete_key(window, cx));
+                    true
+                })
+        });
+    }
+
+    fn delete_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forgetting_key = true;
         cx.notify();
-        let saving = key.is_some();
-        let task = crate::core(cx).agent().set_api_key(key);
+        let task = crate::core(cx).agent().forget_api_key();
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.saving_key = false;
-                let note = match result {
+                this.forgetting_key = false;
+                match result {
                     Ok(()) => {
-                        this.key_saved = Some(saving);
-                        this.api_key
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        Notification::success(if saving {
-                            "API key saved in the keychain."
-                        } else {
-                            "API key removed."
-                        })
+                        this.key_saved = Some(false);
+                        window.push_notification(Notification::success("API key forgotten."), cx);
                     }
-                    Err(error) => {
-                        Notification::error(format!("Couldn’t change the API key. {error}"))
-                    }
-                };
-                window.push_notification(note, cx);
+                    Err(error) => window.push_notification(
+                        Notification::error(format!("Couldn’t forget the API key. {error}")),
+                        cx,
+                    ),
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn save_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = self.api_key.read(cx).value().trim().to_owned();
-        if !key.is_empty() && !self.saving_key {
-            self.store_key(Some(key), window, cx);
-        }
-    }
-
     fn key_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let status = match self.key_saved {
-            None => "Checking the keychain…",
-            Some(true) => "A key is saved; the agent uses it.",
-            Some(false) => "No key saved: your Claude sign-in is used.",
-        };
-        let typed = !self.api_key.read(cx).value().trim().is_empty();
+        if self.key_saved != Some(true) {
+            return div().into_any_element();
+        }
         v_flex()
             .gap_1()
             .w_80()
@@ -344,38 +331,15 @@ impl AgentSection {
                     .test_support()
                     .text_xs()
                     .text_color(muted)
-                    .child(status),
+                    .child("An older Termon saved an API key in the keychain. It isn’t used."),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.api_key).small().mask_toggle()),
-                    )
-                    .child(
-                        Button::new("agent-key-save")
-                            .outline()
-                            .small()
-                            .label("Save")
-                            .loading(self.saving_key)
-                            .disabled(!typed)
-                            .on_click(cx.listener(|this, _, window, cx| this.save_key(window, cx))),
-                    )
-                    .when(self.key_saved == Some(true), |this| {
-                        this.child(
-                            Button::new("agent-key-remove")
-                                .ghost()
-                                .small()
-                                .label("Remove")
-                                .disabled(self.saving_key)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.store_key(None, window, cx)
-                                })),
-                        )
-                    }),
+                Button::new("agent-forget-key")
+                    .outline()
+                    .small()
+                    .label("Forget the saved API key")
+                    .loading(self.forgetting_key)
+                    .on_click(cx.listener(|this, _, window, cx| this.forget_key(window, cx))),
             )
             .into_any_element()
     }
@@ -624,7 +588,7 @@ pub(super) fn agent_page(
     );
 
     let key = SettingItem::new(
-        "Anthropic API key",
+        "Saved API key",
         SettingField::render({
             let section = section.clone();
             move |_, _, cx| section.update(cx, |section, cx| section.key_row(cx))
@@ -632,10 +596,7 @@ pub(super) fn agent_page(
     )
     .id("item-agent-api-key")
     .keywords(["sign in", "login", "anthropic", "token", "keychain"])
-    .description(
-        "Optional. Kept in the OS keychain and given only to the agent’s adapter when it \
-         starts.",
-    );
+    .description("Only shown while a key from an older Termon is still saved.");
 
     let path_item = |title: &'static str,
                      id: &'static str,
@@ -694,8 +655,8 @@ pub(super) fn agent_page(
             SettingGroup::new()
                 .title("Sign-in")
                 .description(
-                    "Claude Code uses your Claude account once you’ve signed in with \
-                     claude /login in a terminal, or an API key saved here.",
+                    "Termon doesn’t sign in to any agent. Each uses its own sign-in: for \
+                     Claude Code, run claude in a terminal and sign in.",
                 )
                 .item(key),
         )

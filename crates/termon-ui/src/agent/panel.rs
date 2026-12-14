@@ -752,7 +752,7 @@ impl AgentPanel {
         let (approver, mut asks) = approvals();
         let agent = crate::core(cx).agent();
         let settings = agent_settings(cx);
-        let config = agent.adapter_config(&settings);
+        let config = agent.adapter_config(self.provider(), &settings);
         type Opening =
             std::pin::Pin<Box<dyn Future<Output = Result<AgentSession, termon_core::CoreError>>>>;
         let mut job_lookup = None;

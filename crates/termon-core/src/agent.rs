@@ -11,16 +11,19 @@ use termon_agent::{
 };
 use termon_hosts::HostId;
 use termon_secrets::{Secret, SecretSlot};
-use termon_settings::AgentSettings;
+use termon_settings::{AgentProvider, AgentSettings};
 
 use crate::{
     AppCore, CommandError, CoreError, EntryKind, RemoteFiles, RemotePath, SessionInput, SftpError,
 };
 
-/// The adapter, shared by every agent session of the app.
+/// The running adapters, one per launch config (so per agent), shared by
+/// every session of the app.
 #[derive(Default)]
 pub(crate) struct Shared {
-    client: Mutex<Option<AgentClient>>,
+    clients: Mutex<std::collections::HashMap<AgentConfig, AgentClient>>,
+    /// A test's agent, used for every config.
+    connected: Mutex<Option<AgentClient>>,
 }
 
 /// Claude Code sessions about a tab's server ([docs/AI_AGENT.md]).
@@ -42,31 +45,50 @@ impl AgentService {
     /// core's runtime.
     pub fn connect_with(&self, connect: impl FnOnce() -> AgentClient) {
         let _runtime = self.core.runtime().enter();
-        *self.shared.client.lock().unwrap() = Some(connect());
+        *self.shared.connected.lock().unwrap() = Some(connect());
     }
 
-    /// How to start the adapter for `settings`: an installed one or `npx`,
-    /// the user's own `claude` if set, and the API key from the keyring if
-    /// one is saved (read now, passed only in the adapter's environment).
-    /// `TERMON_AGENT_ADAPTER` overrides the adapter, for development.
+    /// How to start `provider`'s agent for `settings`: an installed adapter
+    /// or `npx` (Custom: the user's command), with the user's own `claude`
+    /// for Claude if set. Termon passes no API key to any agent: each uses
+    /// its own login. `TERMON_AGENT_ADAPTER` overrides Claude's adapter,
+    /// for development.
     ///
     /// The adapter gets the login shell's `PATH` (see
     /// [`termon_platform::tool_path`]), and `npx` is looked up on it; without
     /// it this fails with [`CoreError::NodeMissing`].
     pub fn adapter_config(
         &self,
+        provider: AgentProvider,
         settings: &AgentSettings,
     ) -> impl Future<Output = Result<AgentConfig, CoreError>> + use<> {
-        let core = self.core.clone();
         let settings = settings.clone();
         self.core.run(async move {
-            let path = std::env::var(ADAPTER_ENV)
-                .ok()
-                .or(settings.adapter_paths.get("claude").cloned())
-                .filter(|p| !p.trim().is_empty());
-            let config = match path {
-                Some(path) => AgentConfig::installed(termon_agent::Provider::Claude, path),
-                None => AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
+            let config = match provider {
+                AgentProvider::Custom => {
+                    let custom = settings.custom.clone();
+                    if custom.command.trim().is_empty() {
+                        return Err(AgentError::Start(
+                            "Set the custom agent's command in Settings → AI agent.".into(),
+                        )
+                        .into());
+                    }
+                    AgentConfig::custom(custom.command.trim().to_owned(), custom.args, custom.env)
+                }
+                known => {
+                    let profile = provider_of(known);
+                    let path = (known == AgentProvider::Claude)
+                        .then(|| std::env::var(ADAPTER_ENV).ok())
+                        .flatten()
+                        .or_else(|| settings.adapter_paths.get(known.key()).cloned())
+                        .filter(|p| !p.trim().is_empty());
+                    match path {
+                        Some(path) => AgentConfig::installed(profile, path),
+                        None => AgentConfig::npx(profile).ok_or_else(|| {
+                            AgentError::Start("This agent has no adapter to run.".into())
+                        })?,
+                    }
+                }
             };
             // An app opened from Finder has launchd's bare `PATH`; asking the
             // login shell runs a process, so it's done on a blocking thread.
@@ -74,23 +96,18 @@ impl AgentService {
                 .await
                 .map_err(|_| CoreError::ShutDown)?;
             let mut config = with_tool_path(config, tool_path)?;
-            if let Some(claude) = settings.claude_path.filter(|p| !p.trim().is_empty()) {
+            if provider == AgentProvider::Claude
+                && let Some(claude) = settings.claude_path.filter(|p| !p.trim().is_empty())
+            {
                 config.env.push(("CLAUDE_CODE_EXECUTABLE".into(), claude));
-            }
-            let key = core
-                .with_secrets(|store| store.get(SecretSlot::AgentApiKey))
-                .await?;
-            if let Some(key) = key.filter(|k| !k.is_empty()) {
-                config
-                    .env
-                    .push(("ANTHROPIC_API_KEY".into(), key.expose().to_owned()));
             }
             Ok(config)
         })
     }
 
-    /// Whether an API key is saved in the keyring.
-    pub fn has_api_key(&self) -> impl Future<Output = Result<bool, CoreError>> + use<> {
+    /// Whether an API key from before providers is still in the keyring.
+    /// Termon no longer uses it.
+    pub fn has_saved_api_key(&self) -> impl Future<Output = Result<bool, CoreError>> + use<> {
         let core = self.core.clone();
         self.core.run(async move {
             let key = core
@@ -100,20 +117,26 @@ impl AgentService {
         })
     }
 
-    /// Saves the API key in the keyring (`None` forgets it). The adapter
-    /// starts again for the next thread, with or without it.
-    pub fn set_api_key(
-        &self,
-        key: Option<String>,
-    ) -> impl Future<Output = Result<(), CoreError>> + use<> {
-        let (core, shared) = (self.core.clone(), self.shared.clone());
+    /// Deletes that key from the keyring.
+    pub fn forget_api_key(&self) -> impl Future<Output = Result<(), CoreError>> + use<> {
+        let core = self.core.clone();
         self.core.run(async move {
-            core.with_secrets(move |store| match key {
-                Some(key) => store.set(SecretSlot::AgentApiKey, &Secret::new(key.trim())),
-                None => store.delete(SecretSlot::AgentApiKey),
-            })
-            .await?;
-            *shared.client.lock().unwrap() = None;
+            core.with_secrets(|store| store.delete(SecretSlot::AgentApiKey))
+                .await?;
+            Ok(())
+        })
+    }
+
+    /// Puts a key in the keyring as an older Termon did, for tests.
+    #[doc(hidden)]
+    pub fn save_api_key_for_test(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<(), CoreError>> + use<> {
+        let (core, key) = (self.core.clone(), key.to_owned());
+        self.core.run(async move {
+            core.with_secrets(move |store| store.set(SecretSlot::AgentApiKey, &Secret::new(key)))
+                .await?;
             Ok(())
         })
     }
@@ -121,7 +144,7 @@ impl AgentService {
     /// The next thread starts the adapter afresh (its settings changed).
     /// Open threads keep the one they have.
     pub fn restart_adapter(&self) {
-        *self.shared.client.lock().unwrap() = None;
+        self.shared.clients.lock().unwrap().clear();
     }
 
     /// Opens a session working on the server behind `input`, over its
@@ -190,6 +213,7 @@ impl AgentService {
         config: AgentConfig,
         request: String,
     ) -> impl Future<Output = Result<SnippetIdea, CoreError>> + use<> {
+        let name = termon_agent::profile(config.provider).name;
         let opening = self.open(
             config,
             "snippets".into(),
@@ -231,16 +255,18 @@ impl AgentService {
             };
             match tokio::time::timeout(DRAFT_TIMEOUT, turn).await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(CoreError::Draft(format!("Claude stopped: {error}"))),
+                Ok(Err(error)) => return Err(CoreError::Draft(format!("{name} stopped: {error}"))),
                 Err(_) => {
                     control.cancel();
-                    return Err(CoreError::Draft("Claude took too long. Try again.".into()));
+                    return Err(CoreError::Draft(format!(
+                        "{name} took too long. Try again."
+                    )));
                 }
             }
             parse_snippet_idea(&reply).ok_or_else(|| {
-                CoreError::Draft(
-                    "Claude’s answer wasn’t a snippet. Try describing it another way.".into(),
-                )
+                CoreError::Draft(format!(
+                    "{name}’s answer wasn’t a snippet. Try describing it another way."
+                ))
             })
         })
     }
@@ -269,15 +295,19 @@ impl AgentService {
                 instructions,
             };
             let mut launched = false;
-            let client = {
-                let mut client = shared.client.lock().unwrap();
-                match &*client {
-                    Some(running) => running.clone(),
-                    None => {
-                        launched = true;
-                        let started = AgentClient::start(&config)?;
-                        *client = Some(started.clone());
-                        started
+            let connected = shared.connected.lock().unwrap().clone();
+            let client = match connected {
+                Some(test) => test,
+                None => {
+                    let mut clients = shared.clients.lock().unwrap();
+                    match clients.get(&config) {
+                        Some(running) => running.clone(),
+                        None => {
+                            launched = true;
+                            let started = AgentClient::start(&config)?;
+                            clients.insert(config.clone(), started.clone());
+                            started
+                        }
                     }
                 }
             };
@@ -293,12 +323,22 @@ impl AgentService {
                 Err(error) => {
                     // Start it afresh next time.
                     if matches!(error, AgentError::Gone | AgentError::Start(_)) {
-                        *shared.client.lock().unwrap() = None;
+                        shared.clients.lock().unwrap().remove(&config);
                     }
                     Err(error.into())
                 }
             }
         })
+    }
+}
+
+/// The agent profile for a settings provider.
+pub fn provider_of(provider: AgentProvider) -> termon_agent::Provider {
+    match provider {
+        AgentProvider::Claude => termon_agent::Provider::Claude,
+        AgentProvider::Codex => termon_agent::Provider::Codex,
+        AgentProvider::Gemini => termon_agent::Provider::Gemini,
+        AgentProvider::Custom => termon_agent::Provider::Custom,
     }
 }
 
