@@ -264,6 +264,14 @@ impl AgentClient {
                         )
                         .block_task()
                         .await?;
+                    let mcp = &initialized.agent_capabilities.mcp_capabilities;
+                    let via = if mcp.acp {
+                        Some(ToolsVia::Acp)
+                    } else if mcp.http {
+                        Some(ToolsVia::Http)
+                    } else {
+                        None
+                    };
                     // Picks a login the agent already has; no credentials pass.
                     if let Some(method) = crate::profile(provider).auth_method
                         && initialized
@@ -284,8 +292,15 @@ impl AgentClient {
                                 // Beside the others: one slow open mustn't hold up the next.
                                 let connection = cx.clone();
                                 cx.spawn(async move {
-                                    let _ = reply
-                                        .send(open_session(&connection, provider, setup).await);
+                                    let opened = match via {
+                                        Some(via) => {
+                                            open_session(&connection, provider, via, setup).await
+                                        }
+                                        None => Err(AgentError::Start(
+                                            "This agent can't use Termon's tools.".into(),
+                                        )),
+                                    };
+                                    let _ = reply.send(opened);
                                     Ok(())
                                 })?;
                             }
@@ -331,9 +346,19 @@ fn startup_failure(error: &agent_client_protocol::Error, program: Option<&str>) 
     }
 }
 
+/// How a session gets Termon's tools.
+#[derive(Debug, Clone, Copy)]
+enum ToolsVia {
+    /// Over ACP itself.
+    Acp,
+    /// Over MCP HTTP on 127.0.0.1 (see [`crate::http_tools`]).
+    Http,
+}
+
 async fn open_session(
     cx: &agent_client_protocol::v1::ConnectionTo<Agent>,
     provider: crate::Provider,
+    via: ToolsVia,
     setup: SessionSetup,
 ) -> Result<AgentSession, AgentError> {
     let (events, events_rx) = mpsc::unbounded_channel();
@@ -348,15 +373,16 @@ async fn open_session(
             let tools =
                 TermonTools::new(backend, setup.approver, Gate::new(policy), events.clone());
             let gate = tools.gate();
-            (start(cx, request, tools).await?, gate)
+            (start(cx, request, via, tools).await?, gate)
         }
         SessionTools::Fleet { backend, stop } => {
             let tools = FleetTools::new(backend, setup.approver, stop, events.clone());
             // Modes don't apply to the fleet; levels do.
             let gate = Arc::new(std::sync::Mutex::new(Gate::new(Policy::default())));
-            (start(cx, request, tools).await?, gate)
+            (start(cx, request, via, tools).await?, gate)
         }
     };
+    let (started, http_tools) = started;
     let mut session = started.session;
     let connection = session.connection().clone();
     let id = session.session_id().clone();
@@ -380,6 +406,8 @@ async fn open_session(
     }
 
     tokio::spawn(async move {
+        // Served as long as the session lasts.
+        let _http_tools = http_tools;
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
@@ -452,19 +480,44 @@ async fn open_session(
 async fn start<T>(
     cx: &agent_client_protocol::v1::ConnectionTo<Agent>,
     request: NewSessionRequest,
+    via: ToolsVia,
     tools: T,
-) -> Result<StartedSession, AgentError>
+) -> Result<(StartedSession, Option<crate::http_tools::HttpTools>), AgentError>
 where
     T: rmcp::ServerHandler + Clone + Send + Sync + 'static,
 {
     let protocol = |e: agent_client_protocol::Error| AgentError::Protocol(e.to_string());
-    cx.build_session_from(request)
-        .with_mcp_server(McpServer::from_rmcp("termon", move || tools.clone()))
-        .map_err(protocol)?
-        .block_task()
-        .start_session()
-        .await
-        .map_err(protocol)
+    match via {
+        ToolsVia::Acp => {
+            let started = cx
+                .build_session_from(request)
+                .with_mcp_server(McpServer::from_rmcp("termon", move || tools.clone()))
+                .map_err(protocol)?
+                .block_task()
+                .start_session()
+                .await
+                .map_err(protocol)?;
+            Ok((started, None))
+        }
+        ToolsVia::Http => {
+            use agent_client_protocol::v1::schema::{
+                HttpHeader, McpServer as Server, McpServerHttp,
+            };
+            let served = crate::http_tools::serve(tools).await?;
+            let server =
+                McpServerHttp::new("termon", served.url.clone()).headers(vec![HttpHeader::new(
+                    "Authorization",
+                    format!("Bearer {}", served.token),
+                )]);
+            let started = cx
+                .build_session_from(request.mcp_servers(vec![Server::Http(server)]))
+                .block_task()
+                .start_session()
+                .await
+                .map_err(protocol)?;
+            Ok((started, Some(served)))
+        }
+    }
 }
 
 /// The model and effort settings, as the panel shows them. Claude's own

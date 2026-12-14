@@ -9,6 +9,7 @@
 
 mod client;
 mod fleet;
+pub mod http_tools;
 mod playbook;
 mod policy;
 mod provider;

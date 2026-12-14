@@ -110,6 +110,24 @@ impl Seen {
 
 /// The agent, and a view of what it was sent.
 pub fn scripted_agent() -> (impl ConnectTo<Client> + 'static, Seen) {
+    scripted_agent_with(Caps {
+        acp: true,
+        http: false,
+    })
+}
+
+/// How the scripted agent can take MCP servers.
+#[derive(Debug, Clone, Copy)]
+pub struct Caps {
+    /// Over ACP itself (`mcpCapabilities.acp`).
+    pub acp: bool,
+    /// Over HTTP (`mcpCapabilities.http`). Without `acp`, the prompt
+    /// `tools` lists the `termon` tools over the HTTP server it was given.
+    pub http: bool,
+}
+
+/// The scripted agent with `caps`.
+pub fn scripted_agent_with(caps: Caps) -> (impl ConnectTo<Client> + 'static, Seen) {
     let seen = Seen::default();
     let state = seen.0.clone();
     let cancels = seen.0.clone();
@@ -121,7 +139,9 @@ pub fn scripted_agent() -> (impl ConnectTo<Client> + 'static, Seen) {
                 match request.method() {
                     "initialize" => responder.respond(json!({
                         "protocolVersion": 1,
-                        "agentCapabilities": { "mcpCapabilities": { "acp": true } },
+                        "agentCapabilities": {
+                            "mcpCapabilities": { "acp": caps.acp, "http": caps.http },
+                        },
                         "authMethods": [],
                     })),
                     "session/set_config_option" => {
@@ -288,6 +308,36 @@ async fn turn(
         say(cx, &session, "Asked.")?;
         return Ok("end_turn");
     }
+    if word == "tools" {
+        let server = state.lock().unwrap().sessions.last().and_then(|params| {
+            params["mcpServers"]
+                .as_array()
+                .and_then(|s| s.iter().find(|s| s["name"] == "termon"))
+                .cloned()
+        });
+        let Some(server) = server.filter(|s| s["type"] == "http") else {
+            say(cx, &session, "No HTTP tools.")?;
+            return Ok("end_turn");
+        };
+        let token = server["headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|h| h["name"] == "Authorization")
+            .and_then(|h| h["value"].as_str())
+            .map(|v| v.trim_start_matches("Bearer ").to_owned());
+        let url = server["url"].as_str().unwrap_or_default().to_owned();
+        let (_, body) = mcp_post(&url, token.as_deref(), "tools/list").await;
+        let names: Vec<String> = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v["result"]["tools"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
+        say(cx, &session, &format!("Tools: {}", names.join(", ")))?;
+        return Ok("end_turn");
+    }
     if word == "wait" {
         let (cancel, cancelled) = oneshot::channel();
         state.lock().unwrap().cancel = Some(cancel);
@@ -369,4 +419,53 @@ async fn turn(
     )?)?;
     say(cx, &session, &reply)?;
     Ok("end_turn")
+}
+
+/// Sends the MCP request `method` (no params) to the HTTP server at `url`
+/// with `token` as its bearer token; returns the status and body.
+pub async fn mcp_post(url: &str, token: Option<&str>, method: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let rest = url.trim_start_matches("http://");
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": MCP_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { "name": "scripted", "version": "1" },
+            },
+        },
+    })
+    .to_string();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST /{path} HTTP/1.0\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: {MCP_VERSION}\r\n\
+         Mcp-Method: {method}\r\n\
+         {auth}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let Ok(mut stream) = tokio::net::TcpStream::connect(host).await else {
+        return (0, String::new());
+    };
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return (0, String::new());
+    }
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response).await;
+    let status = response
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_default();
+    (status, body)
 }
