@@ -253,6 +253,14 @@ Spec: [fleet scope picker](superpowers/specs/2026-12-14-fleet-scope-picker-desig
 - [x] Nothing in scope until the user picks (no silent `all`); sending is blocked with "Choose hosts first"
 - [x] The last choice is saved with each tick (`agent.fleet_scope`)
 
+## Fleet Bypass permissions (done, 2026-12-14)
+
+Spec: [fleet bypass](superpowers/specs/2026-12-14-fleet-bypass-design.md).
+
+- [x] Per-thread switch in the Fleet panel: Ask hosts run as Autonomous; Off / Read-only and the fixed rules unchanged; health checks stay read-only
+- [x] Asks before turning on; New thread turns it off; a session opened while on gets it
+- [x] Jobs record it (`fleet_jobs.bypass`), shown in the job view and the Markdown export
+
 ## GPUI Kit 1.0 (done, 2026-12-14)
 
 - [x] `gpui-kit` `=0.13.0` → `=1.0.0`, which moves from `gpui-pre =0.3.16` to the official `gpui =0.3.0`. No code changes needed: Termon doesn't match `IconName` exhaustively and uses its own colour mixing, not `Colorize::mix`.

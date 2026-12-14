@@ -353,6 +353,17 @@ Without an entry, a host is Ask. Nothing is autonomous until you say so. A
 level change reaches open fleet threads at once: the next resolve and check
 use it; a command already running finishes.
 
+**Bypass permissions** (the shield button under the Fleet message box)
+lifts Ask hosts to Autonomous for the open thread only. Turning it on asks
+first; turning it off doesn't. While on, the button is red. It never touches
+Off or Read-only hosts, and it changes none of the fixed rules: forbidden
+commands, the read-only check for commands on several hosts, plans for
+changes on several hosts, the 10 s countdown for all-Autonomous plans, and
+**Check all servers** (still read-only). It is never saved: **New thread** or a
+restart turns it off. The thread gets a notice each
+time it changes, and once it has been on, the job says so for good (job
+view and Markdown export: "Bypass permissions was on in this thread.").
+
 ### Tools
 
 | Tool | Does |
