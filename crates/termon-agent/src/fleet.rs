@@ -297,7 +297,7 @@ async fn stopped(stop: &mut watch::Receiver<u64>) {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct RunParams {
-    /// Which hosts: `all`, `tag:NAME`, a host name, or several separated by commas.
+    /// Which hosts: `all`, `tag:NAME`, `group:NAME`, a host name, or several separated by commas.
     target: String,
     /// The shell command, as you would type it.
     command: String,
@@ -305,7 +305,7 @@ pub(crate) struct RunParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct TargetParams {
-    /// Which hosts: `all`, `tag:NAME`, a host name, or several separated by commas.
+    /// Which hosts: `all`, `tag:NAME`, `group:NAME`, a host name, or several separated by commas.
     target: String,
 }
 
@@ -835,7 +835,7 @@ impl FleetTools {
 #[tool_router]
 impl FleetTools {
     #[tool(
-        description = "List the hosts a target names, with id, address, OS, tags, what you may do there (level) and any connection problem. Targets: `all`, `tag:NAME`, a host name, or several separated by commas."
+        description = "List the hosts a target names, with id, address, OS, tags, what you may do there (level) and any connection problem. Targets: `all`, `tag:NAME`, `group:NAME` (a host group), a host name, or several separated by commas."
     )]
     pub(crate) async fn fleet_hosts(
         &self,
@@ -1355,6 +1355,7 @@ mod tests {
                     id: n.clone(),
                     name: renamed.get(n).cloned().unwrap_or_else(|| n.clone()),
                     tags: vec!["web".into()],
+                    group: None,
                 })
                 .collect();
             let mut levels = termon_fleet::Levels::default();

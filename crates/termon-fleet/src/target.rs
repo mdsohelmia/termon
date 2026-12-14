@@ -23,17 +23,19 @@ pub enum Target {
     Tag(String),
     /// A host's name (any case) or id.
     Host(String),
+    /// A host group's name (any case) or id.
+    Group(String),
     Any(Vec<Target>),
 }
 
 impl Target {
-    /// `all`, `tag:NAME`, `host:NAME`, a bare host name, or several of these
+    /// `all`, `tag:NAME`, `group:NAME`, `host:NAME`, a bare host name, or several of these
     /// separated by commas.
     pub fn parse(text: &str) -> Result<Target, String> {
         let parts: Vec<&str> = text.split(',').map(str::trim).collect();
         if parts.iter().any(|p| p.is_empty()) {
             return Err(format!(
-                "“{}” isn’t a target: use all, tag:NAME, or a host name.",
+                "“{}” isn’t a target: use all, tag:NAME, group:NAME, or a host name.",
                 text.trim()
             ));
         }
@@ -48,11 +50,12 @@ impl Target {
                         "" => Err(format!("“{part}” names no tag.")),
                         tag => Ok(Target::Tag(tag.to_owned())),
                     }
-                } else if let Some(name) = part
-                    .get(.."host:".len())
-                    .filter(|prefix| prefix.eq_ignore_ascii_case("host:"))
-                    .map(|prefix| &part[prefix.len()..])
-                {
+                } else if let Some(name) = strip_prefix(part, "group:") {
+                    match name.trim() {
+                        "" => Err(format!("“{part}” names no group.")),
+                        name => Ok(Target::Group(name.to_owned())),
+                    }
+                } else if let Some(name) = strip_prefix(part, "host:") {
                     match name.trim() {
                         "" => Err(format!("“{part}” names no host.")),
                         name => Ok(Target::Host(name.to_owned())),
@@ -75,9 +78,19 @@ impl Target {
             Target::Host(name) => {
                 host.id == *name || host.name.to_lowercase() == name.to_lowercase()
             }
+            Target::Group(name) => host.group.as_ref().is_some_and(|group| {
+                group.id == *name || group.name.to_lowercase() == name.to_lowercase()
+            }),
             Target::Any(targets) => targets.iter().any(|t| t.matches(host)),
         }
     }
+}
+
+/// `text` after `prefix`, matched in any ASCII case.
+fn strip_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|head| &text[head.len()..])
 }
 
 /// What resolving needs to know about a saved host.
@@ -86,6 +99,15 @@ pub struct HostInfo {
     pub id: String,
     pub name: String,
     pub tags: Vec<String>,
+    /// The host's group, if it has one.
+    pub group: Option<HostGroupInfo>,
+}
+
+/// A host group, as targets name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostGroupInfo {
+    pub id: String,
+    pub name: String,
 }
 
 /// The user's autonomy settings.
@@ -136,6 +158,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
+            group: None,
         }
     }
 
@@ -217,5 +240,72 @@ mod tests {
         assert_eq!(names("WEB-02, tag:web"), ["web-01", "web-02"]);
         assert_eq!(names("db-01"), Vec::<String>::new());
         assert_eq!(names("nope"), Vec::<String>::new());
+    }
+
+    fn grouped(id: &str, name: &str, group: Option<(&str, &str)>) -> HostInfo {
+        HostInfo {
+            group: group.map(|(id, name)| HostGroupInfo {
+                id: id.into(),
+                name: name.into(),
+            }),
+            ..host(id, name, &[])
+        }
+    }
+
+    #[test]
+    fn groups_parse() {
+        assert_eq!(
+            Target::parse("group:Prod"),
+            Ok(Target::Group("Prod".into()))
+        );
+        assert_eq!(
+            Target::parse("GROUP: Prod "),
+            Ok(Target::Group("Prod".into()))
+        );
+        assert!(
+            Target::parse("group:")
+                .unwrap_err()
+                .contains("names no group")
+        );
+        assert_eq!(
+            Target::parse("tag:web, group:Prod"),
+            Ok(Target::Any(vec![
+                Target::Tag("web".into()),
+                Target::Group("Prod".into())
+            ]))
+        );
+    }
+
+    #[test]
+    fn groups_match_by_name_in_any_case_or_by_id() {
+        let hosts = vec![
+            grouped("1", "a", Some(("g1", "Ünits"))),
+            grouped("2", "b", None),
+        ];
+        let levels = Levels::default();
+        let found = |t: &str| -> Vec<String> {
+            resolve(&Target::parse(t).unwrap(), &hosts, &levels)
+                .into_iter()
+                .map(|(h, _)| h.id.clone())
+                .collect()
+        };
+        assert_eq!(found("group:ünits"), ["1"]);
+        assert_eq!(found("group:ÜNITS"), ["1"]);
+        assert_eq!(found("group:g1"), ["1"]);
+        assert!(found("group:other").is_empty());
+        assert!(found("group:b").is_empty(), "a host's name isn't a group");
+    }
+
+    #[test]
+    fn resolving_a_group_leaves_out_off_hosts() {
+        let hosts = vec![
+            grouped("1", "a", Some(("g1", "Prod"))),
+            grouped("2", "b", Some(("g1", "Prod"))),
+        ];
+        let mut levels = Levels::default();
+        levels.hosts.insert("1".into(), Level::Off);
+        let found = resolve(&Target::parse("group:Prod").unwrap(), &hosts, &levels);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.id, "2");
     }
 }

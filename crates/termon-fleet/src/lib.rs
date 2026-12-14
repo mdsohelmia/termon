@@ -8,4 +8,4 @@ mod target;
 mod words;
 
 pub use check::{forbidden, read_only};
-pub use target::{HostInfo, Level, Levels, Target, resolve};
+pub use target::{HostGroupInfo, HostInfo, Level, Levels, Target, resolve};

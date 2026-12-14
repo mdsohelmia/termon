@@ -294,6 +294,39 @@ fn the_threads_scope_bounds_every_target() {
 }
 
 #[test]
+fn hosts_outside_a_group_scope_are_off() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let core = AppCore::start_in_memory().unwrap();
+    let prod = block_on(core.hosts().create_group("Prod".into())).unwrap();
+    for (name, group) in [("web-01", Some(prod.id)), ("db-01", None)] {
+        let draft = HostDraft {
+            name: name.into(),
+            hostname: "127.0.0.1".into(),
+            port: "22".into(),
+            username: USER.into(),
+            group_id: group,
+            ..HostDraft::default()
+        };
+        block_on(core.hosts().create(draft, PasswordChange::default())).unwrap();
+    }
+    let fleet: Arc<dyn FleetBackend> = Arc::new(core.agent().fleet_servers(
+        Default::default(),
+        Target::parse("group:prod").unwrap(),
+        JobKind::Chat,
+    ));
+    let names = |target: Target| -> Vec<String> {
+        rt.block_on(fleet.resolve(target))
+            .unwrap()
+            .into_iter()
+            .map(|h| h.name)
+            .collect()
+    };
+    assert_eq!(names(Target::All), ["web-01"]);
+    assert!(names(Target::Host("db-01".into())).is_empty());
+    assert_eq!(names(Target::Group(prod.id.to_string())), ["web-01"]);
+}
+
+#[test]
 fn a_read_outside_the_scope_is_refused_without_asking() {
     use termon_agent::AgentEvent;
 

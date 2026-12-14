@@ -9,7 +9,7 @@ use std::time::Duration;
 use termon_agent::{
     BoxFuture, CommandResult, DirEntry, FleetBackend, FleetHost, Level, Levels, PlanView, Target,
 };
-use termon_fleet::HostInfo;
+use termon_fleet::{HostGroupInfo, HostInfo};
 use termon_hosts::{HostId, HostOs};
 use termon_settings::{AgentSettings, HostAccess};
 use termon_ssh::{Connection, SshError};
@@ -251,13 +251,15 @@ pub(crate) fn timed_out(limit: Duration) -> String {
     )
 }
 
-/// `scope` as the user would type it: `all`, `tag:web`, `host:db-01`, or
+/// `scope` as the user would type it: `all`, `tag:web`, `group:Prod`,
+/// `host:db-01`, or
 /// several of these separated by commas.
 fn scope_text(scope: &Target) -> String {
     match scope {
         Target::All => "all".into(),
         Target::Tag(tag) => format!("tag:{tag}"),
         Target::Host(host) => format!("host:{host}"),
+        Target::Group(group) => format!("group:{group}"),
         Target::Any(targets) => targets
             .iter()
             .map(scope_text)
@@ -284,19 +286,26 @@ impl FleetServers {
     /// The hosts `target` names within the thread's scope, at `levels`
     /// (at most read-only in a health check).
     async fn hosts_at(&self, target: &Target, levels: &Levels) -> Result<Vec<FleetHost>, String> {
-        let hosts = self
+        let catalog = self
             .core
             .hosts()
             .catalog()
             .await
-            .map_err(|e| e.to_string())?
-            .hosts;
+            .map_err(|e| e.to_string())?;
+        let hosts = catalog.hosts;
         let infos: Vec<HostInfo> = hosts
             .iter()
             .map(|h| HostInfo {
                 id: h.id.to_string(),
                 name: h.name.clone(),
                 tags: h.tags.clone(),
+                group: h
+                    .group_id
+                    .and_then(|id| catalog.groups.iter().find(|g| g.id == id))
+                    .map(|g| HostGroupInfo {
+                        id: g.id.to_string(),
+                        name: g.name.clone(),
+                    }),
             })
             .collect();
         let problems = self.problems.lock().unwrap().clone();
@@ -428,6 +437,14 @@ impl FleetBackend for FleetServers {
 
 #[cfg(test)]
 mod tests {
+    use termon_fleet::Target;
+
+    #[test]
+    fn scope_text_names_groups() {
+        let scope = Target::parse("group:Prod, tag:web, host:db").unwrap();
+        assert_eq!(super::scope_text(&scope), "group:Prod, tag:web, host:db");
+    }
+
     #[test]
     fn a_timeout_says_the_server_was_asked_not_that_it_stopped() {
         let text = super::timed_out(std::time::Duration::from_secs(120));

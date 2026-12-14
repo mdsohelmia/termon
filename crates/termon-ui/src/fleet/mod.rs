@@ -19,7 +19,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, div, px,
 };
 use termon_agent::HostRun;
-use termon_fleet::{HostInfo, Level, Target};
+use termon_fleet::{HostGroupInfo, HostInfo, Level, Target};
 
 use self::jobs::{JobView, JobViewEvent, JobsEvent, JobsList};
 use crate::agent::{AgentPanel, AgentPanelEvent};
@@ -259,16 +259,7 @@ impl FleetPage {
         let target = Target::parse(scope)?;
         let settings = &SettingsModel::global(cx).read(cx).settings().agent;
         let levels = termon_core::fleet_levels(settings);
-        let hosts: Vec<HostInfo> = HostStore::global(cx)
-            .read(cx)
-            .hosts()
-            .iter()
-            .map(|host| HostInfo {
-                id: host.id.to_string(),
-                name: host.name.clone(),
-                tags: host.tags.clone(),
-            })
-            .collect();
+        let hosts = host_infos(cx);
         let runs = self.panel.read(cx).host_runs();
         Ok(termon_fleet::resolve(&target, &hosts, &levels)
             .into_iter()
@@ -457,4 +448,25 @@ impl Render for FleetPage {
                     }),
             )
     }
+}
+
+/// Every saved host, as targets see it, with its group.
+pub(crate) fn host_infos(cx: &App) -> Vec<HostInfo> {
+    let store = HostStore::global(cx).read(cx);
+    store
+        .hosts()
+        .iter()
+        .map(|host| HostInfo {
+            id: host.id.to_string(),
+            name: host.name.clone(),
+            tags: host.tags.clone(),
+            group: host
+                .group_id
+                .and_then(|id| store.group(id))
+                .map(|group| HostGroupInfo {
+                    id: group.id.to_string(),
+                    name: group.name.clone(),
+                }),
+        })
+        .collect()
 }
