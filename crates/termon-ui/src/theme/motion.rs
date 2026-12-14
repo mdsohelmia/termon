@@ -10,9 +10,9 @@ use gpui_kit::Animation;
 
 /// Hover fills.
 pub(crate) const HOVER: Duration = Duration::from_millis(120);
-/// Things appearing: a new tab, the active-row bar.
+/// Things appearing: a new tab.
 pub(crate) const APPEAR: Duration = Duration::from_millis(150);
-/// Layout changes: the sidebar's width.
+/// Layout changes: the sidebar's width (and the title bar above it).
 pub(crate) const RESIZE: Duration = Duration::from_millis(180);
 /// One breath of a pulsing status dot. A loop, not a transition, so slower.
 pub(crate) const PULSE: Duration = Duration::from_millis(1600);

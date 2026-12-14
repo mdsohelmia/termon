@@ -7,6 +7,7 @@
 #![allow(dead_code)] // The full scale is the contract, even where unused yet.
 
 use gpui_kit::{FontWeight, Pixels, px};
+use termon_settings::LayoutSettings;
 
 pub(crate) const SPACE_1: Pixels = px(4.);
 pub(crate) const SPACE_2: Pixels = px(8.);
@@ -58,21 +59,36 @@ pub(crate) const TEXT_HEADING_LG: Pixels = px(48.);
 pub(crate) const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
 pub(crate) const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 
-/// Sidebar widths.
-pub(crate) const SIDEBAR_WIDTH: Pixels = px(220.);
-pub(crate) const SIDEBAR_COMPACT_WIDTH: Pixels = px(56.);
+/// Sidebar widths: the default, the range the edge drags within (both from
+/// the settings, which keep the saved width in range), and the icon rail.
+pub(crate) const SIDEBAR_WIDTH: Pixels = px(LayoutSettings::DEFAULT_SIDEBAR_WIDTH as f32);
+pub(crate) const SIDEBAR_MIN_WIDTH: Pixels = px(LayoutSettings::MIN_SIDEBAR_WIDTH as f32);
+pub(crate) const SIDEBAR_MAX_WIDTH: Pixels = px(LayoutSettings::MAX_SIDEBAR_WIDTH as f32);
+pub(crate) const SIDEBAR_COMPACT_WIDTH: Pixels = px(44.);
+/// The invisible band on the sidebar's right edge that drags its width.
+pub(crate) const SIDEBAR_RESIZE_HANDLE: Pixels = px(8.);
 /// The sidebar's inset from its edges: 8px beside the rows, 16px above and below.
 pub(crate) const SIDEBAR_INSET_X: Pixels = SPACE_2;
 pub(crate) const SIDEBAR_INSET_Y: Pixels = SPACE_4;
-/// Sidebar rows: height with labels, the square of a compact row, the icon
-/// and its gap to the label. The icon sits 20px from the edge either way:
-/// 8px inset plus 12px row padding, or 8px plus (40 - 16) / 2.
-pub(crate) const SIDEBAR_ROW_HEIGHT: Pixels = px(34.);
-pub(crate) const SIDEBAR_COMPACT_ROW: Pixels = px(40.);
+/// Sidebar rows: height with labels, the square cell of the rail (centred
+/// in it, 5px from each side), the icon and its gap to the label.
+pub(crate) const SIDEBAR_ROW_HEIGHT: Pixels = px(28.);
+pub(crate) const SIDEBAR_COMPACT_ROW: Pixels = px(34.);
 pub(crate) const SIDEBAR_ICON: Pixels = px(16.);
 pub(crate) const SIDEBAR_ICON_GAP: Pixels = px(10.);
-/// The active row's bar: 3px wide, 16px tall, on the sidebar's left edge.
-pub(crate) const SIDEBAR_BAR_WIDTH: Pixels = px(3.);
-pub(crate) const SIDEBAR_BAR_HEIGHT: Pixels = px(16.);
+/// The rail cell's radius, and the active cell's accent ring.
+pub(crate) const SIDEBAR_RAIL_RADIUS: Pixels = px(9.);
+pub(crate) const SIDEBAR_RAIL_RING: Pixels = px(1.5);
+/// Row fills, as alpha of the foreground: the active row, and a hovered one.
+pub(crate) const SIDEBAR_ACTIVE_ALPHA: f32 = 0.08;
+pub(crate) const SIDEBAR_HOVER_ALPHA: f32 = 0.06;
+/// Title-bar tabs share the free width equally within this range; below
+/// the minimum the strip scrolls. Under `TAB_ICON_ONLY_BELOW` a tab shows
+/// only its icon.
+pub(crate) const TAB_MIN_WIDTH: Pixels = px(44.);
+pub(crate) const TAB_MAX_WIDTH: Pixels = px(200.);
+pub(crate) const TAB_ICON_ONLY_BELOW: Pixels = px(80.);
+/// The active tab's accent underline.
+pub(crate) const TAB_UNDERLINE: Pixels = px(2.);
 /// Below this window width the sidebar is compact automatically.
 pub(crate) const COMPACT_BELOW: Pixels = px(1100.);

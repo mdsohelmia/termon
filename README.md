@@ -17,7 +17,7 @@ Shown with the bundled Gruvbox Dark theme and example hosts.
 | --- | --- |
 | ![Command palette](docs/screenshots/command-palette.png) **Command palette** (`⌘K`): every command and host, with its shortcut. | ![New host](docs/screenshots/new-host.png) **New host**: OS, group, tags, port, password or key (kept in the system keychain), notes, agent forwarding. |
 | ![Snippets](docs/screenshots/snippets.png) **Snippets** (`⌘5`): saved commands with tags, `{{placeholders}}` and per-host scope, plus a library of ready-made packs. | ![Fleet agent](docs/screenshots/fleet-agent.png) **Fleet agent** (`⌘6`): Claude works across a scope of servers within each host's level; jobs, reports and **Check all servers**. |
-| ![Settings](docs/screenshots/settings-appearance.png) **Settings**: light, dark or system mode, 19 bundled themes, Warp theme import, terminal font and size. | |
+| ![Settings](docs/screenshots/settings-appearance.png) **Settings**: light, dark or system mode, 34 bundled themes, theme import, terminal font and size. | |
 
 ## Status
 
@@ -25,9 +25,10 @@ Phases 1–4, 6 and 7 are complete, and Phase 5 has begun: you can connect to yo
 
 | Works today | Not yet |
 | --- | --- |
-| SSH sessions in title-bar tabs: double-click a host, use its menu, or pick it in ⌘K. A new server's key question is keyboard-ready: Enter or Esc cancels, Tab then Enter trusts | |
+| SSH sessions in title-bar tabs: double-click a host, use its menu, or pick it in ⌘K. A new server's key question is keyboard-ready: Enter or Esc cancels, Tab then Enter trusts. Tabs share the bar's width (scrolling when there are many) and close with a middle click | |
+| Sidebar: drag its edge to resize it (the width is remembered), or collapse it to an icon rail | |
 | Splits: `⌘D` / `⌘⇧D` open another shell on the same connection beside or below; drag dividers to resize; `⌘⌥` arrows move between panes; `⌘⇧↩` zooms one; drag a tab onto a pane's edge to make it a split, or along the title bar to reorder | Moving one pane out to its own tab |
-| Tabs and splits come back at launch, not connected: Enter or **Connect** connects the tab | Restoring editor tabs |
+| Tabs and splits come back at launch; a tab connects when it's shown (the front tab at once, the others when you switch to them) | Restoring editor tabs |
 | Host-key verification: fingerprint prompt for new servers, changed keys blocked | |
 | Import from OpenSSH (**New host** menu or ⌘K): pick hosts from `~/.ssh/config`, and trust their keys from `known_hosts`; read-only, and a key already saved is never replaced | `Match` blocks, `ProxyJump`, hashed `known_hosts` entries |
 | Sign in with a saved password or key, the SSH agent, or keyboard-interactive prompts | Folder transfers (Phase 5); tunnels (future scope) |
@@ -45,7 +46,7 @@ Phases 1–4, 6 and 7 are complete, and Phase 5 has begun: you can connect to yo
 | Keys: import or generate Ed25519, all secrets in the OS keychain; **Copy Public Key to Server…** appends one to the server's `authorized_keys` after asking | Linux in-window menu bar |
 | Fleet agent (`⌘6`, off until AI agent is on): ask Claude about a scope of servers (`all`, `tag:web`, host names); it runs read-only checks on many hosts in parallel, changes one host at a time under that host's level (Off, Read-only, Ask, Autonomous, set per host or tag in Settings → AI agent), and changes several only through a plan Termon checks and runs: canary first, a read-only check after every step, rollback and stop on failure. Forbidden commands never run; **Stop all** cancels. Each thread is kept as a job with a per-host audit; **Write report** saves Claude's report with it, and **Check all servers** asks Claude for a read-only health check of the scope, saved as a report. [Details](docs/AI_AGENT.md#fleet-agent) | Plans not yet run against real servers (tests only); Kubernetes |
 | Agent forwarding per host (host sheet → Advanced; off by default, with a warning) | |
-| Light/dark/system theme; 4 families, 19 bundled Warp themes, Warp theme import | |
+| Light/dark/system theme; Termon Dark and Light by default (colours from Muxy's default themes), 34 bundled themes, import of Termon theme files (`.json`, see `assets/themes/README.md`) | Warp and other theme formats |
 | SQLite persistence (WAL, private file permissions); native macOS menus | |
 
 ## Install

@@ -60,8 +60,6 @@ pub(crate) struct SettingsPage {
     state: Entity<SettingsState>,
     light_theme: Entity<ThemeSelect>,
     dark_theme: Entity<ThemeSelect>,
-    /// Warp's theme folder on this machine and how many themes it holds.
-    warp_folder: Option<(std::path::PathBuf, usize)>,
     importing: bool,
     scrollback: Entity<ThemeSelect>,
     font_family: Entity<InputState>,
@@ -187,19 +185,11 @@ impl SettingsPage {
             ),
         ];
 
-        let warp_folder = theme::warp_themes_dir().and_then(|dir| {
-            let count = theme::theme_files(&dir, 3)
-                .map(|files| files.len())
-                .unwrap_or(0);
-            (count > 0).then_some((dir, count))
-        });
-
         Self {
             model,
             state: cx.new(|cx| SettingsState::new(window, cx)),
             light_theme,
             dark_theme,
-            warp_folder,
             importing: false,
             scrollback,
             font_family,
@@ -281,7 +271,7 @@ impl SettingsPage {
         });
     }
 
-    /// Asks for Warp theme files, then imports them.
+    /// Asks for Termon theme files, then imports them.
     fn choose_theme_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -296,14 +286,6 @@ impl SettingsPage {
             }
         })
         .detach();
-    }
-
-    fn import_warp_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((dir, _)) = self.warp_folder.clone() else {
-            return;
-        };
-        let paths = theme::theme_files(&dir, 3).unwrap_or_default();
-        self.import(paths, window, cx);
     }
 
     fn import(
@@ -590,56 +572,32 @@ impl SettingsPage {
         };
 
         let importing = self.importing;
-        let warp_count = self.warp_folder.as_ref().map(|(_, count)| *count);
         let import = SettingItem::new(
             "Import themes",
             SettingField::render({
                 let page = page.clone();
                 move |_, _, _| {
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("import-themes")
-                                .outline()
-                                .small()
-                                .icon(IconName::FolderOpen)
-                                .label("Choose files…")
-                                .loading(importing)
-                                .on_click({
-                                    let page = page.clone();
-                                    move |_, window, cx| {
-                                        page.update(cx, |page, cx| {
-                                            page.choose_theme_files(window, cx)
-                                        })
+                    h_flex().gap_2().child(
+                        Button::new("import-themes")
+                            .outline()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Choose files…")
+                            .loading(importing)
+                            .on_click({
+                                let page = page.clone();
+                                move |_, window, cx| {
+                                    page.update(cx, |page, cx| page.choose_theme_files(window, cx))
                                         .ok();
-                                    }
-                                }),
-                        )
-                        .when_some(warp_count, |this, count| {
-                            let page = page.clone();
-                            this.child(
-                                Button::new("import-warp-folder")
-                                    .outline()
-                                    .small()
-                                    .label(format!("From Warp ({count})"))
-                                    .loading(importing)
-                                    .on_click(move |_, window, cx| {
-                                        page.update(cx, |page, cx| {
-                                            page.import_warp_folder(window, cx)
-                                        })
-                                        .ok();
-                                    }),
-                            )
-                        })
+                                }
+                            }),
+                    )
                 }
             }),
         )
         .id("item-import-themes")
-        .keywords(["warp", "yaml"])
-        .description(format!(
-            "Warp theme files (.yaml); {} come with Termon. Background images aren’t used.",
-            theme::BUNDLED_WARP_THEMES.len()
-        ));
+        .keywords(["json", "theme file"])
+        .description("Termon theme files (.json).");
 
         SettingPage::new("Appearance")
             .icon(Lucide::Palette)

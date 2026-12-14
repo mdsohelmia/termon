@@ -15,6 +15,13 @@ const DIVIDER_ALPHA: f32 = 0.07;
 /// so a field still reads as a field.
 pub(crate) const INPUT_BORDER_ALPHA: f32 = 0.16;
 
+/// Least contrast each text role keeps, over both the background and the
+/// surface (cards, sidebar), whatever the theme: secondary text 7:1, muted
+/// text 4.5:1 (WCAG AA for body text), decoration 3:1.
+pub(crate) const MIN_FG_2_CONTRAST: f32 = 7.0;
+pub(crate) const MIN_MUTED_CONTRAST: f32 = 4.5;
+pub(crate) const MIN_META_CONTRAST: f32 = 3.0;
+
 /// The theme the design values belong to.
 pub(crate) const HOUSE_DARK: &str = "Warm Dark";
 
@@ -48,9 +55,9 @@ pub(crate) struct DesignColors {
     pub accent_hover: Hsla,
     pub accent_active: Hsla,
     pub focus_ring: Hsla,
-    /// The one coloured mark of the chrome: the active sidebar row's bar.
-    /// Cream in the house themes, the theme's accent (its focus ring, opaque)
-    /// elsewhere.
+    /// The one coloured mark of the chrome: the active tab's underline and
+    /// the active rail cell's ring. Cream in the house themes, the theme's
+    /// accent (its focus ring, opaque) elsewhere.
     pub highlight: Hsla,
     pub shadow_color: Hsla,
     /// States only.
@@ -87,18 +94,22 @@ impl DesignColors {
 
     /// The same roles for any theme, as mixes of its background and
     /// foreground. The mix amounts come within a few steps of the design values
-    /// when applied to Warm Dark's background and foreground.
+    /// when applied to Warm Dark's background and foreground; text roles then
+    /// lean further toward the foreground where a softer theme (a dim
+    /// foreground, a light background) would leave them too faint to read.
     fn derived(cx: &App) -> Self {
         let theme = cx.theme();
         let (bg, fg) = (theme.background, theme.foreground);
         let toward_fg = |amount: f32| mix(bg, fg, amount);
+        let surface = toward_fg(0.04);
+        let text = |amount: f32, min: f32| legible_text(bg, surface, fg, amount, min);
         Self {
             bg,
-            surface: toward_fg(0.04),
+            surface,
             fg,
-            fg_2: toward_fg(0.68),
-            muted: toward_fg(0.49),
-            meta: toward_fg(0.35),
+            fg_2: text(0.68, MIN_FG_2_CONTRAST),
+            muted: text(0.49, MIN_MUTED_CONTRAST),
+            meta: text(0.35, MIN_META_CONTRAST),
             border: fg.opacity(BORDER_ALPHA),
             divider: fg.opacity(DIVIDER_ALPHA),
             veil: fg.opacity(0.04),
@@ -123,6 +134,20 @@ pub(crate) fn colors(cx: &App) -> DesignColors {
     } else {
         DesignColors::derived(cx)
     }
+}
+
+/// `bg` with `amount` of `fg` mixed in, raised in steps until it keeps
+/// `min` contrast over both `bg` and `surface`, or reaches `fg`.
+fn legible_text(bg: Hsla, surface: Hsla, fg: Hsla, mut amount: f32, min: f32) -> Hsla {
+    let readable = |color: Hsla| {
+        super::contrast_over(color, bg) >= min && super::contrast_over(color, surface) >= min
+    };
+    let mut color = mix(bg, fg, amount);
+    while !readable(color) && amount < 1. {
+        amount = (amount + 0.02).min(1.);
+        color = mix(bg, fg, amount);
+    }
+    color
 }
 
 /// `a` with `amount` (0–1) of `b` mixed in, in sRGB.

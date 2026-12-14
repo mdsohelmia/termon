@@ -80,7 +80,8 @@ Alacritty's `EventLoop` and PTY are not used: bytes come from SSH.
   100 000) applies to open tabs too. Copy on select is optional.
 - Wheel scrolls the history; in full-screen programs with alternate scroll it
   sends arrow keys instead. Typing returns to the bottom.
-- Colours: a Warp theme's own 16 ANSI colours; other themes get a palette
+- Colours: a theme file's own `terminal` block (16 ANSI colours, foreground,
+  background, cursor, selection); other themes get a palette
   derived from their UI colours. Changing theme recolours open terminals.
 
 ## Completion menu

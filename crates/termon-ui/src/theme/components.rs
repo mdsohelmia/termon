@@ -6,7 +6,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     AnimationExt as _, App, BoxShadow, Div, ElementId, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, Stateful, Styled as _, div, point,
+    IntoElement, ParentElement as _, Pixels, SharedString, Stateful, Styled as _, div, point,
     prelude::FluentBuilder as _, px,
 };
 
@@ -144,17 +144,6 @@ pub(crate) fn hover_overlay(
 /// tab being hovered (the close button shows).
 pub(crate) const TAB_GROUP: &str = "title-tab";
 
-/// A hairline-soft drop shadow: lifts the active tab off the title bar.
-pub(crate) fn shadow_soft(c: &DesignColors) -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: c.shadow_color,
-        offset: point(px(0.), px(1.)),
-        blur_radius: px(3.),
-        spread_radius: px(0.),
-        inset: false,
-    }]
-}
-
 /// The fill of a raised element on the title bar: a step lighter than the
 /// surface in dark themes, the page background (the lightest fill) in light
 /// ones.
@@ -166,38 +155,71 @@ pub(crate) fn raised_fill(c: &DesignColors, cx: &App) -> Hsla {
     }
 }
 
-/// A title-bar tab. Active: raised, with a lighter fill, a soft hairline and
-/// a small shadow, in primary text. Inactive: flat, secondary text, the veil
-/// on hover.
-pub(crate) fn tab(id: impl Into<ElementId>, active: bool, cx: &App) -> Stateful<Div> {
+/// The width each of `count` title-bar tabs gets out of `available`, with
+/// `gap` between them: an equal share within [`TAB_MIN_WIDTH`] and
+/// [`TAB_MAX_WIDTH`]. At the minimum the strip scrolls instead.
+pub(crate) fn tab_width(available: Pixels, count: usize, gap: Pixels) -> Pixels {
+    let count = count.max(1) as f32;
+    let share = (available.as_f32() - gap.as_f32() * (count - 1.)) / count;
+    px(share.floor()).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
+}
+
+/// A title-bar tab, `width` wide. Active: a lighter fill, primary text and
+/// a 2px underline in the theme's accent; no outline. Inactive: flat,
+/// secondary text, the veil on hover. Narrow tabs (under
+/// [`TAB_ICON_ONLY_BELOW`]) centre their one icon.
+pub(crate) fn tab(
+    id: impl Into<ElementId>,
+    active: bool,
+    width: Pixels,
+    cx: &App,
+) -> Stateful<Div> {
     let c = colors(cx);
     let raised = raised_fill(&c, cx);
+    let narrow = width < TAB_ICON_ONLY_BELOW;
     div()
         .id(id)
         .group(TAB_GROUP)
+        .relative()
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
+        .w(width)
         .h(px(28.))
-        .px(SPACE_2)
+        .overflow_hidden()
+        .map(|this| {
+            if narrow {
+                this.justify_center()
+            } else {
+                this.gap(px(6.)).px(SPACE_2)
+            }
+        })
         .rounded(RADIUS_CONTROL)
-        .border_1()
         .text_size(TEXT_CAPTION)
         .cursor_pointer()
         .map(|this| {
             if active {
-                this.bg(raised)
-                    .border_color(c.border)
-                    .shadow(shadow_soft(&c))
-                    .text_color(c.fg)
+                this.bg(raised).text_color(c.fg).child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(SPACE_2)
+                        .right(SPACE_2)
+                        .h(TAB_UNDERLINE)
+                        .rounded_full()
+                        .bg(c.highlight),
+                )
             } else {
-                this.border_color(gpui_kit::transparent_black())
-                    .text_color(c.fg_2)
+                this.text_color(c.fg_2)
                     .hover(move |s| s.bg(c.veil).text_color(c.fg))
             }
         })
         .focus_visible(move |s| s.shadow(shadow_focus(&c)))
+}
+
+/// A tab's title: takes the room left and ends in an ellipsis.
+pub(crate) fn tab_title(title: impl IntoElement) -> Div {
+    div().flex_1().min_w_0().truncate().child(title)
 }
 
 /// A tab's close button: always shown on the active tab, otherwise only
@@ -211,6 +233,29 @@ pub(crate) fn tab_close(active: bool, button: impl IntoElement) -> Div {
             this.opacity(0.).group_hover(TAB_GROUP, |s| s.opacity(1.))
         })
         .child(button)
+}
+
+/// A narrow tab's one content: its icon, which the close button takes the
+/// place of while the tab is hovered.
+pub(crate) fn tab_icon_or_close(icon: impl IntoElement, close: impl IntoElement) -> Div {
+    let centred = || div().flex().items_center().justify_center();
+    centred()
+        .relative()
+        .flex_none()
+        .size(px(20.))
+        .child(
+            centred()
+                .group_hover(TAB_GROUP, |s| s.opacity(0.))
+                .child(icon),
+        )
+        .child(
+            centred()
+                .absolute()
+                .inset_0()
+                .opacity(0.)
+                .group_hover(TAB_GROUP, |s| s.opacity(1.))
+                .child(close),
+        )
 }
 
 /// A key cap for a shortcut hint: a veil fill, no border, small muted text.

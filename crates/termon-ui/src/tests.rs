@@ -1000,6 +1000,39 @@ async fn double_clicking_a_host_opens_a_live_terminal(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn the_default_themes_are_termon_with_their_own_terminal_colours(cx: &mut TestAppContext) {
+    use termon_terminal::Rgb;
+    let _ = open_workspace(cx).await;
+    for (preference, name, background, red) in [
+        (
+            ThemePreference::Dark,
+            "Termon Dark",
+            Rgb::new(0x19, 0x17, 0x1f),
+            Rgb::new(0xec, 0x48, 0x99),
+        ),
+        (
+            ThemePreference::Light,
+            "Termon Light",
+            Rgb::new(0xf0, 0xf0, 0xf5),
+            Rgb::new(0xa3, 0x2d, 0x68),
+        ),
+    ] {
+        cx.update(|cx| {
+            let appearance = termon_settings::AppearanceSettings {
+                theme: preference,
+                ..Default::default()
+            };
+            crate::theme::apply(&appearance, None, cx);
+            assert_eq!(cx.theme().theme_name().as_ref(), name);
+            // The file's terminal block, not colours derived from the UI.
+            let palette = crate::theme::terminal_palette(cx);
+            assert_eq!(palette.background, background, "{name}");
+            assert_eq!(palette.ansi[1], red, "{name}");
+        });
+    }
+}
+
+#[gpui_kit::test]
 async fn terminal_colors_stay_legible_in_light_and_dark_themes(cx: &mut TestAppContext) {
     let (handle, _) = open_workspace(cx).await;
     for _ in 0..2 {
@@ -1044,6 +1077,7 @@ async fn borders_are_faint_but_visible_in_every_bundled_theme(cx: &mut TestAppCo
                     },
                     light_theme: name.to_string(),
                     dark_theme: name.to_string(),
+                    ..Default::default()
                 };
                 crate::theme::apply(&appearance, None, cx);
                 let c = colors(cx);
@@ -1057,8 +1091,32 @@ async fn borders_are_faint_but_visible_in_every_bundled_theme(cx: &mut TestAppCo
                     divider > 1.03 && divider < border,
                     "{name}: divider contrast {divider:.2} (border {border:.2})"
                 );
+                // Text roles stay readable on the page and on cards; where
+                // the theme's own text is softer than the target, as strong
+                // as that. Warm Dark keeps its exact design values.
+                use crate::theme::colors::{
+                    HOUSE_DARK, MIN_FG_2_CONTRAST, MIN_META_CONTRAST, MIN_MUTED_CONTRAST,
+                };
+                let strongest = contrast_over(c.fg, c.bg).min(contrast_over(c.fg, c.surface));
+                let roles = if name.as_ref() == HOUSE_DARK {
+                    vec![]
+                } else {
+                    vec![
+                        ("fg_2", c.fg_2, MIN_FG_2_CONTRAST),
+                        ("muted", c.muted, MIN_MUTED_CONTRAST),
+                        ("meta", c.meta, MIN_META_CONTRAST),
+                    ]
+                };
+                for (role, color, min) in roles {
+                    let want = min.min(strongest) - 0.01;
+                    for (over, under) in [("background", c.bg), ("surface", c.surface)] {
+                        let ratio = contrast_over(color, under);
+                        assert!(ratio >= want, "{name}: {role} on {over} {ratio:.2}");
+                    }
+                }
                 // GPUI Kit's own controls draw with the same soft hairlines.
                 let theme = cx.theme();
+                assert_eq!(theme.muted_foreground, c.muted, "{name}: kit muted text");
                 assert_eq!(theme.border, c.border, "{name}: kit border");
                 let input = contrast_over(theme.input, c.bg);
                 assert!(
@@ -2990,10 +3048,20 @@ async fn tabs_reorder_by_dragging_and_drop_into_a_split(cx: &mut TestAppContext)
     assert!(!shown(cx, handle, "tab-session-1"));
 }
 
-#[gpui_kit::test]
-async fn restored_tabs_wait_to_connect_then_connect_together(cx: &mut TestAppContext) {
+/// Brings back a saved layout of one tab split in two panes for the live
+/// session's host, as at launch, with `active` as the saved active tab.
+async fn restore_split(
+    active: usize,
+    cx: &mut TestAppContext,
+) -> (
+    tokio::runtime::Runtime,
+    termon_ssh::testing::TestServer,
+    AnyWindowHandle,
+    Entity<Workspace>,
+    Vec<Entity<crate::sessions::SessionView>>,
+) {
     use termon_core::{Layout, LayoutNode, SplitAxis};
-    let (_runtime, server, handle, workspace) = live_session(cx).await;
+    let (runtime, server, handle, workspace) = live_session(cx).await;
     let host = cx.update(|cx| panes_of(&workspace, cx)[0].read(cx).host_id());
     // Closing the live tab leaves the library; then the saved layout comes
     // back as at launch.
@@ -3009,34 +3077,38 @@ async fn restored_tabs_wait_to_connect_then_connect_together(cx: &mut TestAppCon
             children: vec![pane(false), pane(false)],
             sizes: vec![0.7, 0.3],
         }],
-        active: 1,
+        active,
     };
     cx.update_window(handle, |_, window, cx| {
         workspace.update(cx, |w, cx| w.restore(layout, window, cx))
     })
     .unwrap();
     cx.run_until_parked();
-    let panes = cx.update(|cx| panes_of(&workspace, cx));
+    let panes = cx.update(|cx| workspace.read(cx).sessions(cx));
     assert_eq!(panes.len(), 2);
+    (runtime, server, handle, workspace, panes)
+}
+
+#[gpui_kit::test]
+async fn a_restored_tab_in_the_background_waits_then_connects_when_shown(cx: &mut TestAppContext) {
+    // Saved with the host library in front: the tab stays idle.
+    let (_runtime, server, handle, _workspace, panes) = restore_split(0, cx).await;
     cx.update(|cx| assert!(panes.iter().all(|p| p.read(cx).is_idle())));
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window.find_all("session-connect").len(),
-            2,
-            "each pane offers Connect"
-        );
-    })
-    .unwrap();
+    draw(cx, handle);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(server.open_connections(), 0, "nothing reaches the server");
 
-    // Enter in one pane connects the tab, over one connection.
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.press("enter", cx);
-    })
-    .unwrap();
+    // Showing it connects both panes, over one connection.
+    press_for(cx, handle, &crate::sessions::NextTab);
+    settle_slowly(cx, "both panes connected", |cx| {
+        panes.iter().all(|p| p.read(cx).is_connected())
+    });
+    assert_eq!(server.open_connections(), 1);
+}
+
+#[gpui_kit::test]
+async fn the_restored_active_tab_connects_at_launch(cx: &mut TestAppContext) {
+    let (_runtime, server, _handle, _workspace, panes) = restore_split(1, cx).await;
     settle_slowly(cx, "both panes connected", |cx| {
         panes.iter().all(|p| p.read(cx).is_connected())
     });
@@ -6721,4 +6793,185 @@ async fn an_interrupted_job_says_so(cx: &mut TestAppContext) {
             .any(|l| l == "Interrupted: Termon quit while it ran"),
         "{shown:?}"
     );
+}
+
+/// Brings back `count` terminal tabs for one host behind the library, as a
+/// launch does: idle, so nothing connects.
+fn idle_tabs(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    count: usize,
+) {
+    use termon_core::{Layout, LayoutNode};
+    let host = create_host(
+        cx,
+        termon_hosts::HostDraft {
+            hostname: "idle.invalid".into(),
+            ..Default::default()
+        },
+    );
+    let layout = Layout {
+        tabs: (0..count)
+            .map(|_| LayoutNode::Pane {
+                host: host.id,
+                files_only: false,
+            })
+            .collect(),
+        active: 0,
+    };
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |w, cx| w.restore(layout, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // The first frame measures the strip; the next shares it out.
+    render(cx, handle);
+    cx.run_until_parked();
+    render(cx, handle);
+}
+
+fn width_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: gpui_kit::ElementId) -> f32 {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).bounds().size.width.as_f32()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn a_middle_click_closes_a_tab(cx: &mut TestAppContext) {
+    use gpui_kit::test::ClickOptions;
+    let (handle, workspace) = open_workspace(cx).await;
+    idle_tabs(cx, handle, &workspace, 3);
+    let sessions = cx.update(|cx| workspace.read(cx).sessions(cx));
+    assert_eq!(sessions.len(), 3);
+    let middle = ClickOptions::new().with_button(gpui_kit::MouseButton::Middle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click_with_options(("tab-session", 1usize), middle, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let left = workspace.read(cx).sessions(cx);
+        assert_eq!(left, vec![sessions[0].clone(), sessions[2].clone()]);
+        assert!(
+            left.iter().all(|s| s.read(cx).is_idle()),
+            "nothing connects"
+        );
+    });
+    // The library tab has no close.
+    cx.update_window(handle, |_, window, cx| {
+        window.click_with_options("tab-library", middle, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(exists(cx, handle, "tab-library".into()));
+}
+
+#[gpui_kit::test]
+async fn tabs_share_the_width_between_44_and_200_px_and_scroll_past_that(cx: &mut TestAppContext) {
+    use crate::theme::components::tab_width;
+    assert_eq!(tab_width(px(1000.), 2, px(4.)), px(200.));
+    assert_eq!(tab_width(px(400.), 4, px(4.)), px(97.));
+    assert_eq!(tab_width(px(400.), 40, px(4.)), px(44.));
+
+    let (handle, workspace) = open_workspace(cx).await;
+    idle_tabs(cx, handle, &workspace, 2);
+    // Few tabs: each at its widest, with its title and status.
+    for id in [
+        gpui_kit::ElementId::from("tab-library"),
+        ("tab-session", 0usize).into(),
+        ("tab-session", 1usize).into(),
+    ] {
+        assert_eq!(width_of(cx, handle, id), 200.);
+    }
+    let status = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(gpui_kit::ElementId::from(("tab-status", 0usize)))
+                .is_some()
+        })
+        .unwrap()
+    };
+    assert!(status(cx));
+
+    // Many: each at the narrowest, icon only, and the strip scrolls while
+    // "+" stays in the window.
+    idle_tabs(cx, handle, &workspace, 40);
+    assert_eq!(width_of(cx, handle, ("tab-session", 0usize).into()), 44.);
+    assert_eq!(width_of(cx, handle, "tab-library".into()), 44.);
+    assert!(!status(cx), "a narrow tab shows only its icon");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let strip = window.find("session-tabs").bounds();
+        let plus = window.find("new-tab").bounds();
+        let viewport = window.viewport_size().width;
+        let region = window.find("tab-region").bounds();
+        assert!(
+            strip.size.width < px(44. * 41.),
+            "the strip scrolls: {strip:?} in {region:?}, + at {plus:?}"
+        );
+        assert!(plus.left() >= strip.right() && plus.right() <= viewport);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn the_sidebar_edge_drags_its_width_within_range_and_saves_it(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_sized(cx, 1300.).await;
+    render(cx, handle);
+    assert_eq!(width_of(cx, handle, "sidebar".into()), 220.);
+    // The title bar's start above it is the same width.
+    assert_eq!(width_of(cx, handle, "title-sidebar".into()), 220.);
+
+    let drag_edge_to = |cx: &mut TestAppContext, x: f32| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let edge = window.find("sidebar-edge").bounds().center();
+            window.drag(edge, gpui_kit::point(px(x), edge.y), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    };
+    drag_edge_to(cx, 1000.);
+    assert_eq!(workspace.read_with(cx, |w, _| w.sidebar_width()), px(480.));
+    assert_eq!(width_of(cx, handle, "sidebar".into()), 480.);
+    assert_eq!(width_of(cx, handle, "title-sidebar".into()), 480.);
+    settle(cx, |cx| saved_sidebar_width(cx) == Some(480));
+
+    drag_edge_to(cx, 40.);
+    assert_eq!(width_of(cx, handle, "sidebar".into()), 180.);
+    settle(cx, |cx| saved_sidebar_width(cx) == Some(180));
+    drag_edge_to(cx, 300.);
+    settle(cx, |cx| saved_sidebar_width(cx) == Some(300));
+    // What's saved loads back the same.
+    let stored = cx.update(|cx| crate::core(cx).settings().load_blocking().unwrap());
+    let reloaded = termon_settings::Settings::from_json(&stored.to_json().unwrap()).unwrap();
+    assert_eq!(reloaded.layout.sidebar_width(), 300);
+}
+
+fn saved_sidebar_width(cx: &App) -> Option<u16> {
+    crate::core(cx)
+        .settings()
+        .load_blocking()
+        .unwrap()
+        .layout
+        .sidebar_width
+}
+
+#[gpui_kit::test]
+async fn the_collapsed_sidebar_is_a_44_px_rail_without_a_resize_edge(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    cx.update_window(handle, |_, window, cx| window.click("collapse", cx))
+        .unwrap();
+    cx.run_until_parked();
+    finish_animations(cx, handle);
+    assert!(workspace.read_with(cx, |w, _| w.sidebar_compact()));
+    assert_eq!(width_of(cx, handle, "sidebar".into()), 44.);
+    assert_eq!(width_of(cx, handle, "nav-keys".into()), 34.);
+    assert!(!exists(cx, handle, "sidebar-edge".into()));
 }

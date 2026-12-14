@@ -22,7 +22,6 @@ directories.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 time.workspace = true
 tracing.workspace = true
 uuid.workspace = true

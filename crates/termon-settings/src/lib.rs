@@ -38,15 +38,37 @@ impl ThemePreference {
 #[serde(default)]
 pub struct AppearanceSettings {
     pub theme: ThemePreference,
-    /// Name of the theme used in light mode, e.g. "Warm Light".
+    /// Name of the theme used in light mode, e.g. "Termon Light".
     pub light_theme: String,
     /// Name of the theme used in dark mode, e.g. "Tokyo Night".
     pub dark_theme: String,
+    /// Which default themes the document has seen. Documents from before
+    /// the Termon themes lack it (0), so they move off the old defaults
+    /// once; a later choice of those themes then sticks.
+    #[serde(default)]
+    pub defaults: u8,
 }
 
 impl AppearanceSettings {
-    pub const DEFAULT_LIGHT_THEME: &str = "Warm Light";
-    pub const DEFAULT_DARK_THEME: &str = "Warm Dark";
+    pub const DEFAULT_LIGHT_THEME: &str = "Termon Light";
+    pub const DEFAULT_DARK_THEME: &str = "Termon Dark";
+    /// The current [`AppearanceSettings::defaults`].
+    pub const DEFAULTS: u8 = 1;
+
+    /// Moves a document still on the previous default themes (Warm Light
+    /// and Warm Dark) to the current ones, once.
+    fn upgrade_defaults(&mut self) {
+        if self.defaults >= Self::DEFAULTS {
+            return;
+        }
+        if self.light_theme == "Warm Light" {
+            self.light_theme = Self::DEFAULT_LIGHT_THEME.into();
+        }
+        if self.dark_theme == "Warm Dark" {
+            self.dark_theme = Self::DEFAULT_DARK_THEME.into();
+        }
+        self.defaults = Self::DEFAULTS;
+    }
 }
 
 impl Default for AppearanceSettings {
@@ -55,6 +77,7 @@ impl Default for AppearanceSettings {
             theme: ThemePreference::System,
             light_theme: Self::DEFAULT_LIGHT_THEME.into(),
             dark_theme: Self::DEFAULT_DARK_THEME.into(),
+            defaults: Self::DEFAULTS,
         }
     }
 }
@@ -83,6 +106,37 @@ pub struct HostsSettings {
 pub struct LayoutSettings {
     /// The sidebar shows icons only. Narrow windows are compact regardless.
     pub sidebar_collapsed: bool,
+    /// The expanded sidebar's width in pixels, as last dragged; `None` is
+    /// the default. See [`Self::sidebar_width`].
+    #[serde(deserialize_with = "lenient_width")]
+    pub sidebar_width: Option<u16>,
+}
+
+impl LayoutSettings {
+    pub const MIN_SIDEBAR_WIDTH: u16 = 180;
+    pub const MAX_SIDEBAR_WIDTH: u16 = 480;
+    pub const DEFAULT_SIDEBAR_WIDTH: u16 = 220;
+
+    /// The sidebar width, kept within range.
+    pub fn sidebar_width(&self) -> u16 {
+        self.sidebar_width
+            .unwrap_or(Self::DEFAULT_SIDEBAR_WIDTH)
+            .clamp(Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH)
+    }
+}
+
+/// Reads any number as a whole width within range, and anything else as
+/// unset: a hand-edited value must not fail the whole document.
+fn lenient_width<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u16>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_f64().filter(|w| w.is_finite()).map(|w| {
+        w.round().clamp(
+            f64::from(LayoutSettings::MIN_SIDEBAR_WIDTH),
+            f64::from(LayoutSettings::MAX_SIDEBAR_WIDTH),
+        ) as u16
+    }))
 }
 
 /// Terminal preferences.
@@ -267,7 +321,9 @@ impl Settings {
 
     /// Parses a stored document, filling any missing fields with defaults.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(json)
+        let mut settings: Self = serde_json::from_str(json)?;
+        settings.appearance.upgrade_defaults();
+        Ok(settings)
     }
 }
 
@@ -332,6 +388,51 @@ mod tests {
         );
         assert_eq!(settings.hosts.layout, HostLayout::Grid);
         assert_eq!(Settings::from_json("{}").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn the_sidebar_width_defaults_and_is_clamped_on_load() {
+        // Saved before the width could be dragged.
+        let old = Settings::from_json(r#"{"layout":{"sidebar_collapsed":true}}"#).unwrap();
+        assert_eq!(old.layout.sidebar_width, None);
+        assert_eq!(old.layout.sidebar_width(), 220);
+        for (json, want) in [
+            (r#"{"layout":{"sidebar_width":90}}"#, Some(180)),
+            (r#"{"layout":{"sidebar_width":9000}}"#, Some(480)),
+            (r#"{"layout":{"sidebar_width":301.6}}"#, Some(302)),
+            (r#"{"layout":{"sidebar_width":-5}}"#, Some(180)),
+            (r#"{"layout":{"sidebar_width":"wide"}}"#, None),
+            (r#"{"layout":{"sidebar_width":null}}"#, None),
+        ] {
+            let settings = Settings::from_json(json).unwrap();
+            assert_eq!(settings.layout.sidebar_width, want, "{json}");
+        }
+        let mut settings = Settings::default();
+        settings.layout.sidebar_width = Some(320);
+        let back = Settings::from_json(&settings.to_json().unwrap()).unwrap();
+        assert_eq!(back.layout.sidebar_width(), 320);
+        // Set out of range in memory, it still reads within range.
+        settings.layout.sidebar_width = Some(5);
+        assert_eq!(settings.layout.sidebar_width(), 180);
+    }
+
+    #[test]
+    fn the_old_default_themes_move_to_termon_once() {
+        // Saved before the Termon themes: Warm was the default.
+        let old = r#"{"appearance":{"light_theme":"Warm Light","dark_theme":"Warm Dark"}}"#;
+        let settings = Settings::from_json(old).unwrap();
+        assert_eq!(settings.appearance.light_theme, "Termon Light");
+        assert_eq!(settings.appearance.dark_theme, "Termon Dark");
+        // A theme someone chose stays.
+        let chosen = r#"{"appearance":{"light_theme":"Warm Light","dark_theme":"Gruvbox Dark"}}"#;
+        let settings = Settings::from_json(chosen).unwrap();
+        assert_eq!(settings.appearance.light_theme, "Termon Light");
+        assert_eq!(settings.appearance.dark_theme, "Gruvbox Dark");
+        // Choosing Warm again afterwards sticks across a save and load.
+        let mut settings = Settings::default();
+        settings.appearance.dark_theme = "Warm Dark".into();
+        let reloaded = Settings::from_json(&settings.to_json().unwrap()).unwrap();
+        assert_eq!(reloaded.appearance.dark_theme, "Warm Dark");
     }
 
     #[test]

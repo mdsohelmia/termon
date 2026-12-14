@@ -79,7 +79,7 @@ src/
 ├── actions.rs      every command as a GPUI action + key bindings
 ├── assets.rs       Lucide icon extras composed over GPUI Kit assets
 ├── os.rs           OS logos for host tiles and tabs
-├── theme/          bundled and Warp themes; settings → GPUI Kit theme slots;
+├── theme/          bundled and imported Termon theme files; settings → GPUI Kit theme slots;
 │                   terminal palettes
 ├── shell/          Workspace root view: title bar, sidebar, status bar
 ├── hosts/          HostStore, Hosts/Favorites page (cards, rows, groups),

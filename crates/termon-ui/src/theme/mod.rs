@@ -6,10 +6,10 @@
 
 pub(crate) mod colors;
 pub(crate) mod components;
+pub(crate) mod file;
 mod import;
 pub(crate) mod motion;
 pub(crate) mod tokens;
-pub(crate) mod warp;
 
 use std::collections::HashMap;
 
@@ -19,13 +19,11 @@ use gpui_kit::{App, Global, Hsla, SharedString, Window};
 use std::rc::Rc;
 use termon_settings::{AppearanceSettings, ThemePreference};
 
-pub(crate) use import::{
-    import_files, load_user_themes, register, theme_files, user_themes_dir, warp_themes_dir,
-};
+pub(crate) use import::{import_files, load_user_themes, register, user_themes_dir};
 
 /// Fonts of the house style, embedded so they render the same on every machine
-/// (SIL Open Font License 1.1; see `assets/fonts/LICENSE-*`). The Warm themes
-/// name them; other themes keep the system fonts.
+/// (SIL Open Font License 1.1; see `assets/fonts/LICENSE-*`). Termon's own
+/// themes and the extras name them; GPUI Kit's keep the system fonts.
 const BUNDLED_FONTS: [&[u8]; 4] = [
     include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
@@ -33,60 +31,44 @@ const BUNDLED_FONTS: [&[u8]; 4] = [
     include_bytes!("../../../../assets/fonts/GeistMono-Medium.ttf"),
 ];
 
-/// Theme families bundled with Termon. Warm is Termon's own; the others
-/// are Apache-2.0, from the GPUI Kit repository.
-const BUNDLED_THEMES: [(&str, &str); 5] = [
-    // The house style: warm near-black, cream text, monochrome.
-    ("warm", include_str!("../../../../assets/themes/warm.json")),
-    (
-        "tokyonight",
-        include_str!("../../../../assets/themes/tokyonight.json"),
-    ),
-    (
-        "catppuccin",
-        include_str!("../../../../assets/themes/catppuccin.json"),
-    ),
-    (
-        "gruvbox",
-        include_str!("../../../../assets/themes/gruvbox.json"),
-    ),
-    (
-        "solarized",
-        include_str!("../../../../assets/themes/solarized.json"),
-    ),
-];
-
-/// Warp themes bundled with Termon, converted at startup (Apache-2.0, from
-/// warpdotdev/themes; see `assets/themes/warp/README.md`). Names that clash
-/// with a built-in family above are skipped.
-macro_rules! warp_themes {
-    ($($stem:literal),* $(,)?) => {
-        pub(crate) const BUNDLED_WARP_THEMES: &[(&str, &str)] = &[
-            $(($stem, include_str!(concat!("../../../../assets/themes/warp/", $stem, ".yaml")))),*
+/// Theme files bundled with Termon, all in Termon's own format (see
+/// `assets/themes/README.md` for where each comes from).
+macro_rules! bundled_themes {
+    ($($path:literal),* $(,)?) => {
+        pub(crate) const BUNDLED_THEMES: &[(&str, &str)] = &[
+            $(($path, include_str!(concat!("../../../../assets/themes/", $path, ".json")))),*
         ];
     };
 }
 
-warp_themes!(
-    "warp_dark",
-    "warp_light",
-    "dracula",
-    "cyber_wave",
-    "dark_city",
-    "willow_dream",
-    "snowy",
-    "nord",
-    "one_dark",
-    "kanagawa",
-    "everforest_hard",
-    "everforest_light",
-    "github_dark",
-    "github_light",
-    "monokai_pro",
-    "night_owl",
-    "synthwave_84",
-    "vitesse_dark",
-    "ayu_mirage",
+bundled_themes!(
+    // The defaults: Termon Dark and Termon Light.
+    "termon",
+    // The earlier house style: warm near-black, cream text, monochrome.
+    "warm",
+    "tokyonight",
+    "catppuccin",
+    "gruvbox",
+    "solarized",
+    "extra/warp_dark",
+    "extra/warp_light",
+    "extra/dracula",
+    "extra/cyber_wave",
+    "extra/dark_city",
+    "extra/willow_dream",
+    "extra/snowy",
+    "extra/nord",
+    "extra/one_dark",
+    "extra/kanagawa",
+    "extra/everforest_hard",
+    "extra/everforest_light",
+    "extra/github_dark",
+    "extra/github_light",
+    "extra/monokai_pro",
+    "extra/night_owl",
+    "extra/synthwave_84",
+    "extra/vitesse_dark",
+    "extra/ayu_mirage",
 );
 
 pub(crate) fn init(cx: &mut App) -> Result<()> {
@@ -98,45 +80,40 @@ pub(crate) fn init(cx: &mut App) -> Result<()> {
                 .collect(),
         )
         .context("bundled fonts are invalid")?;
-    let mut palettes = HashMap::new();
-    let registry = ThemeRegistry::global_mut(cx);
-    for (name, json) in BUNDLED_THEMES {
-        registry
-            .load_themes_from_str(json)
-            .with_context(|| format!("bundled theme {name} is invalid"))?;
-    }
-    for (stem, yaml) in BUNDLED_WARP_THEMES {
-        let converted = warp::convert(yaml, stem)
+    cx.set_global(TerminalPalettes::default());
+    for (path, json) in BUNDLED_THEMES {
+        let theme = file::parse(json)
             .map_err(anyhow::Error::msg)
-            .with_context(|| format!("bundled Warp theme {stem} is invalid"))?;
-        if registry.themes().contains_key(converted.name.as_str()) {
-            continue;
-        }
-        registry
-            .load_themes_from_str(&converted.json)
-            .with_context(|| format!("bundled Warp theme {stem} didn’t load"))?;
-        palettes.insert(converted.name, converted.terminal);
+            .with_context(|| format!("bundled theme {path} is invalid"))?;
+        load(&theme, cx).with_context(|| format!("bundled theme {path} didn’t load"))?;
     }
-    cx.set_global(TerminalPalettes(palettes));
     Ok(())
 }
 
-/// Terminal colors of the Warp themes, by theme name.
+/// Registers a checked theme file and keeps its terminal colours.
+pub(crate) fn load(theme: &file::ThemeFile, cx: &mut App) -> Result<()> {
+    ThemeRegistry::global_mut(cx).load_themes_from_str(&theme.json)?;
+    let palettes = &mut cx.default_global::<TerminalPalettes>().0;
+    for entry in &theme.themes {
+        match &entry.terminal {
+            Some(palette) => palettes.insert(entry.name.clone(), palette.clone()),
+            // A reloaded theme without the block drops the old colours.
+            None => palettes.remove(&entry.name),
+        };
+    }
+    Ok(())
+}
+
+/// Terminal colours that theme files give, by theme name.
 #[derive(Default)]
 struct TerminalPalettes(HashMap<String, termon_terminal::Palette>);
 
 impl Global for TerminalPalettes {}
 
-fn remember_palette(converted: &warp::Converted, cx: &mut App) {
-    cx.default_global::<TerminalPalettes>()
-        .0
-        .insert(converted.name.clone(), converted.terminal.clone());
-}
-
 /// Least contrast a derived ANSI color keeps with the terminal background.
 pub(crate) const MIN_TERMINAL_CONTRAST: f32 = 3.0;
 
-/// The terminal colors for the active theme: a Warp theme's own, otherwise
+/// The terminal colors for the active theme: its file's own, otherwise
 /// derived from the theme's UI colors.
 pub(crate) fn terminal_palette(cx: &App) -> termon_terminal::Palette {
     let theme = cx.theme();
@@ -231,18 +208,20 @@ fn rgb(color: Hsla, under: Option<termon_terminal::Rgb>) -> termon_terminal::Rgb
     }
 }
 
-/// Theme names available for `mode`, default first, then alphabetical.
+/// Theme names available for `mode`, Termon's default first, then
+/// alphabetical.
 pub(crate) fn theme_names(mode: ThemeMode, cx: &App) -> Vec<SharedString> {
     let registry = ThemeRegistry::global(cx);
-    let default = match mode {
-        ThemeMode::Light => registry.default_light_theme(),
-        ThemeMode::Dark => registry.default_dark_theme(),
-    };
-    let mut names = vec![default.name.clone()];
+    let default: SharedString = match mode {
+        ThemeMode::Light => AppearanceSettings::DEFAULT_LIGHT_THEME,
+        ThemeMode::Dark => AppearanceSettings::DEFAULT_DARK_THEME,
+    }
+    .into();
+    let mut names = vec![default.clone()];
     let mut others: Vec<SharedString> = registry
         .themes()
         .values()
-        .filter(|config| config.mode == mode && config.name != default.name)
+        .filter(|config| config.mode == mode && config.name != default)
         .map(|config| config.name.clone())
         .collect();
     others.sort();
@@ -257,6 +236,13 @@ fn find_theme(name: &str, mode: ThemeMode, cx: &App) -> Rc<ThemeConfig> {
         .get(name)
         .filter(|config| config.mode == mode)
         .cloned()
+        .or_else(|| {
+            let default = match mode {
+                ThemeMode::Light => AppearanceSettings::DEFAULT_LIGHT_THEME,
+                ThemeMode::Dark => AppearanceSettings::DEFAULT_DARK_THEME,
+            };
+            registry.themes().get(default).cloned()
+        })
         .unwrap_or_else(|| match mode {
             ThemeMode::Light => registry.default_light_theme().clone(),
             ThemeMode::Dark => registry.default_dark_theme().clone(),
@@ -313,6 +299,13 @@ fn harmonize_kit_theme(cx: &mut App) {
             c.divider
         };
         theme.table_row_border = c.divider;
+        // Secondary text in GPUI Kit's controls (placeholders, labels,
+        // inactive tabs) reads as well as the design's own.
+        theme.muted_foreground = c.muted;
+        theme.description_list_label_foreground = c.muted;
+        theme.tab_foreground = c.muted;
+        theme.sidebar_foreground = c.fg_2;
+        theme.button_foreground = c.fg_2;
         // One radius for controls, one for cards and panels, whatever the
         // theme file says.
         theme.radius = tokens::RADIUS_CONTROL;

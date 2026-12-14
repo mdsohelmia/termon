@@ -1,12 +1,11 @@
-//! Themes from files: Warp themes the user imported, kept in the data
-//! folder and loaded at every launch.
+//! Themes from files: Termon theme files the user imported, kept in the
+//! data folder and loaded at every launch.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::App;
-use gpui_kit::component::ThemeRegistry;
 
-use super::{remember_palette, warp};
+use super::file::{self, ThemeFile};
 
 /// Most theme files read from one folder during an import.
 const MAX_IMPORT_FILES: usize = 500;
@@ -24,13 +23,10 @@ pub(crate) fn load_user_themes(cx: &mut App) {
         return;
     };
     for path in files {
-        match read_and_convert(&path) {
-            Ok(converted) => {
-                match ThemeRegistry::global_mut(cx).load_themes_from_str(&converted.json) {
-                    Ok(_) => remember_palette(&converted, cx),
-                    Err(error) => {
-                        tracing::warn!(path = %path.display(), %error, "imported theme didn’t load");
-                    }
+        match read(&path) {
+            Ok(theme) => {
+                if let Err(error) = super::load(&theme, cx) {
+                    tracing::warn!(path = %path.display(), %error, "imported theme didn’t load");
                 }
             }
             Err(error) => tracing::warn!(path = %path.display(), %error, "skipping imported theme"),
@@ -38,19 +34,8 @@ pub(crate) fn load_user_themes(cx: &mut App) {
     }
 }
 
-/// Warp's own theme folder, if it exists on this machine.
-pub(crate) fn warp_themes_dir() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let mut candidates = vec![home.join(".warp/themes")];
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        candidates.push(PathBuf::from(data).join("warp-terminal/themes"));
-    }
-    candidates.push(home.join(".local/share/warp-terminal/themes"));
-    candidates.into_iter().find(|dir| dir.is_dir())
-}
-
-/// `.yaml`/`.yml` files under `dir`, at most `depth` folders deep.
-pub(crate) fn theme_files(dir: &Path, depth: usize) -> std::io::Result<Vec<PathBuf>> {
+/// `.json` files under `dir`, at most `depth` folders deep.
+fn theme_files(dir: &Path, depth: usize) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut pending = vec![(dir.to_path_buf(), depth)];
     while let Some((dir, depth)) = pending.pop() {
@@ -64,9 +49,7 @@ pub(crate) fn theme_files(dir: &Path, depth: usize) -> std::io::Result<Vec<PathB
                 && path
                     .extension()
                     .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
-                    })
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
             {
                 files.push(path);
                 if files.len() >= MAX_IMPORT_FILES {
@@ -86,14 +69,14 @@ fn stem(path: &Path) -> String {
         .to_string()
 }
 
-fn read_and_convert(path: &Path) -> Result<warp::Converted, String> {
+fn read(path: &Path) -> Result<ThemeFile, String> {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > warp::MAX_THEME_BYTES as u64 {
+    if size > file::MAX_THEME_BYTES as u64 {
         return Err("The file is too large to be a theme.".into());
     }
-    let yaml =
+    let json =
         std::fs::read_to_string(path).map_err(|_| "Couldn’t read the file as text.".to_string())?;
-    warp::convert(&yaml, &stem(path))
+    file::parse(&json)
 }
 
 /// The outcome of importing theme files.
@@ -105,11 +88,11 @@ pub(crate) struct ImportReport {
 }
 
 /// Validates each file, copies the good ones into the themes folder (so they
-/// load on every launch) and returns them converted. Runs off the UI thread.
+/// load on every launch) and returns them checked. Runs off the UI thread.
 pub(crate) fn import_files(
     paths: Vec<PathBuf>,
     themes_dir: PathBuf,
-) -> (Vec<warp::Converted>, Vec<(String, String)>) {
+) -> (Vec<ThemeFile>, Vec<(String, String)>) {
     let mut converted = Vec::new();
     let mut failed = Vec::new();
     if let Err(error) = std::fs::create_dir_all(&themes_dir) {
@@ -120,7 +103,7 @@ pub(crate) fn import_files(
         );
     }
     for path in paths {
-        let result = read_and_convert(&path).and_then(|theme| {
+        let result = read(&path).and_then(|theme| {
             // A plain file name: letters, digits, `-` and `_` only.
             let slug: String = stem(&path)
                 .chars()
@@ -132,7 +115,7 @@ pub(crate) fn import_files(
                     }
                 })
                 .collect();
-            std::fs::copy(&path, themes_dir.join(format!("{slug}.yaml")))
+            std::fs::copy(&path, themes_dir.join(format!("{slug}.json")))
                 .map_err(|error| format!("Couldn’t save a copy: {error}"))?;
             Ok(theme)
         });
@@ -144,16 +127,18 @@ pub(crate) fn import_files(
     (converted, failed)
 }
 
-/// Registers converted themes; returns their names.
-pub(crate) fn register(themes: Vec<warp::Converted>, cx: &mut App) -> ImportReport {
+/// Registers checked theme files; returns their themes' names.
+pub(crate) fn register(files: Vec<ThemeFile>, cx: &mut App) -> ImportReport {
     let mut report = ImportReport::default();
-    for theme in themes {
-        match ThemeRegistry::global_mut(cx).load_themes_from_str(&theme.json) {
-            Ok(_) => {
-                remember_palette(&theme, cx);
-                report.imported.push((theme.name, theme.dark));
+    for theme in files {
+        match super::load(&theme, cx) {
+            Ok(()) => report
+                .imported
+                .extend(theme.themes.iter().map(|t| (t.name.clone(), t.dark))),
+            Err(error) => {
+                let names: Vec<_> = theme.themes.iter().map(|t| t.name.as_str()).collect();
+                report.failed.push((names.join(", "), error.to_string()));
             }
-            Err(error) => report.failed.push((theme.name, error.to_string())),
         }
     }
     report
@@ -162,7 +147,7 @@ pub(crate) fn register(themes: Vec<warp::Converted>, cx: &mut App) -> ImportRepo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::BUNDLED_WARP_THEMES;
+    use crate::theme::BUNDLED_THEMES;
 
     #[test]
     fn importing_copies_valid_themes_and_reports_bad_ones() {
@@ -170,20 +155,22 @@ mod tests {
         let source = root.join("source");
         let target = root.join("themes");
         std::fs::create_dir_all(&source).unwrap();
-        let good = source.join("My Theme.yaml");
-        std::fs::write(&good, BUNDLED_WARP_THEMES[0].1).unwrap();
-        let bad = source.join("broken.yml");
-        std::fs::write(&bad, "background: [").unwrap();
+        let good = source.join("My Theme.json");
+        std::fs::write(&good, BUNDLED_THEMES[0].1).unwrap();
+        let bad = source.join("broken.json");
+        std::fs::write(&bad, "{\"themes\": [").unwrap();
+        // Other formats aren't picked up at all.
+        std::fs::write(source.join("warp.yaml"), "background: \"#000000\"").unwrap();
 
         let files = theme_files(&source, 1).unwrap();
         assert_eq!(files.len(), 2);
         let (converted, failed) = import_files(files, target.clone());
         assert_eq!(converted.len(), 1);
-        assert_eq!(converted[0].name, "My Theme");
+        assert_eq!(converted[0].themes[0].name, "Termon Dark");
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].0, "broken");
         // Saved under a plain file name so it loads on the next launch.
-        assert!(target.join("my_theme.yaml").is_file());
+        assert!(target.join("my_theme.json").is_file());
 
         std::fs::remove_dir_all(&root).ok();
     }

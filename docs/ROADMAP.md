@@ -227,6 +227,12 @@ Decided: ad-hoc signed DMG for now (no Developer ID yet); Linux as .deb, AppImag
 
 Not started: parser fuzzing, a security review of sync, imports and SFTP, a terminal benchmark.
 
+## Themes: one format (2026-12-14)
+
+- [x] Termon Dark and Termon Light are the defaults: the colours of Muxy's default themes (Apache-2.0)
+- [x] One theme format, Termon's own (GPUI Kit JSON plus a `terminal` block); the Warp converter, YAML themes and Warp import are gone
+- [x] The 19 Warp themes converted once into `assets/themes/extra/`; imports take `.json` theme files
+
 ## Phase 9: AI agent, Claude Code over ACP (in progress, 2026-12-12)
 
 Plan: [AI_AGENT.md](AI_AGENT.md). Claude runs locally through `claude-agent-acp`. It works on the server only through Termon's own tools, served over ACP, which run on the tab's SSH connection and are gated by approvals.

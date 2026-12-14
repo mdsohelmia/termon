@@ -1,16 +1,17 @@
 //! The navigation sidebar: Hosts, Favorites, Keys, SFTP and Snippets at the top, Settings
-//! pinned at the bottom (where data lives is in the status bar). Compact mode shows
-//! icons only, with labels as tooltips.
+//! pinned at the bottom (where data lives is in the status bar). Compact mode is a
+//! rail of icons, with labels as tooltips. The right edge drags the width.
 //!
-//! Motion: the active row's bar grows in when the page changes, hover fills
-//! ease in and out, and toggling compact mode eases the width.
+//! Motion: hover fills ease in and out, and toggling compact mode eases the
+//! width (the title bar above eases with it).
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{kbd::Kbd, tooltip::Tooltip};
 use gpui_kit::{
-    AnimationExt as _, App, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    AnimationExt as _, App, AppContext as _, BoxShadow, Context, DragMoveEvent, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, point,
+    prelude::FluentBuilder as _, px,
 };
 
 use super::{Destination, Workspace};
@@ -62,6 +63,16 @@ fn row_id(destination: Destination) -> &'static str {
     }
 }
 
+/// What dragging the sidebar's edge carries; it draws nothing.
+#[derive(Clone)]
+pub(crate) struct SidebarEdge;
+
+impl Render for SidebarEdge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 pub(crate) struct Sidebar {
     workspace: WeakEntity<Workspace>,
     rows: [FocusHandle; Destination::ALL.len()],
@@ -69,22 +80,7 @@ pub(crate) struct Sidebar {
     hovered: Option<usize>,
     /// The row the mouse last left, whose fill eases out.
     unhovered: Option<usize>,
-    /// Whether the last frame was compact, to see a toggle.
-    shown_compact: Option<bool>,
-    /// Where the width animation starts, and a count of toggles that names
-    /// each run of it (a new name restarts it).
-    width_from: Pixels,
-    resizes: usize,
     _subscriptions: Vec<Subscription>,
-}
-
-/// The sidebar's width, compact or not.
-fn width(compact: bool) -> Pixels {
-    if compact {
-        SIDEBAR_COMPACT_WIDTH
-    } else {
-        SIDEBAR_WIDTH
-    }
 }
 
 impl Sidebar {
@@ -99,9 +95,6 @@ impl Sidebar {
             rows: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             hovered: None,
             unhovered: None,
-            shown_compact: None,
-            width_from: SIDEBAR_WIDTH,
-            resizes: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -212,24 +205,42 @@ impl Sidebar {
             .flex()
             .flex_none()
             .items_center()
-            .rounded(RADIUS_SM)
             .cursor_pointer()
             .map(|this| {
                 if compact {
-                    this.size(SIDEBAR_COMPACT_ROW).justify_center()
+                    this.size(SIDEBAR_COMPACT_ROW)
+                        .justify_center()
+                        .rounded(SIDEBAR_RAIL_RADIUS)
                 } else {
-                    this.h(SIDEBAR_ROW_HEIGHT).px(SPACE_3).gap(SIDEBAR_ICON_GAP)
+                    this.h(SIDEBAR_ROW_HEIGHT)
+                        .px(SPACE_3)
+                        .gap(SIDEBAR_ICON_GAP)
+                        .rounded(RADIUS_SM)
                 }
             })
             .text_color(if active || hovered { c.fg } else { c.fg_2 })
+            // The active row: a soft fill, or on the rail an accent ring.
             .when(active, |this| {
-                // Fill and bar mark it; a ring as well would be one mark too many.
-                this.bg(c.veil).child(active_bar(index, c.highlight))
+                if compact {
+                    this.shadow(rail_ring(c.highlight))
+                } else {
+                    this.bg(c.fg.opacity(SIDEBAR_ACTIVE_ALPHA))
+                }
             })
             // The fill eases in under the mouse and out after it; the active
-            // row already has it.
-            .when(!active && (hovered || fading), |this| {
-                this.child(hover_fill(index, hovered, c.veil))
+            // row already has one.
+            .when(!(active && !compact) && (hovered || fading), |this| {
+                let radius = if compact {
+                    SIDEBAR_RAIL_RADIUS
+                } else {
+                    RADIUS_SM
+                };
+                this.child(hover_fill(
+                    index,
+                    hovered,
+                    radius,
+                    c.fg.opacity(SIDEBAR_HOVER_ALPHA),
+                ))
             })
             .focus_visible(move |s| s.shadow(shadow_focus(&c)))
             .on_hover(
@@ -292,33 +303,25 @@ impl Sidebar {
     }
 }
 
-/// The active row's 3px bar on the sidebar's left edge. A newly active row
-/// grows it from the middle while fading it in.
-fn active_bar(index: usize, color: gpui_kit::Hsla) -> impl IntoElement {
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        // From the row out to the sidebar's edge.
-        .left(-SIDEBAR_INSET_X)
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .w(SIDEBAR_BAR_WIDTH)
-                .rounded_r(px(2.))
-                .bg(color)
-                .with_animation(
-                    ("nav-active-bar", index),
-                    motion::ease_out_over(motion::APPEAR),
-                    |bar, t| bar.opacity(t).h(SIDEBAR_BAR_HEIGHT * (0.5 + 0.5 * t)),
-                ),
-        )
+/// The active rail cell's accent ring, inside its edge.
+fn rail_ring(color: gpui_kit::Hsla) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: SIDEBAR_RAIL_RING,
+        inset: true,
+    }]
 }
 
 /// A row's hover fill, easing in (`entering`) or out. Each direction has its
 /// own name, so a change of direction starts a fresh run.
-fn hover_fill(index: usize, entering: bool, fill: gpui_kit::Hsla) -> impl IntoElement {
+fn hover_fill(
+    index: usize,
+    entering: bool,
+    radius: gpui_kit::Pixels,
+    fill: gpui_kit::Hsla,
+) -> impl IntoElement {
     let name = if entering {
         "nav-hover-in"
     } else {
@@ -327,7 +330,7 @@ fn hover_fill(index: usize, entering: bool, fill: gpui_kit::Hsla) -> impl IntoEl
     div()
         .absolute()
         .inset_0()
-        .rounded(RADIUS_SM)
+        .rounded(radius)
         .bg(fill)
         .with_animation(
             (name, index),
@@ -338,27 +341,24 @@ fn hover_fill(index: usize, entering: bool, fill: gpui_kit::Hsla) -> impl IntoEl
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active, compact) = self
+        let (active, compact, (from, target, run), resizing) = self
             .workspace
             .upgrade()
             .map(|w| {
                 let w = w.read(cx);
-                (w.destination(), w.sidebar_compact())
+                (
+                    w.destination(),
+                    w.sidebar_compact(),
+                    w.sidebar_frame(),
+                    w.sidebar_resizing(),
+                )
             })
-            .unwrap_or((Destination::Hosts, false));
-        let target = width(compact);
-        if self.shown_compact != Some(compact) {
-            // The first frame starts where it ends; a toggle starts a new run.
-            self.width_from = match self.shown_compact {
-                Some(was) => width(was),
-                None => target,
-            };
-            if self.shown_compact.is_some() {
-                self.resizes += 1;
-            }
-            self.shown_compact = Some(compact);
-        }
-        let from = self.width_from;
+            .unwrap_or((
+                Destination::Hosts,
+                false,
+                (SIDEBAR_WIDTH, SIDEBAR_WIDTH, 0),
+                false,
+            ));
         let c = colors(cx);
         let rows: Vec<_> = Destination::ALL
             .into_iter()
@@ -371,6 +371,12 @@ impl Render for Sidebar {
             .collect();
         let mut rows = rows.into_iter();
         let top: Vec<_> = rows.by_ref().take(Destination::ALL.len() - 1).collect();
+        // The rail centres its cells.
+        let inset_x = if compact {
+            (SIDEBAR_COMPACT_WIDTH - SIDEBAR_COMPACT_ROW) / 2.
+        } else {
+            SIDEBAR_INSET_X
+        };
         // The rows are laid out at the final width at once; the frame around
         // them eases to it and clips what doesn't fit yet.
         let content = div()
@@ -380,14 +386,16 @@ impl Render for Sidebar {
             .h_full()
             .w(target)
             .py(SIDEBAR_INSET_Y)
-            .px(SIDEBAR_INSET_X)
+            .px(inset_x)
             .gap(SPACE_1)
             .children(top)
             .child(div().flex_1())
             .child(divider(cx))
             .children(rows);
+        let workspace = self.workspace.clone();
         div()
             .id("sidebar")
+            .test_support()
             .key_context(SIDEBAR_CONTEXT)
             .on_action(cx.listener(|this, _: &NextRow, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousRow, window, cx| this.step(-1, window, cx)))
@@ -398,16 +406,52 @@ impl Render for Sidebar {
                     window.focus(&this.rows[i], cx);
                 }
             }))
+            .relative()
             .flex_none()
             .h_full()
             .overflow_hidden()
             // The surface fill against the page is the edge; no line.
             .bg(c.surface)
             .child(content)
+            // The rail keeps its width; the expanded sidebar drags to its own.
+            .when(!compact, |this| {
+                this.on_drag_move(move |event: &DragMoveEvent<SidebarEdge>, _, cx| {
+                    let width = event.event.position.x - event.bounds.left();
+                    let _ = workspace.update(cx, |w, cx| w.drag_sidebar_edge(width, cx));
+                })
+                .child(resize_edge(resizing, c.border))
+            })
             .with_animation(
-                ("sidebar-resize", self.resizes),
+                ("sidebar-resize", run),
                 motion::ease_in_out_over(motion::RESIZE),
                 move |sidebar, t| sidebar.w(from + (target - from) * t),
             )
     }
+}
+
+/// The band on the sidebar's right edge that drags its width: invisible,
+/// with a faint line while hovered or dragged.
+fn resize_edge(dragging: bool, line: gpui_kit::Hsla) -> impl IntoElement {
+    const GROUP: &str = "sidebar-edge";
+    div()
+        .id(GROUP)
+        .test_support()
+        .group(GROUP)
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .w(SIDEBAR_RESIZE_HANDLE)
+        .cursor_col_resize()
+        .on_drag(SidebarEdge, |_, _, _, cx| cx.new(|_| SidebarEdge))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(2.))
+                .when(dragging, |this| this.bg(line))
+                .group_hover(GROUP, move |s| s.bg(line)),
+        )
 }
