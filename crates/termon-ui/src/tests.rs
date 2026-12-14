@@ -5499,6 +5499,17 @@ async fn a_picked_model_and_effort_carry_to_the_next_thread(cx: &mut TestAppCont
         (agent.model, agent.effort)
     });
     assert_eq!(saved, (Some("sonnet".into()), Some("low".into())));
+    // The menus are kept too, to show before the next start's session opens.
+    let kept = cx.update(|cx| {
+        SettingsModel::global(cx)
+            .read(cx)
+            .settings()
+            .agent
+            .last_options
+            .clone()
+    });
+    assert_eq!(kept.model.map(|m| m.choices.len()), Some(2));
+    assert_eq!(kept.effort.map(|e| e.choices.len()), Some(3));
 
     // A new thread's session starts at the defaults and takes the choice.
     let opened = seen.sessions().len();

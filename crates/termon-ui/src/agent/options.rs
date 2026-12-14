@@ -70,10 +70,160 @@ pub(crate) fn shown(
         .collect()
 }
 
+/// The toolbar button's text for `option`: the current choice's short
+/// name, with what "Default" stands for.
+pub(crate) fn button_label(option: &SessionOption) -> String {
+    let Some(choice) = option.choices.iter().find(|c| c.value == option.current) else {
+        return option.current.clone();
+    };
+    let name = short_label(&choice.name);
+    if !name.eq_ignore_ascii_case("default") {
+        return name;
+    }
+    let stands_for = choice
+        .description
+        .as_deref()
+        .and_then(|about| about.split(" · ").next())
+        .map(str::trim)
+        .filter(|first| !first.is_empty() && !first.eq_ignore_ascii_case(&name));
+    match (stands_for, option.kind) {
+        (Some(first), _) => format!("{name} ({first})"),
+        (None, OptionKind::Effort) => format!("{name} effort"),
+        (None, OptionKind::Model) => format!("{name} model"),
+    }
+}
+
+/// "Default (recommended)" → "Default".
+pub(crate) fn short_label(name: &str) -> String {
+    match name.split_once(" (") {
+        Some((short, _)) if !short.is_empty() => short.to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// At most this many choices per menu are kept in Settings.
+const MAX_KEPT_CHOICES: usize = 64;
+
+/// `options` as Settings keeps them, to show at the next start.
+pub(crate) fn to_saved(options: &[SessionOption]) -> termon_settings::LastOptions {
+    let keep = |kind: OptionKind| {
+        options
+            .iter()
+            .find(|o| o.kind == kind)
+            .map(|o| termon_settings::LastOption {
+                id: o.id.clone(),
+                name: o.name.clone(),
+                current: o.current.clone(),
+                choices: o
+                    .choices
+                    .iter()
+                    .take(MAX_KEPT_CHOICES)
+                    .map(|c| termon_settings::LastChoice {
+                        value: c.value.clone(),
+                        name: c.name.clone(),
+                        description: c.description.clone(),
+                    })
+                    .collect(),
+            })
+    };
+    termon_settings::LastOptions {
+        model: keep(OptionKind::Model),
+        effort: keep(OptionKind::Effort),
+    }
+}
+
+/// The options Settings kept, as the toolbar shows them.
+pub(crate) fn from_saved(saved: &termon_settings::LastOptions) -> Vec<SessionOption> {
+    [
+        (OptionKind::Model, &saved.model),
+        (OptionKind::Effort, &saved.effort),
+    ]
+    .into_iter()
+    .filter_map(|(kind, kept)| {
+        let kept = kept.as_ref().filter(|k| !k.choices.is_empty())?;
+        Some(SessionOption {
+            id: kept.id.clone(),
+            name: kept.name.clone(),
+            kind,
+            current: kept.current.clone(),
+            choices: kept
+                .choices
+                .iter()
+                .map(|c| termon_agent::Choice {
+                    value: c.value.clone(),
+                    name: c.name.clone(),
+                    description: c.description.clone(),
+                })
+                .collect(),
+        })
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use termon_agent::Choice;
+
+    fn described(kind: OptionKind, choices: &[(&str, &str, Option<&str>)]) -> SessionOption {
+        SessionOption {
+            id: "x".into(),
+            name: "x".into(),
+            kind,
+            current: choices[0].0.into(),
+            choices: choices
+                .iter()
+                .map(|(value, name, about)| Choice {
+                    value: (*value).into(),
+                    name: (*name).into(),
+                    description: about.map(Into::into),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_default_says_what_it_stands_for() {
+        let model = described(
+            OptionKind::Model,
+            &[("default", "Default (recommended)", Some("Opus"))],
+        );
+        assert_eq!(button_label(&model), "Default (Opus)");
+        let named = described(
+            OptionKind::Model,
+            &[(
+                "opus",
+                "Opus 5.5",
+                Some("Opus 5.5 · Best for everyday · $4/$20"),
+            )],
+        );
+        assert_eq!(button_label(&named), "Opus 5.5");
+        let effort = described(OptionKind::Effort, &[("default", "Default", None)]);
+        assert_eq!(button_label(&effort), "Default effort");
+        let high = described(OptionKind::Effort, &[("high", "High", None)]);
+        assert_eq!(button_label(&high), "High");
+        let mut gone = high.clone();
+        gone.current = "turbo".into();
+        assert_eq!(button_label(&gone), "turbo");
+    }
+
+    #[test]
+    fn options_kept_in_settings_come_back_the_same() {
+        let options = vec![
+            described(
+                OptionKind::Model,
+                &[
+                    ("default", "Default", Some("Opus")),
+                    ("sonnet", "Sonnet", None),
+                ],
+            ),
+            described(OptionKind::Effort, &[("high", "High", None)]),
+        ];
+        let saved = to_saved(&options);
+        assert!(saved.model.is_some() && saved.effort.is_some());
+        assert_eq!(from_saved(&saved), options);
+        assert!(from_saved(&termon_settings::LastOptions::default()).is_empty());
+    }
 
     fn option(kind: OptionKind, current: &str, values: &[&str]) -> SessionOption {
         let id = match kind {

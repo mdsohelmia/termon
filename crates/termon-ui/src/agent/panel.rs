@@ -32,7 +32,7 @@ use termon_hosts::HostId;
 use termon_settings::{AgentMode, AgentSettings, HostAccess};
 
 use super::diff::Kind;
-use super::options::{Preferred, next_change, shown};
+use super::options::{Preferred, button_label, from_saved, next_change, shown, to_saved};
 use super::thread::{Item, Rollout, Thread, ToolState, stage_line, state_text, tool_name};
 use crate::settings::SettingsModel;
 use crate::theme::colors::colors;
@@ -98,13 +98,6 @@ fn start_mode(mode: AgentMode) -> Mode {
         AgentMode::AskAll => Mode::AskAll,
     }
 }
-
-/// Claude's options as the last session offered them, to show before the
-/// next session has said.
-#[derive(Default)]
-struct KnownOptions(Vec<SessionOption>);
-
-impl gpui_kit::Global for KnownOptions {}
 
 fn agent_settings(cx: &App) -> AgentSettings {
     SettingsModel::global(cx).read(cx).settings().agent.clone()
@@ -315,13 +308,6 @@ fn tool_status(state: ToolState, c: &crate::theme::colors::DesignColors) -> AnyE
 }
 
 /// A choice's name without its note: "Default (recommended)" → "Default".
-fn short_label(name: &str) -> String {
-    match name.split_once(" (") {
-        Some((short, _)) if !short.is_empty() => short.to_owned(),
-        _ => name.to_owned(),
-    }
-}
-
 use crate::actions::with_keys as keys;
 
 fn mode_label(mode: Mode) -> &'static str {
@@ -1042,7 +1028,12 @@ impl AgentPanel {
         let options = matches!(event, AgentEvent::Options(_));
         let changed = self.thread.apply(event);
         if options {
-            cx.set_global(KnownOptions(self.thread.options().to_vec()));
+            let kept = to_saved(self.thread.options());
+            if kept != agent_settings(cx).last_options {
+                SettingsModel::global(cx).update(cx, |model, cx| {
+                    model.update_in_background(move |s| s.agent.last_options = kept, cx)
+                });
+            }
             self.follow_preferences(cx);
         }
         match ended {
@@ -2304,13 +2295,10 @@ impl AgentPanel {
         // Before a session says what it offers, the last ones seen show,
         // with the user's choice.
         let settings_now = agent_settings(cx);
-        let known = cx
-            .try_global::<KnownOptions>()
-            .map(|k| k.0.as_slice())
-            .unwrap_or_default();
+        let known = from_saved(&settings_now.last_options);
         let options = shown(
             self.thread.options(),
-            known,
+            &known,
             Preferred {
                 model: settings_now.model.as_deref(),
                 effort: settings_now.effort.as_deref(),
@@ -2318,12 +2306,7 @@ impl AgentPanel {
         );
         let option = |kind: OptionKind| options.iter().find(|o| o.kind == kind).cloned();
         let selector = |option: SessionOption, icon: Option<IconName>, weak: WeakEntity<Self>| {
-            let current = option
-                .choices
-                .iter()
-                .find(|choice| choice.value == option.current)
-                .map(|choice| short_label(&choice.name))
-                .unwrap_or_else(|| option.current.clone());
+            let current = button_label(&option);
             let id = SharedString::from(format!("agent-option-{}", option.id));
             let tooltip = option.name.clone();
             let kind = option.kind;
@@ -3217,6 +3200,8 @@ mod tests {
 
     #[test]
     fn labels_drop_their_notes() {
+        use crate::agent::options::short_label;
+
         assert_eq!(short_label("Default (recommended)"), "Default");
         assert_eq!(short_label("Opus"), "Opus");
         assert_eq!(short_label("(odd)"), "(odd)");

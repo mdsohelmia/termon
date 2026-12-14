@@ -105,6 +105,31 @@ impl SettingsModel {
         cx.background_spawn(async move { result.await.unwrap_or(Err(CoreError::ShutDown)) })
     }
 
+    /// Applies an `edit` that doesn't touch appearance, and saves it, from
+    /// where there's no window; a failed save is logged.
+    pub(crate) fn update_in_background(
+        &mut self,
+        edit: impl FnOnce(&mut Settings),
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.settings.clone();
+        edit(&mut self.settings);
+        debug_assert_eq!(self.settings.appearance, before.appearance);
+        if self.settings == before {
+            return;
+        }
+        cx.notify();
+        let previous = std::mem::replace(&mut self.last_save, Task::ready(()));
+        let save = self.save.clone();
+        let snapshot = self.settings.clone();
+        self.last_save = cx.background_spawn(async move {
+            previous.await;
+            if let Err(error) = save(snapshot).await {
+                tracing::error!(%error, "saving settings failed");
+            }
+        });
+    }
+
     /// Replaces how snapshots are written, so tests can control timing.
     #[cfg(test)]
     pub(crate) fn set_save(

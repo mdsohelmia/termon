@@ -246,6 +246,35 @@ pub struct AgentSettings {
     pub model: Option<String>,
     /// Claude's effort the user last picked, likewise.
     pub effort: Option<String>,
+    /// The model and effort menus as the last session offered them, to
+    /// show before the next session has said.
+    pub last_options: LastOptions,
+}
+
+/// Claude's model and effort menus, as last offered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastOptions {
+    pub model: Option<LastOption>,
+    pub effort: Option<LastOption>,
+}
+
+/// One of Claude's menus: its id, name, current value and choices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastOption {
+    pub id: String,
+    pub name: String,
+    pub current: String,
+    pub choices: Vec<LastChoice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastChoice {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
 }
 
 impl Default for AgentSettings {
@@ -263,6 +292,7 @@ impl Default for AgentSettings {
             fleet_scope: String::new(),
             model: None,
             effort: None,
+            last_options: LastOptions::default(),
         }
     }
 }

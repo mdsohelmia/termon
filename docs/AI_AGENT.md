@@ -225,7 +225,9 @@ Termon (ACP client)                         claude-agent-acp (local process)
     differ per model). A value the adapter no longer offers is skipped, and
     each is asked once per session, so a change you make mid-thread stays.
     Before a thread's session opens, the menus show the choices the last
-    session offered, with yours.
+    session offered (kept in Settings as `agent.last_options`, so they show
+    right after a start too), with yours. A "Default" choice says what it
+    stands for ("Default (Opus)", "Default effort").
   - **Bypass permissions** runs commands, reads and writes without asking.
     It's never the default, lasts for the current thread only (**New
     thread** goes back to Auto-read) and shows in red while on. The gate
