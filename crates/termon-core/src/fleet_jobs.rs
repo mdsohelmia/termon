@@ -123,6 +123,8 @@ enum Write {
     Record(FleetRecord),
     /// The report, and where to say whether it was saved.
     Report(String, oneshot::Sender<Result<(), CoreError>>),
+    /// Bypass permissions was turned on.
+    Bypass,
 }
 
 impl JobRecorder {
@@ -141,6 +143,12 @@ impl JobRecorder {
     pub(crate) fn record(&self, record: FleetRecord) {
         // Fails only if the job couldn't be stored; that was logged.
         let _ = self.inner.writes.send(Write::Record(record));
+    }
+
+    /// Marks the job: Bypass permissions was turned on. Queued in order,
+    /// like a record. Never blocks.
+    pub(crate) fn mark_bypass(&self) {
+        let _ = self.inner.writes.send(Write::Bypass);
     }
 
     /// Saves (or replaces) the job's report. It's queued at once, behind
@@ -204,6 +212,11 @@ async fn write(
                 let saved = repo.save_report(id, &report_md).await;
                 let _ = reply.send(saved.map_err(CoreError::from));
             }
+            Write::Bypass => {
+                if let Err(error) = repo.mark_bypass(id).await {
+                    tracing::warn!(%error, "couldn't mark a fleet job's bypass");
+                }
+            }
         }
     }
     if let Err(error) = repo.finish_job(id).await {
@@ -259,6 +272,9 @@ pub fn job_markdown(job: &Job, rows: &[AuditRow]) -> String {
         md.push_str(&format!("Ended: {}  \n", stamp(ended)));
     }
     md.push_str(&format!("Status: {}\n\n", job.status.as_str()));
+    if job.bypass {
+        md.push_str("**Bypass permissions was on in this thread.**\n\n");
+    }
     match job.report_md.as_deref().map(str::trim) {
         Some(report) if !report.is_empty() => {
             md.push_str(report);
@@ -385,8 +401,10 @@ mod tests {
             has_report: false,
             audit_count: 0,
             report_md: None,
+            bypass: false,
         };
         let md = job_markdown(&job, &[]);
+        assert!(!md.contains("Bypass"), "said only when it was on");
         let mut lines = md.lines();
         assert_eq!(
             lines.next(),

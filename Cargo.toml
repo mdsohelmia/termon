@@ -64,7 +64,13 @@ base64 = "0.22"
 # in the SDK, hence `unstable_mcp_over_acp`).
 agent-client-protocol = { version = "5.9", features = ["process", "schemars", "unstable_mcp_over_acp"] }
 agent-client-protocol-rmcp = { version = "5.9", features = ["rmcp_3", "unstable_mcp_over_acp"] }
-rmcp = { version = "3.4", default-features = false, features = ["server", "macros", "schemars"] }
+rmcp = { version = "3.4", default-features = false, features = ["server", "macros", "schemars", "transport-streamable-http-server"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+getrandom = "0.3"
+tower-service = "0.3"
 schemars = "1"
 
 # SSH and terminal

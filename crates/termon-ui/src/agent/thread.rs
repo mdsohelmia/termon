@@ -171,6 +171,11 @@ impl Thread {
         &self.options
     }
 
+    /// The session that offered the menus ended.
+    pub(super) fn clear_options(&mut self) {
+        self.options.clear();
+    }
+
     /// For each item, the tool call shown inside it (see [`pair_tools`]).
     pub(super) fn pairs(&self) -> Vec<Option<usize>> {
         pair_tools(&self.items)

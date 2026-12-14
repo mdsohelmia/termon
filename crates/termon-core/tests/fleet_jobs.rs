@@ -100,7 +100,7 @@ fn a_fleet_thread_is_a_job_with_its_audit() {
     let (approver, _asks) = termon_agent::approvals();
     let mut session = rt
         .block_on(agent.open_fleet_session(
-            termon_agent::AgentConfig::npx(),
+            termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             Arc::new(servers.clone()),
             termon_agent::FleetStop::new(),
             "all".into(),
@@ -225,6 +225,7 @@ fn markdown_has_the_report_and_the_audit() {
         has_report: true,
         audit_count: 2,
         report_md: Some("## Summary\n\nnginx restarted.".into()),
+        bypass: false,
     };
     let rows = vec![
         AuditRow {
@@ -397,6 +398,7 @@ fn markdown_cells_survive_backticks_html_and_pipes() {
         has_report: false,
         audit_count: 1,
         report_md: None,
+        bypass: false,
     };
     let row = AuditRow {
         at: at(1_800_000_010),
@@ -452,4 +454,24 @@ fn a_report_saved_as_the_thread_ends_is_kept() {
             Some("## Summary\nAll good.")
         );
     }
+}
+
+#[test]
+fn turning_bypass_on_marks_the_job_for_good() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let core = AppCore::start_in_memory().unwrap();
+    let servers = core
+        .agent()
+        .fleet_servers(Default::default(), Target::All, JobKind::Chat);
+    let id = rt.block_on(servers.job_id()).expect("job stored");
+    let job = |core: &AppCore| rt.block_on(core.fleet_jobs().load(id)).unwrap().0;
+    assert!(!job(&core).bypass);
+    servers.set_bypass(true);
+    servers.set_bypass(false);
+    eventually("bypass recorded", || job(&core).bypass);
+    let md = rt.block_on(core.fleet_jobs().markdown(id)).unwrap();
+    assert!(
+        md.contains("Bypass permissions was on in this thread."),
+        "{md}"
+    );
 }

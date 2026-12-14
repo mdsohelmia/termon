@@ -653,7 +653,10 @@ fn an_agent_that_cant_start_says_so_every_time() {
     let core = AppCore::start_in_memory().unwrap();
     let host = add_host(&core, server.port);
     let session = core.sessions().open(host, PtySize::cells(80, 24));
-    let missing = AgentConfig::installed("/nonexistent/termon-test-adapter");
+    let missing = AgentConfig::installed(
+        termon_agent::Provider::Claude,
+        "/nonexistent/termon-test-adapter",
+    );
     // The second try starts it again rather than reusing the dead one.
     for _ in 0..2 {
         let (approver, _asks) = approvals();

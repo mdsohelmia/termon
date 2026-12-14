@@ -89,6 +89,136 @@ fn text(events: &[AgentEvent]) -> String {
 }
 
 #[tokio::test]
+async fn other_agents_get_the_instructions_in_the_first_prompt() {
+    let (agent, seen) = scripted_agent();
+    let client = AgentClient::connect_as(termon_agent::Provider::Custom, agent);
+    let approver = Arc::new(Answer(Decision::Deny, Mutex::default()));
+    let mut session = client
+        .new_session(setup(approver))
+        .await
+        .expect("a session");
+    // No Claude-only options, and no system prompt hook.
+    let meta = &seen.sessions()[0]["_meta"];
+    assert!(meta.get("claudeCode").is_none(), "{meta}");
+    assert!(meta.get("systemPrompt").is_none(), "{meta}");
+
+    assert!(session.control.prompt("hello"));
+    assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+    assert!(session.control.prompt("again"));
+    assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+    let prompts = seen.prompts();
+    assert!(prompts[0].starts_with("Work carefully."), "{prompts:?}");
+    assert!(prompts[0].ends_with("hello"), "{prompts:?}");
+    // Only the first prompt carries them.
+    assert_eq!(prompts[1], "again");
+}
+
+#[tokio::test]
+async fn every_permission_request_is_refused() {
+    for provider in [
+        termon_agent::Provider::Claude,
+        termon_agent::Provider::Custom,
+    ] {
+        let (agent, seen) = scripted_agent();
+        let client = AgentClient::connect_as(provider, agent);
+        let approver = Arc::new(Answer(Decision::Allow, Mutex::default()));
+        let mut session = client
+            .new_session(setup(approver.clone()))
+            .await
+            .expect("a session");
+        // The first prompt may carry the instructions.
+        assert!(session.control.prompt("hello"));
+        assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+        assert!(session.control.prompt("perm"));
+        assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+        assert_eq!(
+            seen.permission_outcomes(),
+            vec![json!({ "outcome": "cancelled" })],
+            "{provider:?}"
+        );
+        // The user was never asked: it isn't one of Termon's tools.
+        assert!(approver.1.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn agents_without_the_acp_channel_get_the_tools_over_http() {
+    use termon_agent::testing::{Caps, scripted_agent_with};
+    let (agent, seen) = scripted_agent_with(Caps {
+        acp: false,
+        http: true,
+    });
+    let client = AgentClient::connect_as(termon_agent::Provider::Custom, agent);
+    let approver = Arc::new(Answer(Decision::Deny, Mutex::default()));
+    let mut session = client
+        .new_session(setup(approver))
+        .await
+        .expect("a session");
+    let server = &seen.sessions()[0]["mcpServers"][0];
+    assert_eq!(server["type"], "http", "{server}");
+    assert!(
+        server["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:"),
+        "{server}"
+    );
+    assert!(session.control.prompt("hello"));
+    assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+    assert!(session.control.prompt("tools"));
+    let (events, _) = turn(&mut session).await;
+    let reply = text(&events);
+    assert!(reply.contains("run_command"), "{reply}");
+}
+
+#[tokio::test]
+async fn an_agent_with_no_way_to_take_the_tools_is_refused() {
+    use termon_agent::testing::{Caps, scripted_agent_with};
+    let (agent, _) = scripted_agent_with(Caps {
+        acp: false,
+        http: false,
+    });
+    let client = AgentClient::connect_as(termon_agent::Provider::Custom, agent);
+    let approver = Arc::new(Answer(Decision::Deny, Mutex::default()));
+    let Err(AgentError::Start(why)) = client.new_session(setup(approver)).await else {
+        panic!("no refusal");
+    };
+    assert_eq!(why, "This agent can't use Termon's tools.");
+}
+
+#[tokio::test]
+async fn http_tools_need_the_token() {
+    use termon_agent::testing::mcp_post;
+    #[derive(Clone)]
+    struct Nothing;
+    impl rmcp::ServerHandler for Nothing {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+        }
+    }
+    let served = termon_agent::http_tools::serve(Nothing)
+        .await
+        .expect("served");
+    assert!(served.url.starts_with("http://127.0.0.1:"));
+    assert_eq!(served.token.len(), 64);
+    let (status, _) = mcp_post(&served.url, None, "tools/list").await;
+    assert_eq!(status, 401);
+    let (status, _) = mcp_post(&served.url, Some("wrong"), "tools/list").await;
+    assert_eq!(status, 401);
+    let (status, body) = mcp_post(&served.url, Some(&served.token), "tools/list").await;
+    assert_eq!(status, 200, "{body}");
+    // Gone with its owner.
+    let url = served.url.clone();
+    drop(served);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(mcp_post(&url, Some("x"), "tools/list").await.0, 0);
+}
+
+#[tokio::test]
 async fn sessions_are_isolated_and_stream_replies() {
     let (agent, seen) = scripted_agent();
     let client = AgentClient::connect(agent);
@@ -200,7 +330,10 @@ async fn tool_calls_over_acp_pass_the_gate_and_the_user() {
 
 #[tokio::test]
 async fn a_missing_adapter_fails_to_start() {
-    let config = AgentConfig::installed("/nonexistent/termon-test-adapter");
+    let config = AgentConfig::installed(
+        termon_agent::Provider::Claude,
+        "/nonexistent/termon-test-adapter",
+    );
     let client = AgentClient::start(&config).expect("the client");
     let approver = Arc::new(Answer(Decision::Deny, Mutex::default()));
     let Err(error) = client.new_session(setup(approver)).await else {

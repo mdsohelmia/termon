@@ -253,6 +253,31 @@ Spec: [fleet scope picker](superpowers/specs/2026-12-14-fleet-scope-picker-desig
 - [x] Nothing in scope until the user picks (no silent `all`); sending is blocked with "Choose hosts first"
 - [x] The last choice is saved with each tick (`agent.fleet_scope`)
 
+## Agent model and effort (done, 2026-12-14)
+
+- [x] The picked model and effort are saved and applied to each new thread (tab and Fleet), model first; values no longer offered are skipped
+- [x] The menus show before a session opens (last seen choices) and list each choice's description
+
+## Fleet Bypass permissions (done, 2026-12-14)
+
+Spec: [fleet bypass](superpowers/specs/2026-12-14-fleet-bypass-design.md).
+
+- [x] Per-thread switch in the Fleet panel: Ask hosts run as Autonomous; Off / Read-only and the fixed rules unchanged; health checks stay read-only
+- [x] Asks before turning on; ends with the session (New thread, scope or settings change, agent stopping); a session opened while on gets it
+- [x] Jobs record it (`fleet_jobs.bypass`), shown in the job view and the Markdown export
+
+## Any ACP agent (in progress, 2026-12-14)
+
+Spec: [agent providers](superpowers/specs/2026-12-14-agent-providers-design.md). Details: [AI_AGENT.md](AI_AGENT.md#agents).
+
+- [x] Profiles for Claude Code, Codex and Gemini CLI, and the user's own ACP agent (command, arguments, environment)
+- [x] Every agent's own permission requests refused; Termon's tools over ACP, or MCP HTTP on 127.0.0.1 behind a per-session token
+- [x] Termon does no sign-in and keeps no API key; an old saved key can be forgotten
+- [x] Agent menu per thread and default in Settings; model and effort kept per agent; one adapter per agent
+- [x] The user's own agent asks once per command and arguments, tab threads only (never Fleet)
+- [x] Live test (`live_profiles.rs`) passed for Claude Code (2026-12-14, adapter 0.117.1)
+- [ ] Live test for Codex and Gemini CLI; they're offered only once theirs passes
+
 ## GPUI Kit 1.0 (done, 2026-12-14)
 
 - [x] `gpui-kit` `=0.13.0` → `=1.0.0`, which moves from `gpui-pre =0.3.16` to the official `gpui =0.3.0`. No code changes needed: Termon doesn't match `IconName` exhaustively and uses its own colour mixing, not `Colorize::mix`.

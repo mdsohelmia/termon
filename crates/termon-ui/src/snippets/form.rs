@@ -139,7 +139,7 @@ impl SnippetForm {
         self.drafted = None;
         cx.notify();
         let agent = crate::core(cx).agent();
-        let config = agent.adapter_config(&settings);
+        let config = agent.adapter_config(termon_settings::AgentProvider::Claude, &settings);
         let draft = async move { agent.draft_snippet(config.await?, request).await };
         cx.spawn_in(window, async move |this, cx| {
             let result = draft.await;

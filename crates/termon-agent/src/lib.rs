@@ -9,8 +9,10 @@
 
 mod client;
 mod fleet;
+pub mod http_tools;
 mod playbook;
 mod policy;
+mod provider;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tools;
@@ -26,6 +28,7 @@ pub use playbook::{
     HEALTH_CHECK_PROMPT, REPORT_PROMPT, ServerFacts, fleet_instructions, server_instructions,
 };
 pub use policy::{Action, Decision, Mode, Policy, tool_of};
+pub use provider::{Profile, Provider, profile};
 pub use termon_fleet::{Level, Levels, Target};
 pub use termon_rollout::{Ending, HostOutcome, HostState, Limits, Plan, Progress, Reviewed};
 pub use tools::{

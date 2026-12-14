@@ -1,8 +1,10 @@
-//! The agent panel: a conversation with Claude Code about the tab's server,
+//! The agent panel: a conversation with an ACP agent about the tab's server,
 //! beside the terminal. See `docs/AI_AGENT.md`.
 
 mod diff;
+mod options;
 mod panel;
+pub(crate) mod providers;
 mod thread;
 
 use gpui_kit::{App, KeyBinding};

@@ -343,7 +343,7 @@ fn a_read_outside_the_scope_is_refused_without_asking() {
     let (approver, mut asks) = termon_agent::approvals();
     let mut session = rt
         .block_on(agent.open_fleet_session(
-            termon_agent::AgentConfig::npx(),
+            termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             backend,
             termon_agent::FleetStop::new(),
             "tag:web".into(),
@@ -421,7 +421,7 @@ fn a_plan_outside_the_scope_is_refused_without_asking() {
     let (approver, mut asks) = termon_agent::approvals();
     let mut session = rt
         .block_on(agent.open_fleet_session(
-            termon_agent::AgentConfig::npx(),
+            termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             backend,
             termon_agent::FleetStop::new(),
             "tag:web".into(),
@@ -532,7 +532,7 @@ fn a_health_check_refuses_changes_and_plans_on_an_autonomous_host() {
     let (approver, mut asks) = termon_agent::approvals();
     let mut session = rt
         .block_on(agent.open_fleet_session(
-            termon_agent::AgentConfig::npx(),
+            termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             backend,
             termon_agent::FleetStop::new(),
             "all".into(),
@@ -582,4 +582,82 @@ fn a_health_check_refuses_changes_and_plans_on_an_autonomous_host() {
         "{audited:?}"
     );
     assert!(asks.try_recv().is_err(), "nothing was asked");
+}
+
+#[test]
+fn bypass_lifts_only_ask_hosts() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let core = AppCore::start_in_memory().unwrap();
+    let ask = add_tagged(&core, "ask-01", "a");
+    let read = add_tagged(&core, "read-01", "r");
+    let off = add_tagged(&core, "off-01", "o");
+    let mut levels = termon_agent::Levels::default();
+    levels.hosts.insert(read.to_string(), Level::ReadOnly);
+    levels.hosts.insert(off.to_string(), Level::Off);
+    let rules = termon_core::FleetRules {
+        levels,
+        ..Default::default()
+    };
+    let servers = core
+        .agent()
+        .fleet_servers(rules.clone(), Target::All, JobKind::Chat);
+    let fleet: Arc<dyn FleetBackend> = Arc::new(servers.clone());
+    let levels = |fleet: &Arc<dyn FleetBackend>| -> Vec<(String, Level)> {
+        let mut hosts: Vec<_> = rt
+            .block_on(fleet.resolve(Target::All))
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.name, h.level))
+            .collect();
+        hosts.sort();
+        hosts
+    };
+    let before = vec![
+        ("ask-01".to_owned(), Level::Ask),
+        ("read-01".to_owned(), Level::ReadOnly),
+    ];
+    assert_eq!(levels(&fleet), before);
+    assert!(!servers.bypass());
+    servers.set_bypass(true);
+    assert!(servers.bypass());
+    assert_eq!(
+        levels(&fleet),
+        [
+            ("ask-01".to_owned(), Level::Autonomous),
+            ("read-01".to_owned(), Level::ReadOnly),
+        ],
+        "only Ask is lifted; Off stays out"
+    );
+    servers.set_bypass(false);
+    assert_eq!(levels(&fleet), before);
+
+    // A health check stays read-only under bypass.
+    let health = core
+        .agent()
+        .fleet_servers(rules, Target::All, JobKind::Health);
+    health.set_bypass(true);
+    let health: Arc<dyn FleetBackend> = Arc::new(health);
+    assert!(levels(&health).iter().all(|(_, l)| *l == Level::ReadOnly));
+    let _ = ask;
+}
+
+#[test]
+fn the_fleet_never_runs_the_users_own_agent() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let core = AppCore::start_in_memory().unwrap();
+    let agent = core.agent();
+    agent.connect_with(|| {
+        termon_agent::AgentClient::connect(termon_agent::testing::scripted_agent().0)
+    });
+    let backend = Arc::new(agent.fleet_servers(Default::default(), Target::All, JobKind::Chat));
+    let (approver, _asks) = termon_agent::approvals();
+    let opened = rt.block_on(agent.open_fleet_session(
+        termon_agent::AgentConfig::custom("/opt/my-acp".into(), Vec::new(), Vec::new()),
+        backend,
+        termon_agent::FleetStop::new(),
+        "all".into(),
+        approver,
+    ));
+    let error = opened.err().expect("refused").to_string();
+    assert!(error.contains("Fleet"), "{error}");
 }

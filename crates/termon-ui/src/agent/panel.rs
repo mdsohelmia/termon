@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -29,9 +29,13 @@ use termon_agent::{
 };
 use termon_core::SessionInput;
 use termon_hosts::HostId;
-use termon_settings::{AgentMode, AgentSettings, HostAccess};
+use termon_settings::{AgentMode, AgentProvider, AgentSettings, HostAccess};
 
 use super::diff::Kind;
+use super::options::{Preferred, button_label, from_saved, next_change, shown, to_saved};
+use super::providers::{
+    about_sign_in, agent_name, custom_trusted, offered, privacy, starting_provider,
+};
 use super::thread::{Item, Rollout, Thread, ToolState, stage_line, state_text, tool_name};
 use crate::settings::SettingsModel;
 use crate::theme::colors::colors;
@@ -39,12 +43,6 @@ use crate::theme::tokens::{RADIUS_SM, RADIUS_XS};
 
 /// Most events applied in one UI update.
 const EVENT_BATCH: usize = 256;
-
-/// The agent behind the panel. The UI says "AI" everywhere else, so other
-/// ACP agents can sit behind it later.
-const AGENT_NAME: &str = "Claude Code";
-/// Who receives what the agent sees.
-const AGENT_PROVIDER: &str = "Anthropic";
 
 /// The panel's width beside the terminal.
 const WIDTH: f32 = 420.;
@@ -220,6 +218,16 @@ pub(crate) struct AgentPanel {
     session_scope: Option<String>,
     /// The open fleet session's backend, to give it new levels.
     fleet_servers: Option<termon_core::FleetServers>,
+    /// Fleet Bypass permissions: Ask hosts run without asking, for this
+    /// thread only.
+    fleet_bypass: bool,
+    /// Which agent the next session runs; picked in the toolbar.
+    provider: AgentProvider,
+    /// Which agent the open session runs.
+    session_provider: Option<AgentProvider>,
+    /// The kinds of Claude's options already matched to the user's choice
+    /// in this session (or picked in it).
+    options_done: Vec<OptionKind>,
     /// What the next fleet session's job is.
     job_kind: termon_core::JobKind,
     /// The open fleet session's job, once it's stored.
@@ -301,13 +309,6 @@ fn tool_status(state: ToolState, c: &crate::theme::colors::DesignColors) -> AnyE
 }
 
 /// A choice's name without its note: "Default (recommended)" → "Default".
-fn short_label(name: &str) -> String {
-    match name.split_once(" (") {
-        Some((short, _)) if !short.is_empty() => short.to_owned(),
-        _ => name.to_owned(),
-    }
-}
-
 use crate::actions::with_keys as keys;
 
 fn mode_label(mode: Mode) -> &'static str {
@@ -395,6 +396,10 @@ impl AgentPanel {
             runs: Vec::new(),
             session_scope: None,
             fleet_servers: None,
+            fleet_bypass: false,
+            provider: starting_provider(&settings, fleet),
+            session_provider: None,
+            options_done: Vec::new(),
             job_kind: termon_core::JobKind::Chat,
             job: None,
             report_turn: false,
@@ -534,6 +539,20 @@ impl AgentPanel {
 
     /// What belonged to the session that ended: its scope, backend and job.
     fn forget_session(&mut self) {
+        // Fleet Bypass ends with the session: the next one starts asking.
+        if self.fleet_bypass {
+            self.fleet_bypass = false;
+            if let Some(servers) = &self.fleet_servers {
+                servers.set_bypass(false);
+            }
+            if !self.thread.is_empty() {
+                self.thread
+                    .notice("Bypass permissions is off: the session ended.");
+            }
+        }
+        self.options_done.clear();
+        self.thread.clear_options();
+        self.session_provider = None;
         self.session_scope = None;
         self.fleet_servers = None;
         self.job = None;
@@ -585,6 +604,7 @@ impl AgentPanel {
     /// other rights than the host now has, ends. The next message starts
     /// one under the new settings.
     fn follow_settings(&mut self, cx: &mut Context<Self>) {
+        self.follow_agent(cx);
         // The fleet's levels apply from the next command on.
         if let Some(servers) = &self.fleet_servers {
             let settings = agent_settings(cx);
@@ -738,7 +758,7 @@ impl AgentPanel {
         let (approver, mut asks) = approvals();
         let agent = crate::core(cx).agent();
         let settings = agent_settings(cx);
-        let config = agent.adapter_config(&settings);
+        let config = agent.adapter_config(self.provider(), &settings);
         type Opening =
             std::pin::Pin<Box<dyn Future<Output = Result<AgentSession, termon_core::CoreError>>>>;
         let mut job_lookup = None;
@@ -776,6 +796,8 @@ impl AgentPanel {
                     drop(stored);
                     let _ = this.update(cx, |this, cx| this.job_stored(id, kind, cx));
                 }));
+                // A session opened while Bypass is on gets it at once.
+                servers.set_bypass(self.fleet_bypass);
                 self.session_scope = Some(scope.clone());
                 self.fleet_servers = Some(servers.clone());
                 let backend = std::sync::Arc::new(servers);
@@ -787,6 +809,7 @@ impl AgentPanel {
                 })
             }
         };
+        self.session_provider = Some(self.provider());
         self.phase = Phase::Starting { queued };
         let events = cx.spawn(async move |this, cx| {
             let AgentSession {
@@ -937,10 +960,12 @@ impl AgentPanel {
             return;
         }
         self.phase = Phase::Ready { control, busy };
+        self.follow_preferences(cx);
         self.changed(cx);
     }
 
     fn failed(&mut self, error: String, cx: &mut Context<Self>) {
+        let provider = self.session_provider.unwrap_or(self.provider);
         let queued = match std::mem::replace(&mut self.phase, Phase::Off) {
             Phase::Starting { queued } => queued,
             _ => None,
@@ -951,8 +976,13 @@ impl AgentPanel {
         if queued.is_none() && self.thread.is_empty() {
             tracing::warn!(%error, "the agent didn't warm up");
         } else {
-            self.thread
-                .notice(format!("Couldn’t start {AGENT_NAME}: {error}"));
+            let name = agent_name(provider, &agent_settings(cx));
+            let mut notice = format!("Couldn’t start {name}: {error}");
+            if about_sign_in(&error) {
+                let hint = termon_agent::profile(termon_core::provider_of(provider)).sign_in;
+                notice = format!("{notice}\n{hint}");
+            }
+            self.thread.notice(notice);
         }
         self.changed(cx);
     }
@@ -1008,7 +1038,31 @@ impl AgentPanel {
             AgentEvent::TurnEnded(ended) => Some(matches!(ended, Ok(StopReason::Done))),
             _ => None,
         };
+        let options = matches!(event, AgentEvent::Options(_));
+        let sign_in = match &event {
+            AgentEvent::TurnEnded(Err(error)) if about_sign_in(error) => {
+                let provider = self.session_provider.unwrap_or(self.provider);
+                Some(termon_agent::profile(termon_core::provider_of(provider)).sign_in)
+            }
+            _ => None,
+        };
         let changed = self.thread.apply(event);
+        if let Some(hint) = sign_in {
+            self.thread.notice(hint);
+        }
+        if options {
+            let kept = to_saved(self.thread.options());
+            let provider = self.provider();
+            if kept != agent_settings(cx).choices_for(provider).last_options {
+                SettingsModel::global(cx).update(cx, |model, cx| {
+                    model.update_in_background(
+                        move |s| s.agent.choices_mut(provider).last_options = kept,
+                        cx,
+                    )
+                });
+            }
+            self.follow_preferences(cx);
+        }
         match ended {
             Some(done) => {
                 self.turn_ended(done, cx);
@@ -1282,6 +1336,7 @@ impl AgentPanel {
 
     /// Ends the session and clears the thread.
     fn reset_thread(&mut self, cx: &mut Context<Self>) {
+        // Ending the session turns fleet Bypass off too.
         self.end_session();
         self.thread = Thread::default();
         self.runs.clear();
@@ -1296,6 +1351,49 @@ impl AgentPanel {
         }
     }
 
+    /// Turns fleet Bypass on (after asking) or off.
+    fn toggle_fleet_bypass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fleet_bypass {
+            self.set_fleet_bypass(false, cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Bypass permissions for this thread?")
+                .description(
+                    "Hosts at Ask run commands and read files without asking you, and \
+                     plans on them start after the 10 s countdown. Off and Read-only \
+                     hosts, forbidden commands and the read-only check still apply.",
+                )
+                .confirm()
+                .ok_text("Turn on")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_fleet_bypass(true, cx));
+                    true
+                })
+        });
+    }
+
+    fn set_fleet_bypass(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.fleet_bypass == on {
+            return;
+        }
+        self.fleet_bypass = on;
+        if let Some(servers) = &self.fleet_servers {
+            servers.set_bypass(on);
+        }
+        self.thread.notice(if on {
+            "Bypass permissions is on: hosts at Ask run commands, read files and start \
+             plans without asking, until this session ends."
+        } else {
+            "Bypass permissions is off: hosts at Ask ask again."
+        });
+        self.changed(cx);
+    }
+
     pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.policy.mode = mode;
         if let Some(control) = self.phase.control() {
@@ -1305,11 +1403,164 @@ impl AgentPanel {
         self.changed(cx);
     }
 
-    fn set_option(&mut self, id: String, value: String, cx: &mut Context<Self>) {
+    /// The user picked `value` for Claude's `kind` option: it applies now if
+    /// a session is open, and to every new thread from now on.
+    fn set_option(
+        &mut self,
+        kind: OptionKind,
+        id: String,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.options_done.contains(&kind) {
+            self.options_done.push(kind);
+        }
         if let Some(control) = self.phase.control() {
+            control.set_option(id, value.clone());
+        }
+        let provider = self.provider();
+        crate::settings::change(
+            move |s| match kind {
+                OptionKind::Model => s.agent.choices_mut(provider).model = Some(value),
+                OptionKind::Effort => s.agent.choices_mut(provider).effort = Some(value),
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Which agent this panel's threads run.
+    fn provider(&self) -> AgentProvider {
+        self.provider
+    }
+
+    /// The panel's agent may no longer be offered or allowed (its command
+    /// changed, or it was removed): Claude Code runs instead.
+    fn follow_agent(&mut self, cx: &mut Context<Self>) {
+        let settings = agent_settings(cx);
+        let fleet = self.host().is_none();
+        let allowed = (self.provider != AgentProvider::Custom || custom_trusted(&settings))
+            && offered(&settings, fleet).contains(&self.provider);
+        if allowed {
+            return;
+        }
+        self.provider = AgentProvider::Claude;
+        if self
+            .session_provider
+            .is_some_and(|p| p != AgentProvider::Claude)
+            && !self.phase.busy()
+            && !self.plan_running()
+        {
+            self.end_session();
+            if self.thread.is_empty() {
+                self.warm(cx);
+            } else {
+                self.thread.notice(
+                    "That agent changed in Settings: your next message starts a new thread \
+                     with Claude Code.",
+                );
+            }
+        }
+    }
+
+    /// Picks the agent for the next thread. The user's own agent asks once
+    /// per command, since Termon can't switch off its own tools.
+    fn pick_provider(
+        &mut self,
+        provider: AgentProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if provider == self.provider || self.phase.busy() || self.plan_running() {
+            return;
+        }
+        let settings = agent_settings(cx);
+        if provider == AgentProvider::Custom && !custom_trusted(&settings) {
+            let command = settings.custom.trust_key();
+            let this = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let (this, command) = (this.clone(), command.clone());
+                alert
+                    .title(format!(
+                        "Use {}?",
+                        agent_name(AgentProvider::Custom, &settings)
+                    ))
+                    .description(super::providers::CUSTOM_WARNING)
+                    .confirm()
+                    .ok_text("Use it")
+                    .ok_variant(ButtonVariant::Danger)
+                    .on_ok(move |_, window, cx| {
+                        let command = command.clone();
+                        let _ = this.update(cx, |this, cx| {
+                            crate::settings::change(
+                                move |s| {
+                                    if !s.agent.custom_trusted.contains(&command) {
+                                        s.agent.custom_trusted.push(command);
+                                    }
+                                },
+                                window,
+                                cx,
+                            );
+                            this.set_provider(AgentProvider::Custom, window, cx);
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+        self.set_provider(provider, window, cx);
+    }
+
+    fn set_provider(
+        &mut self,
+        provider: AgentProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider = provider;
+        let fleet = self.host().is_none();
+        crate::settings::change(
+            move |s| {
+                if fleet {
+                    s.agent.fleet_provider = provider;
+                } else {
+                    s.agent.provider = provider;
+                }
+            },
+            window,
+            cx,
+        );
+        if !matches!(self.phase, Phase::Off) && self.session_provider != Some(provider) {
+            self.end_session();
+        }
+        if self.thread.is_empty() {
+            self.warm(cx);
+        } else if self.session_provider.is_none() {
+            let name = agent_name(provider, &agent_settings(cx));
+            self.thread.notice(format!(
+                "Your next message starts a new thread with {name}."
+            ));
+        }
+        self.changed(cx);
+    }
+
+    /// Asks the open session for the user's model and effort, one at a time.
+    fn follow_preferences(&mut self, cx: &mut Context<Self>) {
+        let Some(control) = self.phase.control() else {
+            return;
+        };
+        let choices = agent_settings(cx).choices_for(self.provider());
+        let preferred = Preferred {
+            model: choices.model.as_deref(),
+            effort: choices.effort.as_deref(),
+        };
+        if let Some((id, value)) =
+            next_change(self.thread.options(), preferred, &mut self.options_done)
+        {
             control.set_option(id, value);
         }
-        cx.notify();
     }
 
     fn toggle_thought(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1335,6 +1586,33 @@ impl AgentPanel {
             .title()
             .cloned()
             .unwrap_or_else(|| "New Thread".into());
+        let weak = cx.entity().downgrade();
+        let fleet = self.host().is_none();
+        let current = self.provider;
+        let settings = agent_settings(cx);
+        let agents: Vec<(AgentProvider, SharedString)> = offered(&settings, fleet)
+            .into_iter()
+            .map(|p| (p, SharedString::from(agent_name(p, &settings))))
+            .collect();
+        let current_name = SharedString::from(agent_name(current, &settings));
+        let agent_menu = {
+            let weak = weak.clone();
+            move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                agents.iter().fold(menu, |menu, (provider, name)| {
+                    let (weak, provider) = (weak.clone(), *provider);
+                    menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .accessibility_label(name.clone())
+                            .checked(provider == current)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.pick_provider(provider, window, cx)
+                                });
+                            }),
+                    )
+                })
+            }
+        };
         h_flex()
             .h(px(40.))
             .flex_none()
@@ -1356,6 +1634,17 @@ impl AgentPanel {
                     .overflow_hidden()
                     .text_ellipsis()
                     .child(title),
+            )
+            .child(
+                Button::new("agent-provider")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Bot))
+                    .label(current_name)
+                    .tooltip("Which agent the next thread runs")
+                    .disabled(self.phase.busy())
+                    .dropdown_caret(true)
+                    .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, agent_menu),
             )
             .children(self.thread.usage().map(|(used, size)| {
                 div()
@@ -2184,31 +2473,53 @@ impl AgentPanel {
                 })
             }
         };
-        let option = |kind: OptionKind| {
-            self.thread
-                .options()
-                .iter()
-                .find(|o| o.kind == kind)
-                .cloned()
-        };
+        // Before a session says what it offers, the last ones seen show,
+        // with the user's choice.
+        let settings_now = agent_settings(cx);
+        let choices_now = settings_now.choices_for(self.provider());
+        let known = from_saved(&choices_now.last_options);
+        let options = shown(
+            self.thread.options(),
+            &known,
+            Preferred {
+                model: choices_now.model.as_deref(),
+                effort: choices_now.effort.as_deref(),
+            },
+        );
+        let option = |kind: OptionKind| options.iter().find(|o| o.kind == kind).cloned();
         let selector = |option: SessionOption, icon: Option<IconName>, weak: WeakEntity<Self>| {
-            let current = option
-                .choices
-                .iter()
-                .find(|choice| choice.value == option.current)
-                .map(|choice| short_label(&choice.name))
-                .unwrap_or_else(|| option.current.clone());
+            let current = button_label(&option);
             let id = SharedString::from(format!("agent-option-{}", option.id));
             let tooltip = option.name.clone();
+            let kind = option.kind;
             let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
                 option.choices.iter().fold(menu, |menu, choice| {
                     let (weak, id, value) = (weak.clone(), option.id.clone(), choice.value.clone());
+                    let (name, about) = (
+                        SharedString::from(choice.name.clone()),
+                        choice.description.clone().map(SharedString::from),
+                    );
+                    let label = name.clone();
+                    // The name, and what the adapter says about it.
+                    let item = PopupMenuItem::element(move |_, cx| {
+                        v_flex()
+                            .py_0p5()
+                            .max_w(px(320.))
+                            .child(name.clone())
+                            .when_some(about.clone(), |this, about| {
+                                this.child(
+                                    div().text_xs().text_color(colors(cx).muted).child(about),
+                                )
+                            })
+                    });
                     menu.item(
-                        PopupMenuItem::new(choice.name.clone())
+                        item.accessibility_label(label)
                             .checked(choice.value == option.current)
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 let (id, value) = (id.clone(), value.clone());
-                                let _ = weak.update(cx, |this, cx| this.set_option(id, value, cx));
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.set_option(kind, id, value, window, cx)
+                                });
                             }),
                     )
                 })
@@ -2284,6 +2595,35 @@ impl AgentPanel {
                         })
                         .dropdown_caret(true)
                         .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomLeft, mode_menu),
+                )
+            })
+            // The fleet's one switch: Ask hosts run without asking.
+            .when(self.host().is_none(), |this| {
+                let on = self.fleet_bypass;
+                this.child(
+                    Button::new("agent-bypass")
+                        .ghost()
+                        .xsmall()
+                        .map(|b| {
+                            if on {
+                                b.icon(Icon::new(IconName::ShieldOff)).text_color(c.danger)
+                            } else {
+                                b.icon(Icon::new(IconName::ShieldCheck))
+                            }
+                        })
+                        .label(if on {
+                            "Bypass permissions"
+                        } else {
+                            "Host levels"
+                        })
+                        .tooltip(if on {
+                            "Hosts at Ask run commands without asking, for this thread"
+                        } else {
+                            "Bypass permissions for this thread"
+                        })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_fleet_bypass(window, cx)),
+                        ),
                 )
             })
             // The fleet's levels apply per host, in Settings.
@@ -2384,24 +2724,25 @@ impl AgentPanel {
     fn render_gate(&self, gate: Gate, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let host = self.host();
+        let name = agent_name(self.provider, &agent_settings(cx));
+        let privacy = privacy(self.provider);
         let (title, text, button): (&str, String, &str) = match gate {
             Gate::Disabled if host.is_none() => (
                 "The AI agent is off",
                 format!(
-                    "Turn the agent on to ask {AGENT_NAME} about your servers. It runs on \
+                    "Turn the agent on to ask {name} about your servers. It runs on \
                      this computer and reaches them only through Termon, within each host's \
-                     level. What you write, and what its tools return, is sent to \
-                     {AGENT_PROVIDER}."
+                     level. What you write, and what its tools return, is {privacy}."
                 ),
                 "Turn on",
             ),
             Gate::Disabled => (
                 "The AI agent is off",
                 format!(
-                    "Turn it on to ask {AGENT_NAME} about this server. It runs on this \
+                    "Turn it on to ask {name} about this server. It runs on this \
                      computer and reaches the server only through Termon; commands and edits \
-                     wait for your OK. What you write, and what its tools return, is sent \
-                     to {AGENT_PROVIDER}."
+                     wait for your OK. What you write, and what its tools return, is \
+                     {privacy}."
                 ),
                 "Turn on",
             ),
@@ -2474,9 +2815,40 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    /// The empty thread's two lines: what runs where, and where what you
+    /// write goes.
+    pub(crate) fn intro_text(&self, cx: &App) -> [String; 2] {
+        let fleet = self.host().is_none();
+        let name = agent_name(self.provider, &agent_settings(cx));
+        let reach = if self.provider == AgentProvider::Custom {
+            format!(
+                "{name} runs on this computer. It reaches the server through Termon, \
+                 where commands and edits wait for your OK, but Termon can't switch off \
+                 its own tools."
+            )
+        } else if fleet {
+            format!(
+                "{name} runs on this computer and checks the servers in scope \
+                 only through Termon: read-only checks on many at once, anything else on \
+                 one host, as its level allows."
+            )
+        } else {
+            format!(
+                "{name} runs on this computer and reaches the server only through \
+                 Termon. Commands and edits wait for your OK."
+            )
+        };
+        let privacy = privacy(self.provider);
+        [
+            reach,
+            format!("What you write, and what the agent’s tools return, is {privacy}."),
+        ]
+    }
+
     fn render_intro(&self, cx: &App) -> AnyElement {
         let c = colors(cx);
         let fleet = self.host().is_none();
+        let [reach, privacy] = self.intro_text(cx);
         v_flex()
             .id("agent-intro")
             .test_support()
@@ -2501,21 +2873,8 @@ impl AgentPanel {
                         "Ask AI about this server"
                     }),
             )
-            .child(if fleet {
-                format!(
-                    "{AGENT_NAME} runs on this computer and checks the servers in scope \
-                     only through Termon: read-only checks on many at once, anything else on \
-                     one host, as its level allows."
-                )
-            } else {
-                format!(
-                    "{AGENT_NAME} runs on this computer and reaches the server only through \
-                     Termon. Commands and edits wait for your OK."
-                )
-            })
-            .child(format!(
-                "What you write, and what the agent’s tools return, is sent to {AGENT_PROVIDER}."
-            ))
+            .child(reach)
+            .child(privacy)
             .when(!self.online, |this| {
                 this.child(
                     div()
@@ -2832,6 +3191,29 @@ impl AgentPanel {
         servers
     }
 
+    /// Fleet Bypass permissions is on for this thread.
+    pub(crate) fn fleet_bypass(&self) -> bool {
+        self.fleet_bypass
+    }
+
+    /// The open fleet session's backend.
+    pub(crate) fn fleet_servers_for_test(&self) -> Option<termon_core::FleetServers> {
+        self.fleet_servers.clone()
+    }
+
+    /// Sets fleet Bypass without the dialog.
+    pub(crate) fn set_fleet_bypass_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.set_fleet_bypass(on, cx);
+    }
+
+    pub(crate) fn provider_for_test(&self) -> AgentProvider {
+        self.provider
+    }
+
+    pub(crate) fn session_provider_for_test(&self) -> Option<AgentProvider> {
+        self.session_provider
+    }
+
     pub(crate) fn new_thread_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_thread(window, cx);
     }
@@ -3027,6 +3409,8 @@ mod tests {
 
     #[test]
     fn labels_drop_their_notes() {
+        use crate::agent::options::short_label;
+
         assert_eq!(short_label("Default (recommended)"), "Default");
         assert_eq!(short_label("Opus"), "Opus");
         assert_eq!(short_label("(odd)"), "(odd)");

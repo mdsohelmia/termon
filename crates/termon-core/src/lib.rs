@@ -35,7 +35,7 @@ use tokio::runtime::Runtime;
 
 pub use agent::{
     ADAPTER_ENV, AGENT_COMMAND_TIMEOUT, AGENT_OUTPUT_LIMIT, AgentService, ServerTools, SnippetIdea,
-    parse_snippet_idea,
+    parse_snippet_idea, provider_of,
 };
 pub use completion::{COMPLETIONS_DIR, SpecProblem, load_specs};
 pub use error::CoreError;

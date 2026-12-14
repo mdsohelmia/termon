@@ -219,9 +219,25 @@ pub struct Settings {
 pub struct AgentSettings {
     /// Off until the user turns it on.
     pub enabled: bool,
-    /// An installed `claude-agent-acp`; `None` runs the tested version
-    /// with `npx`.
-    pub adapter_path: Option<String>,
+    /// Which agent a tab thread uses, unless the thread picks another.
+    #[serde(deserialize_with = "lenient_provider")]
+    pub provider: AgentProvider,
+    /// Which agent a Fleet thread uses; never [`AgentProvider::Custom`].
+    #[serde(deserialize_with = "lenient_provider")]
+    pub fleet_provider: AgentProvider,
+    /// The user's own ACP agent.
+    pub custom: CustomAgent,
+    /// Custom agent commands the user agreed to run, knowing Termon can't
+    /// switch off their own tools.
+    pub custom_trusted: Vec<String>,
+    /// An installed adapter per known agent ([`AgentProvider::key`]); none
+    /// runs the tested version with `npx`.
+    pub adapter_paths: std::collections::BTreeMap<String, String>,
+    /// Before providers: Claude's adapter. Read once, moved to
+    /// `adapter_paths`.
+    #[serde(rename = "adapter_path", skip_serializing)]
+    #[doc(hidden)]
+    pub legacy_adapter_path: Option<String>,
     /// The user's own `claude` (`CLAUDE_CODE_EXECUTABLE`); `None` uses the
     /// adapter's bundled one.
     pub claude_path: Option<String>,
@@ -241,13 +257,138 @@ pub struct AgentSettings {
     /// The Fleet agent's last scope, as scope text; empty until the user
     /// picks.
     pub fleet_scope: String,
+    /// The model and effort the user last picked, and the last menus seen,
+    /// per agent ([`AgentProvider::key`]).
+    pub choices: std::collections::BTreeMap<String, ProviderChoices>,
+}
+
+impl AgentSettings {
+    /// `provider`'s model and effort choices (empty if none yet).
+    pub fn choices_for(&self, provider: AgentProvider) -> ProviderChoices {
+        self.choices
+            .get(provider.key())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn choices_mut(&mut self, provider: AgentProvider) -> &mut ProviderChoices {
+        self.choices.entry(provider.key().to_owned()).or_default()
+    }
+
+    /// Moves settings saved before providers to Claude's entries.
+    fn upgrade(&mut self) {
+        if let Some(path) = self.legacy_adapter_path.take() {
+            self.adapter_paths.entry("claude".into()).or_insert(path);
+        }
+        if self.fleet_provider == AgentProvider::Custom {
+            self.fleet_provider = AgentProvider::Claude;
+        }
+    }
+}
+
+/// Which ACP agent runs a thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProvider {
+    #[default]
+    Claude,
+    Codex,
+    Gemini,
+    Custom,
+}
+
+impl AgentProvider {
+    /// The settings key: "claude", "codex", "gemini" or "custom".
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// An agent this Termon doesn't know (a newer one's) reads as Claude Code,
+/// so the rest of the settings still load.
+fn lenient_provider<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AgentProvider, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// The user's own ACP agent: how to start it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomAgent {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    /// Plain settings, not secrets.
+    pub env: Vec<(String, String)>,
+}
+
+impl CustomAgent {
+    /// What the user allowed once: the command and its arguments, as a JSON
+    /// list (`npx` alone would run any package).
+    pub fn trust_key(&self) -> String {
+        let mut parts = vec![self.command.trim()];
+        parts.extend(self.args.iter().map(String::as_str));
+        serde_json::to_string(&parts).unwrap_or_default()
+    }
+}
+
+/// One agent's model and effort choices, and its menus as last offered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderChoices {
+    /// The model the user last picked (the adapter's value); `None` keeps
+    /// the adapter's default.
+    pub model: Option<String>,
+    /// The effort the user last picked, likewise.
+    pub effort: Option<String>,
+    /// The menus as the last session offered them, to show before the
+    /// next session has said.
+    pub last_options: LastOptions,
+}
+
+/// Claude's model and effort menus, as last offered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastOptions {
+    pub model: Option<LastOption>,
+    pub effort: Option<LastOption>,
+}
+
+/// One of Claude's menus: its id, name, current value and choices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastOption {
+    pub id: String,
+    pub name: String,
+    pub current: String,
+    pub choices: Vec<LastChoice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastChoice {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            adapter_path: None,
+            provider: AgentProvider::Claude,
+            fleet_provider: AgentProvider::Claude,
+            custom: CustomAgent::default(),
+            custom_trusted: Vec::new(),
+            adapter_paths: std::collections::BTreeMap::new(),
+            legacy_adapter_path: None,
             claude_path: None,
             mode: AgentMode::AutoRead,
             hosts: std::collections::BTreeMap::new(),
@@ -256,6 +397,7 @@ impl Default for AgentSettings {
             fleet_max_batch: 5,
             fleet_canary_wait_secs: 60,
             fleet_scope: String::new(),
+            choices: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -327,6 +469,7 @@ impl Settings {
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
         let mut settings: Self = serde_json::from_str(json)?;
         settings.appearance.upgrade_defaults();
+        settings.agent.upgrade();
         Ok(settings)
     }
 }
@@ -347,6 +490,63 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn old_agent_settings_move_to_claude() {
+        let old = Settings::from_json(r#"{"agent":{"enabled":true,"adapter_path":"/x"}}"#).unwrap();
+        assert_eq!(old.agent.provider, AgentProvider::Claude);
+        assert_eq!(old.agent.fleet_provider, AgentProvider::Claude);
+        assert_eq!(
+            old.agent.adapter_paths.get("claude").map(String::as_str),
+            Some("/x")
+        );
+        let json = old.to_json().unwrap();
+        assert!(!json.contains("\"adapter_path\""), "{json}");
+        let back = Settings::from_json(&json).unwrap();
+        assert_eq!(back.agent.adapter_paths, old.agent.adapter_paths);
+    }
+
+    #[test]
+    fn an_unknown_agent_falls_back_to_claude() {
+        // A newer Termon's agent: the rest of the settings stay.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&Settings::default().to_json().unwrap()).unwrap();
+        json["agent"]["provider"] = "zed".into();
+        json["agent"]["fleet_provider"] = "zed".into();
+        json["agent"]["fleet_max_batch"] = 7.into();
+        let back = Settings::from_json(&json.to_string()).unwrap();
+        assert_eq!(back.agent.provider, AgentProvider::Claude);
+        assert_eq!(back.agent.fleet_provider, AgentProvider::Claude);
+        assert_eq!(back.agent.fleet_max_batch, 7);
+    }
+
+    #[test]
+    fn providers_round_trip() {
+        let mut settings = Settings::default();
+        settings.agent.provider = AgentProvider::Custom;
+        settings.agent.custom = CustomAgent {
+            name: "Mine".into(),
+            command: "/opt/acp".into(),
+            args: vec!["--acp".into()],
+            env: vec![("MODE".into(), "safe".into())],
+        };
+        settings.agent.custom_trusted = vec!["/opt/acp".into()];
+        settings.agent.choices_mut(AgentProvider::Codex).model = Some("gpt-5".into());
+        let back = Settings::from_json(&settings.to_json().unwrap()).unwrap();
+        assert_eq!(back.agent, settings.agent);
+        assert_eq!(
+            back.agent
+                .choices_for(AgentProvider::Codex)
+                .model
+                .as_deref(),
+            Some("gpt-5")
+        );
+        assert_eq!(
+            back.agent.choices_for(AgentProvider::Claude),
+            ProviderChoices::default()
+        );
+        assert_eq!(AgentProvider::Gemini.key(), "gemini");
+    }
 
     #[test]
     fn terminal_settings_are_clamped_and_old_documents_get_defaults() {
