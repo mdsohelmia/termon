@@ -9,11 +9,11 @@ use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1::SessionMessage;
 use agent_client_protocol::v1::schema::NewSessionResponse;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, Implementation, InitializeRequest, NewSessionRequest,
-    PlanEntryStatus, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    ToolCallStatus,
+    AuthenticateRequest, CancelNotification, ContentBlock, Implementation, InitializeRequest,
+    NewSessionRequest, PlanEntryStatus, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, ToolCallStatus,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectTo};
 use agent_client_protocol_rmcp::rmcp_3::McpServerExt;
@@ -22,14 +22,13 @@ use tokio::sync::{mpsc, oneshot};
 use crate::fleet::FleetTools;
 use crate::policy::{Gate, Mode, Policy};
 use crate::tools::{Approver, Backend, TermonTools};
-use crate::{
-    ADAPTER_PACKAGE, ADAPTER_VERSION, AgentError, AgentEvent, Choice, OptionKind, PlanStep,
-    SessionOption, StopReason,
-};
+use crate::{AgentError, AgentEvent, Choice, OptionKind, PlanStep, SessionOption, StopReason};
 
 /// How to start the adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AgentConfig {
+    /// Which agent this starts.
+    pub provider: crate::Provider,
     pub program: String,
     pub args: Vec<String>,
     /// Extra environment, e.g. `ANTHROPIC_API_KEY` read from the keyring.
@@ -37,21 +36,41 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// `npx` fetching the tested adapter version.
-    pub fn npx() -> Self {
-        Self {
+    /// `npx` fetching `provider`'s tested adapter version; `None` for an
+    /// agent without one (Custom).
+    pub fn npx(provider: crate::Provider) -> Option<Self> {
+        let (package, version, extra) = crate::profile(provider).launch?;
+        let mut args = vec!["-y".to_owned(), format!("{package}@{version}")];
+        args.extend(extra.iter().map(|a| (*a).to_owned()));
+        Some(Self {
+            provider,
             program: "npx".into(),
-            args: vec!["-y".into(), format!("{ADAPTER_PACKAGE}@{ADAPTER_VERSION}")],
+            args,
+            env: Vec::new(),
+        })
+    }
+
+    /// `provider`'s adapter installed at `path`.
+    pub fn installed(provider: crate::Provider, path: impl Into<String>) -> Self {
+        let extra = crate::profile(provider)
+            .launch
+            .map(|(_, _, extra)| extra)
+            .unwrap_or_default();
+        Self {
+            provider,
+            program: path.into(),
+            args: extra.iter().map(|a| (*a).to_owned()).collect(),
             env: Vec::new(),
         }
     }
 
-    /// A `claude-agent-acp` installed at `path`.
-    pub fn installed(path: impl Into<String>) -> Self {
+    /// The user's own ACP agent.
+    pub fn custom(command: String, args: Vec<String>, env: Vec<(String, String)>) -> Self {
         Self {
-            program: path.into(),
-            args: Vec::new(),
-            env: Vec::new(),
+            provider: crate::Provider::Custom,
+            program: command,
+            args,
+            env,
         }
     }
 
@@ -167,7 +186,15 @@ impl SessionControl {
 /// Options for the adapter that keep a session to Termon's tools: none of
 /// Claude's built-in tools, and none of the user's Claude settings, MCP
 /// servers or skills.
-fn isolation_meta(instructions: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+fn isolation_meta(
+    provider: crate::Provider,
+    instructions: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    // Other agents have no such options: their tools are refused (every
+    // permission request is) and the instructions go in the first prompt.
+    if provider != crate::Provider::Claude {
+        return serde_json::Map::new();
+    }
     let mut meta = serde_json::json!({
         "claudeCode": {
             "options": {
@@ -191,18 +218,34 @@ fn isolation_meta(instructions: Option<&str>) -> serde_json::Map<String, serde_j
 impl AgentClient {
     /// Starts the adapter as configured.
     pub fn start(config: &AgentConfig) -> Result<Self, AgentError> {
-        Ok(Self::launch(config.agent(), Some(config.program.clone())))
+        Ok(Self::launch(
+            config.provider,
+            config.agent(),
+            Some(config.program.clone()),
+        ))
     }
 
     /// Talks ACP over `transport`: the adapter process, or a test agent.
     /// Must be called on a Tokio runtime. Sessions asked for before the
     /// agent is up fail with [`AgentError::Start`] if it never comes up.
     pub fn connect(transport: impl ConnectTo<Client> + 'static) -> Self {
-        Self::launch(transport, None)
+        Self::launch(crate::Provider::Claude, transport, None)
+    }
+
+    /// Like [`Self::connect`], for an agent of `provider`.
+    pub fn connect_as(
+        provider: crate::Provider,
+        transport: impl ConnectTo<Client> + 'static,
+    ) -> Self {
+        Self::launch(provider, transport, None)
     }
 
     /// `program` names the adapter in startup errors.
-    fn launch(transport: impl ConnectTo<Client> + 'static, program: Option<String>) -> Self {
+    fn launch(
+        provider: crate::Provider,
+        transport: impl ConnectTo<Client> + 'static,
+        program: Option<String>,
+    ) -> Self {
         let (commands, inbox) = mpsc::unbounded_channel();
         // Taken by the connection once the agent has answered `initialize`.
         let waiting = Arc::new(std::sync::Mutex::new(Some(inbox)));
@@ -212,11 +255,26 @@ impl AgentClient {
                 .v1()
                 .name("termon")
                 .connect_with(transport, async move |cx| {
-                    cx.send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(
-                        Implementation::new("termon", env!("CARGO_PKG_VERSION")).title("Termon"),
-                    ))
-                    .block_task()
-                    .await?;
+                    let initialized = cx
+                        .send_request(
+                            InitializeRequest::new(ProtocolVersion::V1).client_info(
+                                Implementation::new("termon", env!("CARGO_PKG_VERSION"))
+                                    .title("Termon"),
+                            ),
+                        )
+                        .block_task()
+                        .await?;
+                    // Picks a login the agent already has; no credentials pass.
+                    if let Some(method) = crate::profile(provider).auth_method
+                        && initialized
+                            .auth_methods
+                            .iter()
+                            .any(|m| m.id().to_string() == method)
+                    {
+                        cx.send_request(AuthenticateRequest::new(method.to_owned()))
+                            .block_task()
+                            .await?;
+                    }
                     let Some(mut inbox) = waiting.lock().unwrap().take() else {
                         return Ok(());
                     };
@@ -226,7 +284,8 @@ impl AgentClient {
                                 // Beside the others: one slow open mustn't hold up the next.
                                 let connection = cx.clone();
                                 cx.spawn(async move {
-                                    let _ = reply.send(open_session(&connection, setup).await);
+                                    let _ = reply
+                                        .send(open_session(&connection, provider, setup).await);
                                     Ok(())
                                 })?;
                             }
@@ -274,11 +333,16 @@ fn startup_failure(error: &agent_client_protocol::Error, program: Option<&str>) 
 
 async fn open_session(
     cx: &agent_client_protocol::v1::ConnectionTo<Agent>,
+    provider: crate::Provider,
     setup: SessionSetup,
 ) -> Result<AgentSession, AgentError> {
     let (events, events_rx) = mpsc::unbounded_channel();
-    let request =
-        NewSessionRequest::new(setup.cwd).meta(isolation_meta(setup.instructions.as_deref()));
+    let request = NewSessionRequest::new(setup.cwd)
+        .meta(isolation_meta(provider, setup.instructions.as_deref()));
+    // Without a system prompt hook, the instructions open the first prompt.
+    let mut preamble = setup
+        .instructions
+        .filter(|t| !t.trim().is_empty() && !crate::profile(provider).system_prompt_hook);
     let (started, gate) = match setup.tools {
         SessionTools::Server { backend, policy } => {
             let tools =
@@ -297,6 +361,20 @@ async fn open_session(
     let connection = session.connection().clone();
     let id = session.session_id().clone();
     let (control, mut commands) = mpsc::unbounded_channel();
+    // Codex: its read-only preset, so its own tools ask (and are refused).
+    if provider == crate::Provider::Codex
+        && started.response.config_options.iter().flatten().any(|o| {
+            o.id.to_string() == "mode"
+                && matches!(&o.kind, SessionConfigKind::Select(select)
+                    if matches!(&select.options, SessionConfigSelectOptions::Ungrouped(c)
+                        if c.iter().any(|c| c.value.to_string() == "read-only")))
+        })
+    {
+        let _ = control.send(SessionCommand::SetOption {
+            id: "mode".into(),
+            value: "read-only".into(),
+        });
+    }
     if let Some(options) = started.response.config_options {
         let _ = events.send(AgentEvent::Options(session_options(options)));
     }
@@ -306,6 +384,10 @@ async fn open_session(
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(SessionCommand::Prompt(text)) => {
+                        let text = match preamble.take() {
+                            Some(instructions) => format!("{instructions}\n\n---\n\n{text}"),
+                            None => text,
+                        };
                         // The reply comes back on the update stream, after
                         // the turn's last update.
                         if session.send_prompt(text).is_err() {

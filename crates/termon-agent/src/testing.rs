@@ -46,6 +46,10 @@ struct State {
     model: String,
     effort: String,
     titled: bool,
+    /// Every prompt's text, in order.
+    prompts: Vec<String>,
+    /// What the client answered to each `session/request_permission`.
+    permission_outcomes: Vec<Value>,
 }
 
 fn config_options(state: &State) -> Value {
@@ -90,6 +94,17 @@ impl Seen {
     /// The params of every `session/new` so far.
     pub fn sessions(&self) -> Vec<Value> {
         self.0.lock().unwrap().sessions.clone()
+    }
+
+    /// Every prompt's text so far.
+    pub fn prompts(&self) -> Vec<String> {
+        self.0.lock().unwrap().prompts.clone()
+    }
+
+    /// The client's answers to `session/request_permission` (the `outcome`
+    /// objects).
+    pub fn permission_outcomes(&self) -> Vec<Value> {
+        self.0.lock().unwrap().permission_outcomes.clone()
     }
 }
 
@@ -148,6 +163,7 @@ pub fn scripted_agent() -> (impl ConnectTo<Client> + 'static, Seen) {
                             .filter_map(|block| block["text"].as_str())
                             .collect::<Vec<_>>()
                             .join("\n");
+                        state.lock().unwrap().prompts.push(text.clone());
                         let state = state.clone();
                         let connection = cx.clone();
                         // Off the dispatch loop: a tool call waits on the client.
@@ -248,6 +264,28 @@ async fn turn(
         });
         say(cx, &session, "```json\n")?;
         say(cx, &session, &format!("{idea}\n```"))?;
+        return Ok("end_turn");
+    }
+    // Asks to run its own tool, as an agent with built-in tools would.
+    if word == "perm" {
+        let request = UntypedMessage::new(
+            "session/request_permission",
+            json!({
+                "sessionId": session,
+                "toolCall": { "toolCallId": "own-1", "title": "Run `id` here", "kind": "execute" },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "reject", "name": "Reject", "kind": "reject_once" },
+                ],
+            }),
+        )?;
+        let answer = cx.send_request(request).block_task().await?;
+        state
+            .lock()
+            .unwrap()
+            .permission_outcomes
+            .push(answer["outcome"].clone());
+        say(cx, &session, "Asked.")?;
         return Ok("end_turn");
     }
     if word == "wait" {

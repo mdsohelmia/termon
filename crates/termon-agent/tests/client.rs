@@ -89,6 +89,59 @@ fn text(events: &[AgentEvent]) -> String {
 }
 
 #[tokio::test]
+async fn other_agents_get_the_instructions_in_the_first_prompt() {
+    let (agent, seen) = scripted_agent();
+    let client = AgentClient::connect_as(termon_agent::Provider::Custom, agent);
+    let approver = Arc::new(Answer(Decision::Deny, Mutex::default()));
+    let mut session = client
+        .new_session(setup(approver))
+        .await
+        .expect("a session");
+    // No Claude-only options, and no system prompt hook.
+    let meta = &seen.sessions()[0]["_meta"];
+    assert!(meta.get("claudeCode").is_none(), "{meta}");
+    assert!(meta.get("systemPrompt").is_none(), "{meta}");
+
+    assert!(session.control.prompt("hello"));
+    assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+    assert!(session.control.prompt("again"));
+    assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+    let prompts = seen.prompts();
+    assert!(prompts[0].starts_with("Work carefully."), "{prompts:?}");
+    assert!(prompts[0].ends_with("hello"), "{prompts:?}");
+    // Only the first prompt carries them.
+    assert_eq!(prompts[1], "again");
+}
+
+#[tokio::test]
+async fn every_permission_request_is_refused() {
+    for provider in [
+        termon_agent::Provider::Claude,
+        termon_agent::Provider::Custom,
+    ] {
+        let (agent, seen) = scripted_agent();
+        let client = AgentClient::connect_as(provider, agent);
+        let approver = Arc::new(Answer(Decision::Allow, Mutex::default()));
+        let mut session = client
+            .new_session(setup(approver.clone()))
+            .await
+            .expect("a session");
+        // The first prompt may carry the instructions.
+        assert!(session.control.prompt("hello"));
+        assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+        assert!(session.control.prompt("perm"));
+        assert_eq!(turn(&mut session).await.1, Ok(StopReason::Done));
+        assert_eq!(
+            seen.permission_outcomes(),
+            vec![json!({ "outcome": "cancelled" })],
+            "{provider:?}"
+        );
+        // The user was never asked: it isn't one of Termon's tools.
+        assert!(approver.1.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn sessions_are_isolated_and_stream_replies() {
     let (agent, seen) = scripted_agent();
     let client = AgentClient::connect(agent);
@@ -200,7 +253,10 @@ async fn tool_calls_over_acp_pass_the_gate_and_the_user() {
 
 #[tokio::test]
 async fn a_missing_adapter_fails_to_start() {
-    let config = AgentConfig::installed("/nonexistent/termon-test-adapter");
+    let config = AgentConfig::installed(
+        termon_agent::Provider::Claude,
+        "/nonexistent/termon-test-adapter",
+    );
     let client = AgentClient::start(&config).expect("the client");
     let approver = Arc::new(Answer(Decision::Deny, Mutex::default()));
     let Err(error) = client.new_session(setup(approver)).await else {

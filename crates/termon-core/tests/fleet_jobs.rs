@@ -100,7 +100,7 @@ fn a_fleet_thread_is_a_job_with_its_audit() {
     let (approver, _asks) = termon_agent::approvals();
     let mut session = rt
         .block_on(agent.open_fleet_session(
-            termon_agent::AgentConfig::npx(),
+            termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             Arc::new(servers.clone()),
             termon_agent::FleetStop::new(),
             "all".into(),

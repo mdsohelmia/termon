@@ -343,7 +343,7 @@ fn a_read_outside_the_scope_is_refused_without_asking() {
     let (approver, mut asks) = termon_agent::approvals();
     let mut session = rt
         .block_on(agent.open_fleet_session(
-            termon_agent::AgentConfig::npx(),
+            termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             backend,
             termon_agent::FleetStop::new(),
             "tag:web".into(),
@@ -421,7 +421,7 @@ fn a_plan_outside_the_scope_is_refused_without_asking() {
     let (approver, mut asks) = termon_agent::approvals();
     let mut session = rt
         .block_on(agent.open_fleet_session(
-            termon_agent::AgentConfig::npx(),
+            termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             backend,
             termon_agent::FleetStop::new(),
             "tag:web".into(),
@@ -532,7 +532,7 @@ fn a_health_check_refuses_changes_and_plans_on_an_autonomous_host() {
     let (approver, mut asks) = termon_agent::approvals();
     let mut session = rt
         .block_on(agent.open_fleet_session(
-            termon_agent::AgentConfig::npx(),
+            termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             backend,
             termon_agent::FleetStop::new(),
             "all".into(),

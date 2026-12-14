@@ -65,8 +65,8 @@ impl AgentService {
                 .or(settings.adapter_paths.get("claude").cloned())
                 .filter(|p| !p.trim().is_empty());
             let config = match path {
-                Some(path) => AgentConfig::installed(path),
-                None => AgentConfig::npx(),
+                Some(path) => AgentConfig::installed(termon_agent::Provider::Claude, path),
+                None => AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
             };
             // An app opened from Finder has launchd's bare `PATH`; asking the
             // login shell runs a process, so it's done on a blocking thread.
@@ -583,16 +583,29 @@ mod tests {
         fs::set_permissions(&npx, fs::Permissions::from_mode(0o755)).unwrap();
         let tool_path = format!("/nowhere:{}", dir.display());
 
-        let config = with_tool_path(AgentConfig::npx(), tool_path.clone()).unwrap();
+        let config = with_tool_path(
+            AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
+            tool_path.clone(),
+        )
+        .unwrap();
         assert_eq!(config.program, npx.display().to_string());
-        assert_eq!(config.args, AgentConfig::npx().args);
+        assert_eq!(
+            config.args,
+            AgentConfig::npx(termon_agent::Provider::Claude)
+                .unwrap()
+                .args
+        );
         assert_eq!(path_env(&config), Some(tool_path.as_str()));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn missing_node_is_explained() {
-        let error = with_tool_path(AgentConfig::npx(), "/nowhere".into()).unwrap_err();
+        let error = with_tool_path(
+            AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
+            "/nowhere".into(),
+        )
+        .unwrap_err();
         assert!(matches!(error, CoreError::NodeMissing));
         assert_eq!(
             error.to_string(),
@@ -604,7 +617,7 @@ mod tests {
     #[test]
     fn an_adapter_path_is_kept_and_still_gets_the_tool_path() {
         let config = with_tool_path(
-            AgentConfig::installed("/opt/claude-agent-acp"),
+            AgentConfig::installed(termon_agent::Provider::Claude, "/opt/claude-agent-acp"),
             "/a:/b".into(),
         )
         .unwrap();
@@ -612,7 +625,7 @@ mod tests {
         assert_eq!(path_env(&config), Some("/a:/b"));
         // A bare name that isn't found is left for the spawn to report.
         let config = with_tool_path(
-            AgentConfig::installed("claude-agent-acp"),
+            AgentConfig::installed(termon_agent::Provider::Claude, "claude-agent-acp"),
             "/nowhere".into(),
         )
         .unwrap();

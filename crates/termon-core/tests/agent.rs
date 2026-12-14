@@ -63,8 +63,11 @@ fn claude_drafts_a_snippet_without_a_server() {
     agent.connect_with(|| {
         termon_agent::AgentClient::connect(termon_agent::testing::scripted_agent().0)
     });
-    let idea = block_on(agent.draft_snippet(termon_agent::AgentConfig::npx(), "Say a word".into()))
-        .unwrap();
+    let idea = block_on(agent.draft_snippet(
+        termon_agent::AgentConfig::npx(termon_agent::Provider::Claude).unwrap(),
+        "Say a word".into(),
+    ))
+    .unwrap();
     assert_eq!(idea.name, "Say a word");
     assert_eq!(idea.command, "echo {{word:hi}}");
     assert_eq!(idea.tags, ["test"]);
