@@ -1644,7 +1644,7 @@ impl AgentPanel {
                     .tooltip("Which agent the next thread runs")
                     .disabled(self.phase.busy())
                     .dropdown_caret(true)
-                    .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomRight, agent_menu),
+                    .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, agent_menu),
             )
             .children(self.thread.usage().map(|(used, size)| {
                 div()
