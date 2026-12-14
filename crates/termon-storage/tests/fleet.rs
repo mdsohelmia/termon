@@ -208,3 +208,14 @@ async fn an_empty_job_is_discarded_but_not_one_with_audit_or_a_report() {
         assert_eq!(fleet.job(id).await.unwrap().status, JobStatus::Ended);
     }
 }
+
+#[tokio::test]
+async fn a_job_remembers_bypass_once_on() {
+    let db = Database::open_in_memory().await.unwrap();
+    let fleet = db.fleet();
+    let id = fleet.start_job(&job("Restart")).await.unwrap();
+    assert!(!fleet.job(id).await.unwrap().bypass, "off by default");
+    fleet.mark_bypass(id).await.unwrap();
+    assert!(fleet.job(id).await.unwrap().bypass);
+    assert!(fleet.jobs(10).await.unwrap()[0].bypass, "listed too");
+}

@@ -135,6 +135,8 @@ pub struct Job {
     pub audit_count: u32,
     /// Only filled by [`FleetRepository::job`].
     pub report_md: Option<String>,
+    /// Bypass permissions was turned on in the thread.
+    pub bypass: bool,
 }
 
 /// An audit row about to be written.
@@ -180,6 +182,7 @@ struct JobRow {
     has_report: bool,
     audit_count: i64,
     report_md: Option<String>,
+    bypass: bool,
 }
 
 impl JobRow {
@@ -195,6 +198,7 @@ impl JobRow {
             has_report: self.has_report,
             audit_count: u32::try_from(self.audit_count).unwrap_or(u32::MAX),
             report_md: self.report_md,
+            bypass: self.bypass,
         })
     }
 }
@@ -232,7 +236,7 @@ impl AuditDbRow {
 macro_rules! job_columns {
     () => {
         "j.id, j.title, j.scope, j.kind, j.status, j.started_at, j.ended_at, \
-         j.report_md IS NOT NULL AS has_report, \
+         j.report_md IS NOT NULL AS has_report, j.bypass <> 0 AS bypass, \
          (SELECT count(*) FROM fleet_audit a WHERE a.job_id = j.id) AS audit_count"
     };
 }
@@ -272,6 +276,15 @@ impl FleetRepository {
     pub async fn save_report(&self, id: JobId, report_md: &str) -> Result<()> {
         let result = sqlx::query("UPDATE fleet_jobs SET report_md = ? WHERE id = ?")
             .bind(cut_bytes(report_md, REPORT_BYTES))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        sql::affected(result, "fleet job")
+    }
+
+    /// Marks the job as having had Bypass permissions on.
+    pub async fn mark_bypass(&self, id: JobId) -> Result<()> {
+        let result = sqlx::query("UPDATE fleet_jobs SET bypass = 1 WHERE id = ?")
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;

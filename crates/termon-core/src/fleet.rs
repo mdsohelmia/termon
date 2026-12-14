@@ -132,7 +132,11 @@ impl FleetServers {
     /// Turns Bypass permissions on or off for this thread, from the next
     /// resolve, check and plan review on; commands already running finish.
     pub fn set_bypass(&self, on: bool) {
-        self.bypass.store(on, std::sync::atomic::Ordering::SeqCst);
+        let was = self.bypass.swap(on, std::sync::atomic::Ordering::SeqCst);
+        // The job remembers it was on, even if it's turned off again.
+        if on && !was {
+            self.recorder.mark_bypass();
+        }
     }
 
     /// Whether Bypass permissions is on.
