@@ -5585,6 +5585,165 @@ async fn only_an_empty_scope_blocks_sending(cx: &mut TestAppContext) {
     assert!(exists(cx, handle, "agent-needs-scope".into()));
 }
 
+/// Hosts a and b in group Prod, c in Staging, d tagged web with no group.
+fn scoped_fleet(cx: &mut TestAppContext) -> Vec<termon_hosts::Host> {
+    let prod = create_group(cx, "Prod");
+    let staging = create_group(cx, "Staging");
+    [
+        ("a", Some(prod.id), ""),
+        ("b", Some(prod.id), ""),
+        ("c", Some(staging.id), ""),
+        ("d", None, "web"),
+    ]
+    .into_iter()
+    .map(|(name, group, tags)| {
+        create_host(
+            cx,
+            termon_hosts::HostDraft {
+                name: name.into(),
+                hostname: format!("{name}.example.com"),
+                group_id: group,
+                tags: tags.into(),
+                ..Default::default()
+            },
+        )
+    })
+    .collect()
+}
+
+fn press_key(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &'static str) {
+    cx.dispatch_keystroke(handle, gpui_kit::Keystroke::parse(key).unwrap());
+    cx.run_until_parked();
+}
+
+fn cards_shown(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    hosts: &[termon_hosts::Host],
+) -> Vec<String> {
+    hosts
+        .iter()
+        .filter(|host| exists(cx, handle, format!("fleet-host-{}", host.id)))
+        .map(|host| host.name.clone())
+        .collect()
+}
+
+#[gpui_kit::test]
+async fn ticking_a_group_fills_the_grid(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    let hosts = scoped_fleet(cx);
+    let page = open_fleet_page(cx, handle, &workspace);
+    assert_eq!(
+        cx.update(|cx| page.read(cx).scope_button_label(cx)),
+        "Choose hosts"
+    );
+    click(cx, handle, "fleet-scope-button");
+    // Every section lists what there is; empty tags aren't offered.
+    assert!(exists(cx, handle, "fleet-scope-item-group:Prod".into()));
+    assert!(exists(cx, handle, "fleet-scope-item-tag:web".into()));
+    assert!(exists(cx, handle, "fleet-scope-item-host:c".into()));
+    assert!(exists(cx, handle, "fleet-scope-all".into()));
+
+    click(cx, handle, "fleet-scope-item-group:Prod");
+    assert_eq!(cards_shown(cx, handle, &hosts), ["a", "b"]);
+    assert_eq!(
+        cx.update(|cx| page.read(cx).scope_button_label(cx)),
+        "Scope: Prod · 2 hosts"
+    );
+    click(cx, handle, "fleet-scope-item-host:d");
+    assert_eq!(cards_shown(cx, handle, &hosts), ["a", "b", "d"]);
+
+    // All hosts clears the rest, and ticking anything clears it.
+    click(cx, handle, "fleet-scope-all");
+    assert_eq!(cards_shown(cx, handle, &hosts), ["a", "b", "c", "d"]);
+    assert_eq!(
+        cx.update(|cx| page.read(cx).scope_button_label(cx)),
+        "Scope: All hosts · 4 hosts"
+    );
+    click(cx, handle, "fleet-scope-item-tag:web");
+    assert_eq!(cards_shown(cx, handle, &hosts), ["d"]);
+}
+
+#[gpui_kit::test]
+async fn the_scope_menu_works_from_the_keyboard_and_search(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    let hosts = scoped_fleet(cx);
+    let _page = open_fleet_page(cx, handle, &workspace);
+    click(cx, handle, "fleet-scope-button");
+    // The first row is Prod; Space ticks it, Down then Space ticks Staging.
+    press_key(cx, handle, "space");
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "space");
+    assert_eq!(cards_shown(cx, handle, &hosts), ["a", "b", "c"]);
+    // Search narrows the rows.
+    cx.update_window(handle, |_, window, cx| {
+        _page.update(cx, |page, cx| {
+            page.search_scope_for_test("stag", window, cx)
+        })
+    })
+    .unwrap();
+    render(cx, handle);
+    assert!(exists(cx, handle, "fleet-scope-item-group:Staging".into()));
+    assert!(!exists(cx, handle, "fleet-scope-item-group:Prod".into()));
+    press_key(cx, handle, "escape");
+    assert!(!exists(cx, handle, "fleet-scope-all".into()));
+}
+
+#[gpui_kit::test]
+async fn the_scope_choice_is_saved_when_the_menu_closes(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    let _hosts = scoped_fleet(cx);
+    let _page = open_fleet_page(cx, handle, &workspace);
+    click(cx, handle, "fleet-scope-button");
+    click(cx, handle, "fleet-scope-item-group:Prod");
+    let saved = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            SettingsModel::global(cx)
+                .read(cx)
+                .settings()
+                .agent
+                .fleet_scope
+                .clone()
+        })
+    };
+    assert_eq!(saved(cx), "", "saved when the menu closes");
+    press_key(cx, handle, "escape");
+    settle(cx, |cx| {
+        SettingsModel::global(cx)
+            .read(cx)
+            .settings()
+            .agent
+            .fleet_scope
+            == "group:Prod"
+    });
+    // A new Fleet page starts with it.
+    let fresh = cx
+        .update_window(handle, |_, window, cx| {
+            cx.new(|cx| crate::fleet::FleetPage::new(window, cx))
+        })
+        .unwrap();
+    assert_eq!(
+        cx.update(|cx| fresh.read(cx).scope_button_label(cx)),
+        "Scope: Prod · 2 hosts"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_renamed_group_shows_as_missing(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx).await;
+    let hosts = scoped_fleet(cx);
+    let page = open_fleet_page(cx, handle, &workspace);
+    fleet_do(cx, handle, &page, |page, window, cx| {
+        page.set_scope("group:Old, group:Prod", window, cx)
+    });
+    click(cx, handle, "fleet-scope-button");
+    assert!(exists(cx, handle, "fleet-scope-missing-group:Old".into()));
+    assert_eq!(cards_shown(cx, handle, &hosts), ["a", "b"]);
+    click(cx, handle, "fleet-scope-item-group:Old");
+    assert_eq!(cx.update(|cx| page.read(cx).scope_text(cx)), "group:Prod");
+    assert!(!exists(cx, handle, "fleet-scope-missing-group:Old".into()));
+}
+
 #[gpui_kit::test]
 async fn fleet_levels_apply_to_an_open_thread(cx: &mut TestAppContext) {
     use termon_ssh::testing::{MethodKind, PASSWORD, TestServer, USER};

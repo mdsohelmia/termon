@@ -3,25 +3,29 @@
 //! past jobs (see [`jobs`]).
 
 mod jobs;
+mod scope;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::InputState,
+    popover::Popover,
     scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, Focusable as _, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    div, px,
 };
 use termon_agent::HostRun;
 use termon_fleet::{HostGroupInfo, HostInfo, Level, Target};
 
 use self::jobs::{JobView, JobViewEvent, JobsEvent, JobsList};
+use self::scope::{Catalog, ScopeMenu};
 use crate::agent::{AgentPanel, AgentPanelEvent};
 use crate::hosts::HostStore;
 use crate::settings::SettingsModel;
@@ -36,7 +40,10 @@ const GRID_WIDTH: f32 = 300.;
 const ENDED_RELOAD: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(crate) struct FleetPage {
+    /// The scope as text; the picker writes it, the panel reads it.
     scope: Entity<InputState>,
+    scope_menu: Entity<ScopeMenu>,
+    menu_open: bool,
     panel: Entity<AgentPanel>,
     jobs: Entity<JobsList>,
     /// The past job on show instead of the thread and grid.
@@ -91,6 +98,7 @@ impl FleetPage {
                 .default_value(saved)
         });
         let panel = cx.new(|cx| AgentPanel::fleet(scope.clone(), window, cx));
+        let scope_menu = cx.new(|cx| ScopeMenu::new(scope.clone(), catalog, window, cx));
         let jobs = cx.new(JobsList::new);
         let subscriptions = vec![
             cx.observe(&panel, |this, panel, cx| {
@@ -112,14 +120,12 @@ impl FleetPage {
             cx.observe(&HostStore::global(cx), |_, _, cx| cx.notify()),
             // Levels decide who is in scope.
             cx.observe(&SettingsModel::global(cx), |_, _, cx| cx.notify()),
-            cx.subscribe(&scope, |_, _, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    cx.notify();
-                }
-            }),
+            cx.observe(&scope, |_, _, cx| cx.notify()),
         ];
         Self {
             scope,
+            scope_menu,
+            menu_open: false,
             panel,
             jobs,
             viewing: None,
@@ -243,6 +249,76 @@ impl FleetPage {
     pub(crate) fn ask(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.panel
             .update(cx, |panel, cx| panel.ask_about(text.to_owned(), window, cx));
+    }
+
+    /// The scope button and its menu. A thread's scope is fixed while it
+    /// works, so the button is off then.
+    fn render_scope_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self.scope_button_label(cx);
+        let menu = self.scope_menu.clone();
+        let page = cx.entity().downgrade();
+        Popover::new("fleet-scope-popover")
+            .anchor(gpui_kit::Anchor::TopLeft)
+            .open(self.menu_open)
+            .track_focus(&menu.focus_handle(cx))
+            .on_open_change(move |open, window, cx| {
+                let _ = page.update(cx, |page, cx| page.set_menu_open(*open, window, cx));
+            })
+            .trigger(
+                Button::new("fleet-scope-button")
+                    .ghost()
+                    .small()
+                    .label(label)
+                    .dropdown_caret(true)
+                    .tooltip("Which hosts the agent works on")
+                    .disabled(self.busy(cx) || self.panel.read(cx).plan_running()),
+            )
+            .content(move |_, _, _| menu.clone())
+    }
+
+    /// Opens or closes the scope menu; closing saves the choice.
+    fn set_menu_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open == self.menu_open {
+            return;
+        }
+        self.menu_open = open;
+        if open {
+            self.scope_menu
+                .update(cx, |menu, cx| menu.reset(window, cx));
+        } else {
+            let scope = self.scope_text(cx);
+            if SettingsModel::global(cx)
+                .read(cx)
+                .settings()
+                .agent
+                .fleet_scope
+                != scope
+            {
+                crate::settings::change(move |s| s.agent.fleet_scope = scope, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The scope box's text, trimmed.
+    pub(crate) fn scope_text(&self, cx: &App) -> String {
+        self.scope.read(cx).value().trim().to_owned()
+    }
+
+    /// What the scope button says.
+    pub(crate) fn scope_button_label(&self, cx: &App) -> String {
+        catalog(cx).label(&self.scope_text(cx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_scope_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scope_menu
+            .update(cx, |menu, cx| menu.search_for_test(text, window, cx));
     }
 
     /// The scope the grid shows: the open thread's, else the box's; and
@@ -398,12 +474,7 @@ impl Render for FleetPage {
                     .border_b_1()
                     .border_color(c.divider)
                     // A thread's scope is fixed while it works.
-                    .child(
-                        div().id("fleet-scope").test_support().flex_1().child(
-                            Input::new(&self.scope)
-                                .disabled(self.busy(cx) || self.panel.read(cx).plan_running()),
-                        ),
-                    )
+                    .child(div().flex_1().min_w_0().child(self.render_scope_button(cx)))
                     .child(
                         Button::new("fleet-report")
                             .label("Write report")
@@ -479,4 +550,14 @@ pub(crate) fn host_infos(cx: &App) -> Vec<HostInfo> {
                 }),
         })
         .collect()
+}
+
+/// The saved hosts and groups at the current levels, for the picker.
+fn catalog(cx: &App) -> Catalog {
+    let settings = &SettingsModel::global(cx).read(cx).settings().agent;
+    Catalog {
+        hosts: host_infos(cx),
+        groups: HostStore::global(cx).read(cx).groups().to_vec(),
+        levels: termon_core::fleet_levels(settings),
+    }
 }
